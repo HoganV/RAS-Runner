@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <!-- Dark navy rounded tile surface -->
+    <linearGradient id="tileBg" x1="12%" y1="4%" x2="88%" y2="96%">
+      <stop offset="0%" stop-color="#153762"/>
+      <stop offset="48%" stop-color="#0B2140"/>
+      <stop offset="100%" stop-color="#061226"/>
+    </linearGradient>
+
+    <!-- Subtle hydraulic aqua ambient depth behind streams -->
+    <radialGradient id="tileGlow" cx="46%" cy="48%" r="52%">
+      <stop offset="0%" stop-color="#127EB3" stop-opacity="0.44"/>
+      <stop offset="62%" stop-color="#0A3A63" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#061226" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle top-edge specular sheen -->
+    <linearGradient id="tileTopSheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#8CE0FF" stop-opacity="0.12"/>
+      <stop offset="32%" stop-color="#8CE0FF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Crisp bevel rim for contrast on both dark and light backgrounds -->
+    <linearGradient id="tileRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#70D4FF" stop-opacity="0.54"/>
+      <stop offset="42%" stop-color="#215688" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#0D284A" stop-opacity="0.62"/>
+    </linearGradient>
+
+    <!-- Parallel flowing river stream gradients -->
+    <linearGradient id="streamTop" x1="0%" y1="30%" x2="100%" y2="30%">
+      <stop offset="0%" stop-color="#06A8D6"/>
+      <stop offset="52%" stop-color="#1EE3F5"/>
+      <stop offset="100%" stop-color="#82FBFF"/>
+    </linearGradient>
+
+    <linearGradient id="streamMid" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#2CE3F7"/>
+      <stop offset="54%" stop-color="#BCFDFF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+
+    <linearGradient id="streamBot" x1="0%" y1="70%" x2="100%" y2="70%">
+      <stop offset="0%" stop-color="#007DB0"/>
+      <stop offset="54%" stop-color="#0CC9E6"/>
+      <stop offset="100%" stop-color="#4CEFFA"/>
+    </linearGradient>
+
+    <!-- Subtle water-crest highlight -->
+    <linearGradient id="crestHighlight" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+    </linearGradient>
+
+    <!-- Luminous white-to-ice-aqua Play triangle -->
+    <linearGradient id="playGrad" x1="14%" y1="0%" x2="88%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="62%" stop-color="#ECFDFF"/>
+      <stop offset="100%" stop-color="#9EF3FF"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded dark navy tile -->
+  <rect x="10" y="10" width="236" height="236" rx="54" ry="54" fill="url(#tileBg)"/>
+  <rect x="10" y="10" width="236" height="236" rx="54" ry="54" fill="url(#tileGlow)"/>
+  <rect x="10" y="10" width="236" height="236" rx="54" ry="54" fill="url(#tileTopSheen)"/>
+  <rect x="11.75" y="11.75" width="232.5" height="232.5" rx="52.25" ry="52.25" fill="none" stroke="url(#tileRim)" stroke-width="3.5"/>
+
+  <!-- Soft depth shadows under streams -->
+  <g fill="none" stroke="#030B18" stroke-linecap="round" stroke-linejoin="round" opacity="0.42" transform="translate(0,6)">
+    <path d="M 40 88 C 74 42, 114 42, 148 58 C 174 70, 196 71, 216 59" stroke-width="25"/>
+    <path d="M 40 142 C 74 96, 108 108, 134 128" stroke-width="27"/>
+    <path d="M 40 196 C 74 150, 114 157, 148 183 C 174 203, 196 203, 216 187" stroke-width="25"/>
+  </g>
+
+  <!-- Parallel flowing river streams -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Top river channel -->
+    <path d="M 40 88 C 74 42, 114 42, 148 58 C 174 70, 196 71, 216 59" stroke="url(#streamTop)" stroke-width="24"/>
+    <path d="M 48 80 C 78 42, 113 41, 146 54" stroke="url(#crestHighlight)" stroke-width="4.5"/>
+
+    <!-- Primary center river channel feeding the forward run element -->
+    <path d="M 40 142 C 74 96, 108 108, 134 128" stroke="url(#streamMid)" stroke-width="26"/>
+
+    <!-- Bottom river channel -->
+    <path d="M 40 196 C 74 150, 114 157, 148 183 C 174 203, 196 203, 216 187" stroke="url(#streamBot)" stroke-width="24"/>
+    <path d="M 48 188 C 78 150, 113 155, 145 178" stroke="url(#crestHighlight)" stroke-width="4.5"/>
+  </g>
+
+  <!-- Crisp forward Play element -->
+  <path d="M 157 92 C 157 86.0, 163.6 82.4, 168.8 85.6 L 216.2 121.8 C 220.6 125.1, 220.6 130.9, 216.2 134.2 L 168.8 170.4 C 163.6 173.6, 157 170.0, 157 164.0 Z" fill="#030B18" opacity="0.46" transform="translate(0,6)"/>
+  <path d="M 157 92 C 157 86.0, 163.6 82.4, 168.8 85.6 L 216.2 121.8 C 220.6 125.1, 220.6 130.9, 216.2 134.2 L 168.8 170.4 C 163.6 173.6, 157 170.0, 157 164.0 Z" fill="url(#playGrad)"/>
+</svg>
