@@ -28,6 +28,15 @@ Launch the desktop app from source:
 .\.venv\Scripts\python.exe -m ras_parallel_runner
 ```
 
+## Where to Edit & What to Test
+
+| Area | Key files | Focused checks |
+| --- | --- | --- |
+| **Staged UI & Run setup** | `src/ras_parallel_runner/ui/main_window.py`, `workflow_shell.py`, `welcome.py`, `resource_panel.py`, `settings_dialog.py`, `worker_strip.py`, `qa_dialog.py` | `tests/unit/test_ui_workflow.py`, `tests/unit/test_ui_main_window.py`, `tests/unit/test_ui_components.py` |
+| **Plan view, status labels & filters** | `src/ras_parallel_runner/ui/plan_view.py`, `plan_table_model.py`, `formatting.py` | `tests/unit/test_plan_table_filters.py`, `tests/unit/test_ui_components.py`, `tests/unit/test_qa_display.py` |
+| **Solver, scheduler & workspace** | `src/ras_parallel_runner/engine/scheduler.py`, `runner.py`, `workspace.py`, `project_loader.py`, `hdf_qa.py`, `manifest.py`, `progress_parser.py` | `tests/unit/test_batch_workflow.py`, `tests/unit/test_scheduler_queue.py`, `tests/unit/test_runner.py`, `tests/unit/test_workspace.py`, `tests/unit/test_hdf_qa.py` |
+| **Packaging & startup smoke** | `packaging/build_windows.ps1`, `packaging/ras_parallel_runner.spec`, `src/ras_parallel_runner/app.py` | `tests/unit/test_app_smoke.py`, `tests/unit/test_project_launch.py`, `.\packaging\build_windows.ps1 -SkipSync -SkipTests` |
+
 ## Lint, Unit Tests & Self-Test (No HEC-RAS Required)
 
 ```powershell
@@ -37,6 +46,12 @@ Launch the desktop app from source:
 # Offscreen unit & GUI tests (tests/conftest.py also defaults QT_QPA_PLATFORM=offscreen)
 $env:QT_QPA_PLATFORM = "offscreen"
 .\.venv\Scripts\python.exe -m pytest -m "not integration"
+
+# Focused UI & plan-table tests (offscreen)
+.\.venv\Scripts\python.exe -m pytest tests/unit/test_ui_workflow.py tests/unit/test_ui_main_window.py tests/unit/test_ui_components.py tests/unit/test_plan_table_filters.py
+
+# Fake-solver end-to-end batch workflow simulation (Smart Skip, drain/cancel, retry, manifest/export)
+.\.venv\Scripts\python.exe -m pytest tests/unit/test_batch_workflow.py
 
 # Source self-test (offscreen)
 New-Item -ItemType Directory -Path build -Force | Out-Null
