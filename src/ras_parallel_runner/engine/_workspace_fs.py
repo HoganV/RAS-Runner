@@ -1,0 +1,376 @@
+"""Low-level Windows filesystem safety helpers for workspace isolation.
+
+This module isolates OS-specific primitives (NTFS junctions without shell
+invocation, reparse-point detection across Python 3.11+, non-following tree
+deletion, atomic file replacement, path overlap checks, and cloud-sync path
+detection) so ``workspace.py`` remains focused on HEC-RAS staging logic.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import stat
+import time
+import uuid
+from collections.abc import Callable, Iterable
+from pathlib import Path
+
+try:
+    import _winapi as _winapi_mod  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - non-Windows fallback
+    _winapi_mod = None
+
+_IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+_IO_REPARSE_TAG_SYMLINK = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+
+_CLOUD_SYNC_MARKERS: tuple[str, ...] = (
+    "onedrive",
+    "sharepoint",
+    "dropbox",
+    "google drive",
+    "googledrive",
+    "iclouddrive",
+    "box sync",
+)
+
+
+def is_junction(path: Path | str) -> bool:
+    """Return True if *path* is an NTFS directory junction / mount point.
+
+    Works on Python 3.11 (via ``st_reparse_tag``) as well as Python 3.12+
+    (via ``os.path.isjunction``), including for broken junctions whose target
+    no longer exists.
+    """
+    if hasattr(os.path, "isjunction"):
+        try:
+            return bool(os.path.isjunction(path))
+        except OSError:
+            return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    tag = getattr(st, "st_reparse_tag", 0)
+    return bool(tag and tag == _IO_REPARSE_TAG_MOUNT_POINT)
+
+
+def is_symlink(path: Path | str) -> bool:
+    """Return True if *path* is a filesystem symlink (file or directory)."""
+    try:
+        if os.path.islink(path):
+            return True
+        st = os.lstat(path)
+    except OSError:
+        return False
+    tag = getattr(st, "st_reparse_tag", 0)
+    return bool(tag and tag == _IO_REPARSE_TAG_SYMLINK)
+
+
+def is_link_or_junction(path: Path | str) -> bool:
+    """Return True if *path* is a symlink or an NTFS directory junction.
+
+    Distinguishes link reparse points from Windows cloud-placeholder reparse
+    points (e.g. OneDrive Files-On-Demand) so normal cloud files are not
+    misclassified as links.
+    """
+    return is_symlink(path) or is_junction(path)
+
+
+def create_junction(target: Path, link_path: Path) -> None:
+    """Create an NTFS directory junction *link_path* -> *target*.
+
+    Uses CPython's native ``_winapi.CreateJunction`` directly without spawning
+    ``cmd.exe``, avoiding shell metacharacter injection (``&``, ``%``, ``^``)
+    and working without Administrator privileges on NTFS volumes.
+    """
+    if _winapi_mod is None or not hasattr(_winapi_mod, "CreateJunction"):
+        raise OSError("NTFS directory junctions are not supported on this platform")
+    resolved_target = Path(os.path.realpath(target))
+    if not resolved_target.is_dir():
+        raise OSError(f"Junction target is not an existing directory: {resolved_target}")
+    if os.path.lexists(link_path):
+        raise FileExistsError(f"Junction path already exists: {link_path}")
+    _winapi_mod.CreateJunction(str(resolved_target), str(link_path))
+
+
+def _remove_link_entry(path: Path) -> None:
+    """Remove a junction or symlink without ever touching its target."""
+    if is_junction(path):
+        os.rmdir(path)
+        return
+    # On Windows, directory symlinks require os.rmdir whereas file symlinks
+    # require os.unlink; broken directory symlinks also report via lstat/rmdir.
+    try:
+        os.unlink(path)
+    except PermissionError:
+        os.rmdir(path)
+
+
+def _unlink_real_file(path: Path) -> None:
+    """Delete a regular file, clearing Windows read-only bits if needed."""
+    try:
+        os.unlink(path)
+    except PermissionError:
+        # Only chmod a real file (never a symlink/junction).
+        if not is_link_or_junction(path):
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            os.unlink(path)
+        else:  # pragma: no cover - defensive
+            raise
+
+
+def safe_rmtree(root: Path, *, retries: int = 3, retry_delay: float = 0.05) -> None:
+    """Safely delete *root* without ever descending into junctions or symlinks.
+
+    Directory junctions and directory symlinks are unlinked via ``os.rmdir``
+    so their target directories are never modified or deleted. Safe to call
+    when *root* does not exist.
+    """
+    if not os.path.lexists(root):
+        return
+
+    if is_link_or_junction(root):
+        _remove_link_entry(root)
+        return
+
+    if not os.path.isdir(root):
+        _unlink_real_file(root)
+        return
+
+    with os.scandir(root) as it:
+        entries = list(it)
+
+    for entry in entries:
+        child = Path(entry.path)
+        if is_link_or_junction(child):
+            _remove_link_entry(child)
+        elif entry.is_dir(follow_symlinks=False):
+            safe_rmtree(child, retries=retries, retry_delay=retry_delay)
+        else:
+            _unlink_real_file(child)
+
+    last_exc: OSError | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.rmdir(root)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(retry_delay * (attempt + 1))
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(retry_delay * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
+
+
+def normalized_real_path(path: Path | str) -> str:
+    """Return a case-normalized canonical real path string for comparisons."""
+    return os.path.normcase(os.path.realpath(os.path.abspath(str(path))))
+
+
+def is_same_or_subpath(candidate: Path | str, parent: Path | str) -> bool:
+    """Return True if *candidate* equals *parent* or resides inside *parent*.
+
+    Uses ``os.path.commonpath`` on canonical case-normalized paths so sibling
+    prefixes (e.g. ``C:\\Proj2`` vs ``C:\\Proj``) and mixed casing are handled
+    accurately on Windows.
+    """
+    norm_cand = normalized_real_path(candidate)
+    norm_parent = normalized_real_path(parent)
+    try:
+        common = os.path.commonpath([norm_cand, norm_parent])
+    except ValueError:
+        return False
+    return common == norm_parent
+
+
+def paths_overlap(path_a: Path | str, path_b: Path | str) -> bool:
+    """Return True if *path_a* and *path_b* are equal or nested inside each other."""
+    return is_same_or_subpath(path_a, path_b) or is_same_or_subpath(path_b, path_a)
+
+
+def is_filesystem_root(path: Path | str) -> bool:
+    """Return True if *path* resolves to a drive/filesystem root (e.g. ``C:\\``)."""
+    resolved = Path(os.path.realpath(os.path.abspath(str(path))))
+    return resolved == resolved.parent
+
+
+def nearest_existing_ancestor(path: Path) -> Path:
+    """Return *path* if it exists, otherwise its nearest existing parent directory."""
+    current = Path(os.path.abspath(str(path)))
+    while not current.exists():
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return current
+
+
+def volume_key(path: Path) -> str:
+    """Return a case-normalized drive/mount identifier for disk-space grouping."""
+    existing = nearest_existing_ancestor(path)
+    real = os.path.realpath(str(existing))
+    drive, _ = os.path.splitdrive(real)
+    if drive:
+        return os.path.normcase(drive)
+    return os.path.normcase(str(Path(real).anchor or "/"))
+
+
+def detect_cloud_sync_marker(path: Path | str) -> str | None:
+    """Return the matched cloud-sync directory marker if *path* appears synced."""
+    parts = [p.casefold() for p in Path(os.path.abspath(str(path))).parts]
+    for part in parts:
+        for marker in _CLOUD_SYNC_MARKERS:
+            if marker in part:
+                return marker
+    return None
+
+
+def file_digest(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
+    """Return the SHA-256 hex digest of a regular file."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def atomic_copy_file(
+    src: Path,
+    dst: Path,
+    *,
+    retries: int = 3,
+    retry_delay: float = 0.05,
+    chunk_size: int = 1024 * 1024,
+) -> int:
+    """Copy *src* to *dst* atomically via a sibling temporary file + ``os.replace``.
+
+    Returns the verified byte count written. Guarantees that:
+    - An existing *dst* is never partially overwritten on copy or replace failure.
+    - No orphan temporary file is left behind if an error occurs.
+    - Transient ``PermissionError`` during ``os.replace`` is retried with backoff.
+    """
+    if is_link_or_junction(src) or not src.is_file():
+        raise OSError(f"Source is not a regular file: {src}")
+    if os.path.lexists(dst) and is_link_or_junction(dst):
+        raise OSError(f"Refusing to overwrite symlink or junction destination: {dst}")
+
+    src_size = src.stat().st_size
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = f".{dst.name}.rasrunner.{uuid.uuid4().hex[:8]}.tmp"
+    tmp_path = dst.parent / tmp_name
+
+    try:
+        written = 0
+        with src.open("rb") as rfh, tmp_path.open("wb") as wfh:
+            while True:
+                buf = rfh.read(chunk_size)
+                if not buf:
+                    break
+                wfh.write(buf)
+                written += len(buf)
+            wfh.flush()
+            os.fsync(wfh.fileno())
+
+        if written != src_size or tmp_path.stat().st_size != src_size:
+            raise OSError(
+                f"Size mismatch after staging copy for {dst.name}: "
+                f"expected {src_size} bytes, wrote {written} bytes"
+            )
+
+        try:
+            shutil.copystat(src, tmp_path)
+        except OSError:
+            pass
+
+        last_exc: OSError | None = None
+        for attempt in range(max(1, retries)):
+            try:
+                os.replace(tmp_path, dst)
+                last_exc = None
+                break
+            except PermissionError as exc:
+                last_exc = exc
+                if attempt + 1 < retries:
+                    time.sleep(retry_delay * (attempt + 1))
+            except OSError as exc:
+                last_exc = exc
+                if attempt + 1 < retries:
+                    time.sleep(retry_delay * (attempt + 1))
+
+        if last_exc is not None:
+            raise last_exc
+
+        if dst.stat().st_size != src_size:
+            raise OSError(
+                f"Post-replace verification failed for {dst}: "
+                f"expected {src_size} bytes, found {dst.stat().st_size}"
+            )
+        return src_size
+    except BaseException:
+        if os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def safe_copy_dir_no_links(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    skip_file_names_cf: Iterable[str] = (),
+    skip_suffixes_cf: tuple[str, ...] = (".tmp", ".lock", ".lck"),
+    skip_file_predicate: Callable[[str], bool] | None = None,
+) -> int:
+    """Copy a real directory tree *src_dir* -> *dst_dir* without following links.
+
+    Returns total bytes copied. Raises ``OSError`` if *src_dir* or any nested
+    entry is a symlink or junction.
+    """
+    if is_link_or_junction(src_dir):
+        raise OSError(f"Refusing to follow symlink or junction directory: {src_dir}")
+
+    skip_names = set(skip_file_names_cf)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    total_bytes = 0
+
+    with os.scandir(src_dir) as it:
+        entries = list(it)
+
+    for entry in entries:
+        src_child = Path(entry.path)
+        dst_child = dst_dir / entry.name
+        if is_link_or_junction(src_child):
+            raise OSError(f"Refusing to follow nested symlink or junction: {src_child}")
+        if entry.is_dir(follow_symlinks=False):
+            total_bytes += safe_copy_dir_no_links(
+                src_child,
+                dst_child,
+                skip_file_names_cf=skip_names,
+                skip_suffixes_cf=skip_suffixes_cf,
+                skip_file_predicate=skip_file_predicate,
+            )
+        elif entry.is_file(follow_symlinks=False):
+            name_cf = entry.name.casefold()
+            if (
+                name_cf in skip_names
+                or any(name_cf.endswith(sfx) for sfx in skip_suffixes_cf)
+                or (skip_file_predicate is not None and skip_file_predicate(entry.name))
+            ):
+                continue
+            shutil.copy2(src_child, dst_child)
+            total_bytes += src_child.stat().st_size
+
+    return total_bytes
