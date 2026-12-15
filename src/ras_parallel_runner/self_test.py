@@ -234,6 +234,40 @@ def _check_engine_modules() -> dict[str, Any]:
     return {"modules": verified}
 
 
+class _SyntheticSmokeRasPrjFilter(logging.Filter):
+    """Narrowly capture expected no-HEC-RAS/TCU logs during synthetic project smoke."""
+
+    _TARGET_LOGGER = "ras_commander.RasPrj"
+    _EXPECTED_ERROR_PREFIXES = (
+        "HEC-RAS Version Ras.exe is not recognized or installed.",
+        "HEC-RAS Version 6.6 is not recognized or installed.",
+        "HEC-RAS Version 6.6 folder exists but Ras.exe not found at expected path:",
+    )
+    _EXPECTED_WARNING_PREFIX = "HEC-RAS Version 6.6 was not found. Running HEC-RAS will fail."
+    _EXPECTED_TCU_SUBSTRING = "Terms & Conditions for Use have NOT been accepted"
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name != self._TARGET_LOGGER:
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        if record.levelno == logging.ERROR and message.startswith(
+            self._EXPECTED_ERROR_PREFIXES
+        ):
+            return False
+        if record.levelno == logging.WARNING and (
+            message.startswith(self._EXPECTED_WARNING_PREFIX)
+            or (
+                message.startswith("HEC-RAS ")
+                and self._EXPECTED_TCU_SUBSTRING in message
+            )
+        ):
+            return False
+        return True
+
+
 def _check_ras_commander_project_smoke() -> dict[str, Any]:
     import h5py
     from ras_commander import HdfResultsPlan, RasPlan, RasPrj, init_ras_project
@@ -285,30 +319,43 @@ def _check_ras_commander_project_smoke() -> dict[str, Any]:
                 data=b"Complete Process\n",
             )
 
-        # Explicitly forbid implicit TCU/license acceptance during read-only smoke checks.
-        prj = RasPrj()
-        init_ras_project(
-            str(project_dir),
-            "6.6",
-            ras_object=prj,
-            load_results_summary=False,
-            hide_intro=True,
-            accept_tcu=False,
-            load_hdf_metadata=False,
+        logger.info(
+            "Read-only synthetic project; HEC-RAS installation and TCU are not required."
         )
-        assert len(prj.plan_df) == 1, f"Expected 1 plan row, got {len(prj.plan_df)}"
-        plan_num = str(prj.plan_df.iloc[0]["plan_number"])
-        assert plan_num == "01", f"Unexpected plan_number: {plan_num!r}"
-        is_steady = bool(RasPlan.is_plan_steady_state("01", ras_object=prj))
-        assert is_steady is False, "Expected unsteady plan classification"
+
+        # Explicitly forbid implicit TCU/license acceptance during read-only smoke checks,
+        # and narrowly capture only expected RasPrj executable-discovery/TCU logs for this
+        # synthetic check while preserving any unexpected errors.
+        ras_prj_logger = logging.getLogger(_SyntheticSmokeRasPrjFilter._TARGET_LOGGER)
+        ras_prj_filter = _SyntheticSmokeRasPrjFilter()
+        ras_prj_logger.addFilter(ras_prj_filter)
+        try:
+            prj = RasPrj()
+            init_ras_project(
+                str(project_dir),
+                "6.6",
+                ras_object=prj,
+                load_results_summary=False,
+                hide_intro=True,
+                accept_tcu=False,
+                load_hdf_metadata=False,
+            )
+            assert len(prj.plan_df) == 1, f"Expected 1 plan row, got {len(prj.plan_df)}"
+            plan_num = str(prj.plan_df.iloc[0]["plan_number"])
+            assert plan_num == "01", f"Unexpected plan_number: {plan_num!r}"
+            is_steady = bool(RasPlan.is_plan_steady_state("01", ras_object=prj))
+            assert is_steady is False, "Expected unsteady plan classification"
+
+            # Exercise real engine project loader on the synthetic fixture.
+            snapshot = load_project(prj_path)
+        finally:
+            ras_prj_logger.removeFilter(ras_prj_filter)
 
         messages = HdfResultsPlan.get_compute_messages(hdf_path)
         assert "Complete Process" in (messages or ""), (
             f"Unexpected compute messages: {messages!r}"
         )
 
-        # Exercise real engine project loader and HDF QA verification on the synthetic fixture.
-        snapshot = load_project(prj_path)
         assert len(snapshot.plans) == 1, (
             f"load_project expected 1 plan, got {len(snapshot.plans)}"
         )
