@@ -31,7 +31,7 @@ from ras_parallel_runner.ui.plan_table_model import (
 from ras_parallel_runner.ui.qa_dialog import PlanQaDialog
 from ras_parallel_runner.ui.settings_dialog import AdvancedRunSettings, AdvancedSettingsDialog
 from ras_parallel_runner.ui.tcu_dialog import TcuStatusDialog
-from ras_parallel_runner.ui.worker_strip import WorkerStrip
+from ras_parallel_runner.ui.worker_strip import WorkerCard, WorkerStrip
 
 pytestmark = pytest.mark.gui
 
@@ -301,6 +301,7 @@ def test_worker_strip_events_and_card_selection_toggle(qapp) -> None:
         strip.set_worker_count(3)
         assert strip.worker_ids() == [1, 2, 3]
         assert "3 slot(s) ready" in strip.summary_label.text()
+        assert strip._cards[1].elapsed_label.text() == "--:--"
 
         strip.apply_worker_event(
             WorkerStatusEvent(worker_id=1, plan_number="02", status_text="Staging")
@@ -309,6 +310,7 @@ def test_worker_strip_events_and_card_selection_toggle(qapp) -> None:
         card1 = strip._cards[1]
         assert card1.title_label.text() == "W1: p02"
         assert card1.status_label.text() == "Staging"
+        assert card1.elapsed_label.text() == "00:00"
 
         # Indeterminate progress (percent=None) sets range (0, 0)
         strip.apply_progress_event(
@@ -331,13 +333,65 @@ def test_worker_strip_events_and_card_selection_toggle(qapp) -> None:
         QTest.mouseClick(card1, Qt.MouseButton.LeftButton)
         assert selected_events[-1] is None
 
-        # Shrinking worker count below selected worker clears selection
+        # Shrinking worker count below selected worker clears selection and detaches removed card
         card3 = strip._cards[3]
         QTest.mouseClick(card3, Qt.MouseButton.LeftButton)
         assert selected_events[-1] == 3
         strip.set_worker_count(2)
         assert strip.worker_ids() == [1, 2]
         assert selected_events[-1] is None
+        assert card3.isHidden()
+        assert card3.parent() is None
+
+        # Hidden-to-visible shrink 4 -> 2 and 2 -> 1 leaves no obsolete or overlapping cards
+        # even without waiting for DeferredDelete.
+        staged = WorkerStrip()
+        try:
+            staged.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            staged.resize(640, 96)
+            staged.set_worker_count(4)
+            removed_w3 = staged._cards[3]
+            removed_w4 = staged._cards[4]
+
+            staged.set_worker_count(2)
+            staged.apply_worker_event(
+                WorkerStatusEvent(worker_id=1, plan_number="01", status_text="Running")
+            )
+            staged.apply_worker_event(
+                WorkerStatusEvent(worker_id=2, plan_number="02", status_text="Running")
+            )
+            assert staged._cards[1].elapsed_label.text() == "00:00"
+            assert staged._cards[2].elapsed_label.text() == "00:00"
+            assert removed_w3.isHidden() and removed_w3.parent() is None
+            assert removed_w4.isHidden() and removed_w4.parent() is None
+
+            staged.show()
+            qapp.processEvents()
+            live_cards = staged._container.findChildren(WorkerCard)
+            assert sorted(c.worker_id for c in live_cards) == [1, 2]
+            assert not removed_w3.isVisible()
+            assert not removed_w4.isVisible()
+            g1 = staged._cards[1].geometry()
+            g2 = staged._cards[2].geometry()
+            assert g1.width() > 0 and g2.width() > 0
+            assert not g1.intersects(g2)
+            assert g1.right() < g2.left()
+
+            staged.hide()
+            removed_w2 = staged._cards[2]
+            staged.set_worker_count(1)
+            assert removed_w2.isHidden() and removed_w2.parent() is None
+            staged.show()
+            qapp.processEvents()
+            live_cards_after = staged._container.findChildren(WorkerCard)
+            assert [c.worker_id for c in live_cards_after] == [1]
+            assert not removed_w2.isVisible()
+            assert staged._cards[1].isVisible()
+
+            staged.reset_all()
+            assert staged._cards[1].elapsed_label.text() == "--:--"
+        finally:
+            staged.close()
     finally:
         strip.close()
 

@@ -122,10 +122,9 @@ class WorkerCard(QFrame):
         if plan_number != self._plan_number:
             self._plan_number = plan_number
             self._started_at = datetime.now() if plan_number is not None else None
-            if plan_number is None:
-                self.progress_bar.setRange(0, 100)
-                self.progress_bar.setValue(0)
-                self.elapsed_label.setText("--:--")
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+            self.elapsed_label.setText("--:--" if plan_number is None else format_duration(0.0))
         self._status_text = status_text or ("Idle" if plan_number is None else "Running")
 
         if plan_number is None:
@@ -321,11 +320,15 @@ class WorkerStrip(QWidget):
     def set_worker_count(self, count: int) -> None:
         """Ensure exactly 1..count worker cards exist and are reset to idle."""
         count = max(1, count)
+        removed = False
         for worker_id in list(self._cards):
             if worker_id > count:
                 card = self._cards.pop(worker_id)
                 self._cards_layout.removeWidget(card)
+                card.hide()
+                card.setParent(None)
                 card.deleteLater()
+                removed = True
         if self._selected_worker is not None and self._selected_worker > count:
             self._selected_worker = None
             self.worker_selected.emit(None)
@@ -338,6 +341,9 @@ class WorkerStrip(QWidget):
                 self._cards_layout.insertWidget(self._cards_layout.count() - 1, card, 1)
                 self._cards[worker_id] = card
 
+        if removed:
+            self._cards_layout.invalidate()
+            self._container.updateGeometry()
         self._update_summary()
 
     def reset_all(self) -> None:
