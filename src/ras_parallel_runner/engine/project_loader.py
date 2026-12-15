@@ -884,6 +884,7 @@ def load_project(
                     prior_runtime_seconds=prior_runtime_seconds,
                     plan_file=plan_file if plan_file.is_file() else None,
                     hdf_file=hdf_file,
+                    input_files=tuple(dict.fromkeys(input_files_for_staleness)),
                 )
             )
 

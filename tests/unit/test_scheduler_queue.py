@@ -13,6 +13,7 @@ import pytest
 
 from ras_parallel_runner.engine.scheduler import (
     BatchScheduler,
+    _existing_hdf_is_current,
     build_retry_config,
     order_jobs,
     select_retry_plans,
@@ -637,6 +638,95 @@ def test_smart_skip_bypassed_on_clear_geompre_and_no_workers_when_all_skipped(
     assert_all_finalized_once(events2, res2, ["01"], PlanState.SKIPPED)
     assert runner2.started_order == []
     assert events2.of_type(WorkerStatusEvent) == []
+
+
+def test_smart_skip_restats_audited_inputs_and_rejects_deleted_or_changed_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert PlanDescriptor(plan_number="99").input_files == ()
+
+    plans = ["01", "02", "03", "04", "05", "06"]
+    prj, exe, desc = make_project(
+        tmp_path,
+        plans,
+        existing_hdfs=dict.fromkeys(plans, ExistingResultStatus.COMPLETE),
+    )
+    proj_dir = prj.parent
+    now = time.time()
+
+    # Auxiliary & quasi-unsteady files
+    dss_ok = proj_dir / "inflow_ok.dss"
+    dss_touched = proj_dir / "inflow_touched.dss"
+    rst_deleted = proj_dir / "init_deleted.rst"
+    terrain = proj_dir / "Terrain.hdf"
+    q05 = proj_dir / "Demo.q05"
+    q06 = proj_dir / "Demo.q06"
+    for f in (dss_ok, dss_touched, rst_deleted, terrain, q05, q06):
+        f.write_bytes(b"input")
+        os.utime(f, (now - 100, now - 100))
+
+    # Remove .u05/.u06 so p05/p06 rely strictly on declared .q## in audited input_files
+    (proj_dir / "Demo.u05").unlink()
+    (proj_dir / "Demo.u06").unlink()
+
+    for n in plans:
+        os.utime(proj_dir / f"Demo.p{n}.hdf", (now + 10, now + 10))
+
+    by_num = {d.plan_number: d for d in desc}
+    by_num["01"].input_files = (
+        proj_dir / "Demo.p01",
+        proj_dir / "Demo.g01",
+        proj_dir / "Demo.u01",
+        dss_ok,
+        terrain,
+    )
+    by_num["02"].input_files = (
+        proj_dir / "Demo.p02",
+        proj_dir / "Demo.g02",
+        proj_dir / "Demo.u02",
+        dss_touched,
+    )
+    by_num["03"].input_files = (
+        proj_dir / "Demo.p03",
+        proj_dir / "Demo.g03",
+        proj_dir / "Demo.u03",
+        rst_deleted,
+    )
+    # p04 keeps input_files=() to exercise fallback reconstruction with a deleted .g04
+    by_num["05"].input_files = (proj_dir / "Demo.p05", proj_dir / "Demo.g05", q05)
+    by_num["06"].input_files = (proj_dir / "Demo.p06", proj_dir / "Demo.g06", q06)
+
+    # Mutate inputs AFTER inventory: touch auxiliary DSS & .q06; delete restart & fallback .g04
+    os.utime(dss_touched, (now + 30, now + 30))
+    os.utime(q06, (now + 30, now + 30))
+    rst_deleted.unlink()
+    (proj_dir / "Demo.g04").unlink()
+
+    runner = FakeRunner()
+    sched, events = make_scheduler(
+        make_config(prj, exe, plans, smart_skip=True), desc, runner=runner
+    )
+    result = sched.run()
+
+    assert_all_finalized_once(events, result, plans)
+    assert result.summary[PlanState.SKIPPED.value] == 2
+    assert result.summary[PlanState.COMPLETED.value] == 4
+    assert set(runner.started_order) == {"02", "03", "04", "06"}
+
+    # Unreadable input (stat OSError) must also rule out skip
+    orig_stat = Path.stat
+
+    def _fail_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == dss_ok:
+            raise PermissionError("access denied")
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _fail_stat)
+    is_current, reason = _existing_hdf_is_current(
+        prj, by_num["01"], proj_dir / "Demo.p01.hdf"
+    )
+    assert is_current is False
+    assert "unable to stat" in reason
 
 
 # ---------------------------------------------------------------------------

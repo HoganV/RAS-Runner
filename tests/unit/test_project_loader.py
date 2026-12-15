@@ -14,7 +14,7 @@ from ras_commander import ras as global_ras
 import ras_parallel_runner.engine as engine_pkg
 from ras_parallel_runner.engine import project_loader
 from ras_parallel_runner.engine.project_loader import ProjectSnapshot, load_project
-from ras_parallel_runner.models.plan import ExistingResultStatus, PlanQaMetrics
+from ras_parallel_runner.models.plan import ExistingResultStatus, PlanDescriptor, PlanQaMetrics
 
 
 def _set_mtime(path: Path, epoch_seconds: float) -> None:
@@ -683,3 +683,75 @@ def test_is_file_write_locked_detects_real_windows_exclusive_lock(tmp_path: Path
         close_handle(handle)
 
     assert project_loader._is_file_write_locked(target) is False
+
+
+def test_load_project_populates_audited_input_files_and_preserves_flow_declaration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert PlanDescriptor(plan_number="99").input_files == ()
+
+    proj_dir = tmp_path / "AuditedInputs"
+    prj = _write_synthetic_project(
+        proj_dir,
+        restart_rel=r".\Restart\init.rst",
+        create_restart=True,
+    )
+    # Add quasi-unsteady flow q01 and plan p03 declaring Flow File=q01
+    (proj_dir / "DemoModel.q01").write_text(
+        "Flow Title=Quasi Unsteady\nProgram Version=6.60\n",
+        encoding="utf-8",
+    )
+    (proj_dir / "DemoModel.p03").write_text(
+        "\n".join(
+            [
+                "Plan Title=Quasi Unsteady Plan",
+                "Program Version=6.60",
+                "Short Identifier=Quasi_03",
+                "Geom File=g01",
+                "Flow File=q01",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    prj.write_text(
+        prj.read_text(encoding="utf-8") + "QuasiUnsteady File=q01\nPlan File=p03\n",
+        encoding="utf-8",
+    )
+
+    for f in proj_dir.rglob("*"):
+        if f.is_file():
+            _set_mtime(f, 1000.0)
+    for num in ("01", "02", "03"):
+        hdf = proj_dir / f"DemoModel.p{num}.hdf"
+        hdf.write_bytes(b"HDF")
+        _set_mtime(hdf, 2000.0)
+
+    _install_fake_hdf_qa(
+        monkeypatch,
+        lambda p: PlanQaMetrics(completion_verified=True, solver_seconds=10.0, output_hdf=p),
+    )
+
+    snap = load_project(prj)
+    by_num = {p.plan_number: p for p in snap.plans}
+
+    p01_inputs = by_num["01"].input_files
+    assert isinstance(p01_inputs, tuple)
+    assert len(p01_inputs) == len(set(p01_inputs))
+    assert {
+        (proj_dir / "DemoModel.p01").resolve(),
+        (proj_dir / "DemoModel.g01").resolve(),
+        (proj_dir / "DemoModel.u01").resolve(),
+        (proj_dir / "Terrain" / "Terrain.hdf").resolve(),
+        (proj_dir / "Boundary" / "inflow.dss").resolve(),
+        (proj_dir / "Restart" / "init.rst").resolve(),
+    }.issubset({p.resolve() for p in p01_inputs})
+
+    p02_names = {p.name for p in by_num["02"].input_files}
+    assert {"DemoModel.p02", "DemoModel.g01", "DemoModel.f01", "Terrain.hdf"}.issubset(p02_names)
+    assert "DemoModel.u01" not in p02_names
+
+    p03_names = {p.name for p in by_num["03"].input_files}
+    assert {"DemoModel.p03", "DemoModel.g01", "DemoModel.q01", "Terrain.hdf"}.issubset(p03_names)
+    assert "DemoModel.u01" not in p03_names
+    assert by_num["03"].existing_status is ExistingResultStatus.COMPLETE

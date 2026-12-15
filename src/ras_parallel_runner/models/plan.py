@@ -63,6 +63,7 @@ class PlanDescriptor:
     prior_runtime_seconds: float | None = None
     plan_file: Path | None = None
     hdf_file: Path | None = None
+    input_files: tuple[Path, ...] = ()
 
     @property
     def flow_type_label(self) -> str:

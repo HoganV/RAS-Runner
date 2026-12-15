@@ -123,26 +123,29 @@ def _existing_hdf(project_prj: Path, plan: PlanDescriptor) -> Path:
 def _existing_hdf_is_current(
     project_prj: Path, plan: PlanDescriptor, hdf_path: Path
 ) -> tuple[bool, str]:
-    """Return ``(is_current, reason)`` comparing plan/geometry/flow mtimes to ``hdf_path``."""
-    if not hdf_path.is_file():
-        return False, f"HDF file does not exist: {hdf_path.name}"
+    """Return ``(is_current, reason)`` comparing audited (or fallback) inputs to ``hdf_path``."""
     try:
-        hdf_mtime = hdf_path.stat().st_mtime
+        if not hdf_path.is_file():
+            return False, f"HDF file does not exist: {hdf_path.name}"
+        hdf_mtime_ns = hdf_path.stat().st_mtime_ns
     except OSError as exc:
         return False, f"unable to stat {hdf_path.name}: {exc}"
 
-    inputs: list[Path] = [_plan_file(project_prj, plan)]
-    if plan.geometry_number:
-        inputs.append(project_prj.with_name(f"{project_prj.stem}.g{plan.geometry_number}"))
-    if plan.flow_number:
-        prefix = "f" if plan.is_steady else "u"
-        inputs.append(project_prj.with_name(f"{project_prj.stem}.{prefix}{plan.flow_number}"))
+    if plan.input_files:
+        inputs = [Path(p) for p in plan.input_files]
+    else:
+        inputs = [_plan_file(project_prj, plan)]
+        if plan.geometry_number:
+            inputs.append(project_prj.with_name(f"{project_prj.stem}.g{plan.geometry_number}"))
+        if plan.flow_number:
+            prefix = "f" if plan.is_steady else "u"
+            inputs.append(project_prj.with_name(f"{project_prj.stem}.{prefix}{plan.flow_number}"))
 
     for input_path in inputs:
-        if not input_path.is_file():
-            continue
         try:
-            if input_path.stat().st_mtime > hdf_mtime:
+            if not input_path.is_file():
+                return False, f"input file is missing: {input_path.name}"
+            if input_path.stat().st_mtime_ns > hdf_mtime_ns:
                 return False, f"{input_path.name} is newer than {hdf_path.name}"
         except OSError as exc:
             return False, f"unable to stat {input_path.name}: {exc}"
