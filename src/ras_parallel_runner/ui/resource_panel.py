@@ -131,6 +131,18 @@ def _repolish(widget: QWidget) -> None:
         style.polish(widget)
 
 
+def _format_inline_budget_advisory(message: str) -> str:
+    """Condense engine budget messages for inline display while leaving custom messages intact."""
+    text = message.strip()
+    if not text:
+        return ""
+    if text.startswith(("High resource risk:", "Resource warning:")) and ". (" in text:
+        lead, _, _ = text.partition(". (")
+        lead = lead.rstrip().rstrip(".")
+        return f"{lead}. Try fewer workers."
+    return text
+
+
 class _ElidedLabel(QLabel):
     """Single-line label that elides text cleanly without causing horizontal overflow."""
 
@@ -267,7 +279,7 @@ class ResourcePanel(QFrame):
         self.cores_spin.setToolTip("Number of solver cores patched into each worker's .p## file")
         cores_lbl.setBuddy(self.cores_spin)
 
-        cores_hint = QLabel("Solver threads assigned to each worker", left_card)
+        cores_hint = QLabel("Requested for each plan", left_card)
         cores_hint.setObjectName("small")
         cores_hint.setWordWrap(True)
 
@@ -843,16 +855,22 @@ class ResourcePanel(QFrame):
 
         if norm in {"amber", "red"} and message.strip():
             icon_color = TOKENS.danger_fg if norm == "red" else TOKENS.notice_fg
+            inline_text = _format_inline_budget_advisory(message)
             self._budget_notice.setProperty("tone", norm)
             self._budget_notice_label.setProperty("tone", norm)
             self._budget_notice_icon.setPixmap(
                 icon("warning", color=icon_color, size=15).pixmap(QSize(15, 15))
             )
-            self._budget_notice_label.setText(message)
+            self._budget_notice_label.setTextFormat(Qt.TextFormat.PlainText)
+            self._budget_notice_label.setText(inline_text)
+            self._budget_notice.setToolTip(message)
+            self._budget_notice_label.setToolTip(message)
             _repolish(self._budget_notice)
             _repolish(self._budget_notice_label)
             self._budget_notice.setVisible(True)
         else:
+            self._budget_notice.setToolTip("")
+            self._budget_notice_label.setToolTip("")
             self._budget_notice.setVisible(False)
 
         self._refresh_resource_bars()
