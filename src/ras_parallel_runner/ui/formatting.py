@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import math
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
 
-from ras_parallel_runner.models import ExistingResultStatus, PlanJob, PlanState
+from ras_parallel_runner.models import ExistingResultStatus, PlanDescriptor, PlanJob, PlanState
 
 DEFAULT_VOL_ERROR_PCT_WARN = 1.0
 DEFAULT_WSEL_ERROR_WARN_US = 0.10
 DEFAULT_WSEL_ERROR_WARN_METRIC = 0.03
+
+_FLOW_SUFFIX_RE = re.compile(r"^\.([fuq])(\d+)$", re.IGNORECASE)
 
 
 def default_wsel_threshold(is_metric: bool) -> float:
@@ -45,6 +49,36 @@ def format_component_tag(prefix: str, number: str) -> str:
     return f"{prefix}{cleaned}"
 
 
+def flow_component_tag(desc: PlanDescriptor) -> str:
+    """Return the flow tag (e.g. ``u01``, ``f01``, ``q01``) using audited inputs when available."""
+    cleaned = desc.flow_number.strip()
+    if not cleaned:
+        return "--"
+
+    expected_num = cleaned
+    if len(cleaned) > 1 and cleaned[0].lower() in {"f", "u", "q"} and cleaned[1:].isdigit():
+        expected_num = cleaned[1:]
+
+    plan_parent = desc.plan_file.parent if desc.plan_file is not None else None
+    plan_stem = desc.plan_file.stem.casefold() if desc.plan_file is not None else None
+
+    for raw_path in desc.input_files:
+        path = Path(raw_path)
+        if plan_parent is not None and (
+            path.parent != plan_parent or path.stem.casefold() != plan_stem
+        ):
+            continue
+        match = _FLOW_SUFFIX_RE.match(path.suffix)
+        if match is None:
+            continue
+        prefix, number = match.group(1).lower(), match.group(2)
+        if number == expected_num:
+            return f"{prefix}{number}"
+
+    fallback_prefix = "f" if desc.is_steady else "u"
+    return format_component_tag(fallback_prefix, desc.flow_number)
+
+
 def format_wsel(value: float | None, is_metric: bool) -> str:
     """Format a WSEL error value with native units."""
     if value is None:
@@ -54,9 +88,13 @@ def format_wsel(value: float | None, is_metric: bool) -> str:
 
 
 def format_volume_error(value: float | None) -> str:
-    """Format volume accounting error percentage."""
-    if value is None:
+    """Format volume accounting error percentage without rounding small non-zero values to 0.00%."""
+    if value is None or not math.isfinite(value):
         return "--"
+    if value == 0.0:
+        return "0.00%"
+    if abs(value) < 0.01:
+        return f"{value:.4g}%"
     return f"{value:.2f}%"
 
 
@@ -228,7 +266,7 @@ def format_qa_cell(
     if state is PlanState.COMPLETED_WITH_WARNINGS:
         reasons: list[str] = []
         if qa.volume_error_pct is not None and abs(qa.volume_error_pct) > max_vol_warn:
-            reasons.append(f"Vol {qa.volume_error_pct:.2f}%")
+            reasons.append(f"Vol {format_volume_error(qa.volume_error_pct)}")
         if qa.max_wsel_error is not None and qa.max_wsel_error > wsel_limit:
             reasons.append(f"WSEL {format_wsel(qa.max_wsel_error, is_metric)}")
         if qa.warning_count > 0:
