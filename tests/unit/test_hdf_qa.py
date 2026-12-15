@@ -351,3 +351,147 @@ def test_classify_qa_thresholds_boundaries_and_non_finite(tmp_path: Path) -> Non
     with_err = PlanQaMetrics(completion_verified=True, error_count=1)
     assert classify_qa(unverified, cfg) is PlanState.FAILED
     assert classify_qa(with_err, cfg) is PlanState.FAILED
+
+
+def test_inspect_hdf_early_warning_before_tail_included_in_summary_and_bounded(
+    tmp_path: Path,
+) -> None:
+    early_warning = "OMP: Warning #182: OMP_PLACES: ignored because KMP_AFFINITY has been defined"
+    lines = (
+        [early_warning]
+        + [f"Progress line {idx}" for idx in range(1, 75)]
+        + ["Complete Process"]
+    )
+    hdf_path = tmp_path / "EarlyWarn.p01.hdf"
+    _write_unsteady_hdf(hdf_path, messages="\n".join(lines) + "\n")
+
+    metrics = inspect_hdf(hdf_path)
+
+    assert metrics.completion_verified is True
+    assert metrics.warning_count == 1
+    assert len(metrics.compute_messages_tail) == DEFAULT_TAIL_LINES
+    assert metrics.compute_messages_tail[-1] == "Complete Process"
+    assert early_warning not in metrics.compute_messages_tail
+    assert early_warning in metrics.summary_message
+    assert "\n" not in metrics.summary_message
+    assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED_WITH_WARNINGS
+
+    # Excessively long warning line must be bounded and single-line in summary_message.
+    long_warning = "WARNING: " + ("excessive_detail_" * 20)
+    long_hdf = tmp_path / "LongWarn.p01.hdf"
+    _write_unsteady_hdf(
+        long_hdf,
+        messages=f"{long_warning}\nUnsteady Flow Computations\nComplete Process\n",
+    )
+    long_metrics = inspect_hdf(long_hdf)
+    assert long_metrics.completion_verified is True
+    assert long_metrics.warning_count == 1
+    assert "..." in long_metrics.summary_message
+    assert "\n" not in long_metrics.summary_message
+    assert len(long_metrics.summary_message) < 260
+
+
+def test_inspect_hdf_compute_messages_group_and_unreadable_dataset_block_sidecar_fallback(
+    tmp_path: Path,
+) -> None:
+    # 1. Compute Messages (text) is an HDF5 Group, not a Dataset.
+    group_hdf = tmp_path / "GroupMsgs.p01.hdf"
+    with h5py.File(group_hdf, "w") as handle:
+        handle.create_group("Results/Summary/Compute Messages (text)")
+    (tmp_path / "GroupMsgs.p01.computeMsgs.txt").write_text(
+        "Unsteady Flow Computations\nComplete Process\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "GroupMsgs.p01.comp_msgs.txt").write_text(
+        "Unsteady Flow Computations\nComplete Process\n",
+        encoding="utf-8",
+    )
+
+    group_metrics = inspect_hdf(group_hdf)
+    assert group_metrics.completion_verified is False
+    assert group_metrics.error_count >= 1
+    assert "not an hdf5 dataset" in group_metrics.summary_message.lower()
+    assert classify_qa(group_metrics, _make_config(tmp_path)) is PlanState.FAILED
+
+    # 2. Compute Messages (text) is an HDF5 Dataset whose storage is unreadable.
+    broken_hdf = tmp_path / "BrokenMsgs.p01.hdf"
+    with h5py.File(broken_hdf, "w") as handle:
+        summary = handle.create_group("Results/Summary")
+        summary.create_dataset(
+            "Compute Messages (text)",
+            shape=(1,),
+            dtype="S64",
+            external=[("nonexistent_external_chunk.bin", 0, 64)],
+        )
+    (tmp_path / "BrokenMsgs.p01.computeMsgs.txt").write_text(
+        "Unsteady Flow Computations\nComplete Process\n",
+        encoding="utf-8",
+    )
+
+    broken_metrics = inspect_hdf(broken_hdf)
+    assert broken_metrics.completion_verified is False
+    assert broken_metrics.error_count >= 1
+    assert "unreadable compute messages dataset" in broken_metrics.summary_message.lower()
+    assert classify_qa(broken_metrics, _make_config(tmp_path)) is PlanState.FAILED
+
+
+@pytest.mark.parametrize(
+    "bad_solution",
+    [
+        "Unsteady Went Unstable",
+        "Unsteady Failed",
+        "Unsteady Finished Unsuccessfully",
+        "Unsteady did not complete",
+    ],
+)
+def test_inspect_hdf_unsuccessful_unsteady_solution_overrides_complete_process(
+    tmp_path: Path,
+    bad_solution: str,
+) -> None:
+    hdf_path = tmp_path / "BadSolution.p01.hdf"
+    _write_unsteady_hdf(hdf_path, messages="Unsteady Flow Computations\nComplete Process\n")
+    with h5py.File(hdf_path, "r+") as handle:
+        ec = handle.create_group("Event Conditions")
+        ec.attrs["Completed Successfully"] = np.bytes_("True")
+        handle["Results/Unsteady/Summary"].attrs["Solution"] = np.bytes_(bad_solution)
+
+    metrics = inspect_hdf(hdf_path)
+
+    assert metrics.completion_verified is False
+    assert bad_solution in metrics.summary_message
+    assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.FAILED
+
+
+def test_inspect_hdf_negative_completion_flag_and_positive_flags_with_post_steady_attr(
+    tmp_path: Path,
+) -> None:
+    # Negative Event Conditions/@Completed Successfully overrides Complete Process.
+    neg_hdf = tmp_path / "NegFlag.p01.hdf"
+    _write_unsteady_hdf(neg_hdf, messages="Unsteady Flow Computations\nComplete Process\n")
+    with h5py.File(neg_hdf, "r+") as handle:
+        ec = handle.create_group("Event Conditions")
+        ec.attrs["Completed Successfully"] = np.bytes_("False")
+        handle["Results/Unsteady/Summary"].attrs["Solution"] = np.bytes_(
+            "Unsteady Finished Successfully"
+        )
+
+    neg_metrics = inspect_hdf(neg_hdf)
+    assert neg_metrics.completion_verified is False
+    assert "Completed Successfully" in neg_metrics.summary_message
+    assert classify_qa(neg_metrics, _make_config(tmp_path)) is PlanState.FAILED
+
+    # Positive unsteady flags pass even if unrelated Post Process Steady summary failed.
+    pos_hdf = tmp_path / "PosFlag.p01.hdf"
+    _write_unsteady_hdf(pos_hdf, messages="Unsteady Flow Computations\nComplete Process\n")
+    with h5py.File(pos_hdf, "r+") as handle:
+        ec = handle.create_group("Event Conditions")
+        ec.attrs["Completed Successfully"] = np.bytes_("True")
+        handle["Results/Unsteady/Summary"].attrs["Solution"] = np.bytes_(
+            "Unsteady Finished Successfully"
+        )
+        post_steady = handle.create_group("Results/Post Process/Steady/Summary")
+        post_steady.attrs["Solution"] = np.bytes_("Steady failed to run")
+
+    pos_metrics = inspect_hdf(pos_hdf)
+    assert pos_metrics.completion_verified is True
+    assert classify_qa(pos_metrics, _make_config(tmp_path)) is PlanState.COMPLETED

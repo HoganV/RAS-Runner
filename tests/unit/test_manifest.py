@@ -405,3 +405,70 @@ def test_export_csv_and_markdown_reports(tmp_path: Path) -> None:
 
     # No leftover temporary files.
     assert list(csv_out.parent.glob("*.tmp")) == []
+
+
+def test_export_csv_and_markdown_reject_overwriting_input_manifest(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path, selected_plans=["01"])
+    dest = tmp_path / "dest_no_overwrite"
+    writer = ManifestWriter(cfg, dest, [_make_job("01", state=PlanState.COMPLETED)])
+    writer.write()
+
+    original_bytes = writer.path.read_bytes()
+    candidate_targets = [
+        writer.path,
+        writer.path.parent / "." / writer.path.name,
+        writer.path.parent / writer.path.name.upper(),
+    ]
+
+    for target in candidate_targets:
+        with pytest.raises(ValueError, match="must not overwrite input manifest"):
+            export_csv(writer.path, target)
+        with pytest.raises(ValueError, match="must not overwrite input manifest"):
+            export_markdown(writer.path, target)
+
+    assert writer.path.read_bytes() == original_bytes
+
+
+def test_export_markdown_formats_small_volume_errors_without_rounding_to_zero(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_config(tmp_path, selected_plans=["01", "02", "03", "04", "05"])
+    jobs = [
+        _make_job(
+            "01",
+            state=PlanState.COMPLETED,
+            qa=PlanQaMetrics(completion_verified=True, volume_error_pct=0.0010475),
+        ),
+        _make_job(
+            "02",
+            state=PlanState.COMPLETED,
+            qa=PlanQaMetrics(completion_verified=True, volume_error_pct=0.000404),
+        ),
+        _make_job(
+            "03",
+            state=PlanState.COMPLETED,
+            qa=PlanQaMetrics(completion_verified=True, volume_error_pct=-0.0010475),
+        ),
+        _make_job(
+            "04",
+            state=PlanState.COMPLETED,
+            qa=PlanQaMetrics(completion_verified=True, volume_error_pct=0.0),
+        ),
+        _make_job(
+            "05",
+            state=PlanState.COMPLETED,
+            qa=PlanQaMetrics(completion_verified=True, volume_error_pct=1.75),
+        ),
+    ]
+    writer = ManifestWriter(cfg, tmp_path / "dest_small_vol", jobs)
+    writer.write()
+
+    md_out = tmp_path / "small_vol_report.md"
+    export_markdown(writer.path, md_out)
+    md_text = md_out.read_text(encoding="utf-8")
+
+    assert "| 0.001048% |" in md_text
+    assert "| 0.000404% |" in md_text
+    assert "| -0.001048% |" in md_text
+    assert "| 0.00% |" in md_text
+    assert "| 1.75% |" in md_text

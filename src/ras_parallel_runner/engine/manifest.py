@@ -474,10 +474,30 @@ def _csv_cell(value: Any) -> str:
     return str(value)
 
 
+def _validate_export_output_path(manifest_path: Path, output_path: Path) -> Path:
+    """Validate that ``output_path`` is non-empty and will not overwrite ``manifest_path``."""
+    if output_path is None or not str(output_path).strip():
+        raise ValueError("output_path must be a non-empty path")
+    src = Path(manifest_path)
+    out = Path(output_path)
+
+    same_target = _normalize_path_key(src) == _normalize_path_key(out)
+    if not same_target:
+        try:
+            same_target = src.exists() and out.exists() and os.path.samefile(src, out)
+        except OSError:
+            same_target = False
+    if same_target:
+        raise ValueError(
+            f"Export output_path must not overwrite input manifest_path: {out}"
+        )
+    return out
+
+
 def export_csv(manifest_path: Path, output_path: Path) -> None:
     """Export per-plan run summary and QA metrics from ``manifest_path`` to CSV."""
+    out = _validate_export_output_path(manifest_path, output_path)
     data = _load_manifest(manifest_path)
-    out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
     tmp_path: Path | None = None
@@ -525,6 +545,18 @@ def _md_float(value: Any, *, precision: int = 2, suffix: str = "") -> str:
     return f"{parsed:.{precision}f}{suffix}"
 
 
+def _md_volume_error_pct(value: Any) -> str:
+    """Format volume error percentage so small non-zero values do not round to ``0.00%``."""
+    parsed = _finite_float_or_none(value)
+    if parsed is None:
+        return "--"
+    if parsed == 0.0:
+        return "0.00%"
+    if abs(parsed) < 0.01:
+        return f"{parsed:.4g}%"
+    return f"{parsed:.2f}%"
+
+
 def _md_wsel(value: Any) -> str:
     parsed = _finite_float_or_none(value)
     if parsed is None:
@@ -534,6 +566,7 @@ def _md_wsel(value: Any) -> str:
 
 def export_markdown(manifest_path: Path, output_path: Path) -> None:
     """Export a structured Markdown QA report from ``manifest_path``."""
+    out = _validate_export_output_path(manifest_path, output_path)
     data = _load_manifest(manifest_path)
     project = data.get("project") if isinstance(data.get("project"), dict) else {}
     hecras = data.get("hecras") if isinstance(data.get("hecras"), dict) else {}
@@ -610,7 +643,7 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
                     _md_float(record.get("wall_seconds"), precision=2),
                     _md_float(record.get("solver_seconds"), precision=2),
                     _md_float(record.get("geompre_seconds"), precision=2),
-                    _md_float(record.get("volume_error_pct"), precision=2, suffix="%"),
+                    _md_volume_error_pct(record.get("volume_error_pct")),
                     _md_wsel(record.get("max_wsel_error")),
                     _md_escape(record.get("warning_count", 0)),
                     _md_escape(record.get("error_count", 0)),
@@ -636,4 +669,4 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
         lines.extend(["", "## Artifacts & Diagnostics", "", *artifact_lines])
 
     lines.append("")
-    _atomic_write_text(Path(output_path), "\n".join(lines))
+    _atomic_write_text(out, "\n".join(lines))
