@@ -8,10 +8,12 @@ from pathlib import Path
 import pytest
 
 from ras_parallel_runner.engine.progress_parser import (
+    DEFAULT_BCO_POLL_MAX_BYTES,
     ProgressParser,
     SimulationWindow,
     classify_bco_log_level,
     is_notable_bco_line,
+    is_relevant_bco_line,
     parse_hecras_datetime,
     parse_plan_simulation_window,
     parse_simulation_date_line,
@@ -272,3 +274,129 @@ def test_bco_incremental_tailing_partial_lines_and_truncation(tmp_path: Path) ->
     lines, snap = parser.poll_bco_file(bco_file)
     assert lines == ["Complete Process"]
     assert snap.complete_process_seen is True
+
+
+def test_fast_skip_numeric_and_hydraulic_rows_preserves_all_signals() -> None:
+    noise_lines = [
+        "10  15370.43   945.21   0.0001   2345.67   -0.002",
+        "   -123.45  0.0000  9999.99  1.23E-04",
+        "*** Start of New Time Step ***",
+        "Solving for Time Window",
+        "Iter   River   Reach   RS   WSEL   Q",
+        "10 White 15370.43 945.21 2D Interior Area 0.001",
+    ]
+    for line in noise_lines:
+        assert not is_notable_bco_line(line)
+        assert not is_relevant_bco_line(line)
+        assert classify_bco_log_level(line) == "INFO"
+
+    signal_lines = [
+        "Starting Geometry Preprocessor",
+        "Computing 2D Hydraulic Property Tables ... 40%",
+        "Starting Unsteady Flow Computations",
+        "01JAN2024 06:00:00",
+        "!WARNING, USED COMPUTED CHANGES IN FLOW AND STAGE AT MINIMUM ERROR.",
+        "ERROR: Solution diverged at cell 12",
+        "forrtl: severe (157): Program Exception",
+        "Starting Post Processor",
+        "Starting Floodplain Mapping",
+        "Complete Process",
+    ]
+    for line in signal_lines:
+        assert is_relevant_bco_line(line), f"Expected signal line to stay relevant: {line!r}"
+
+    assert classify_bco_log_level(
+        "!WARNING, USED COMPUTED CHANGES IN FLOW AND STAGE AT MINIMUM ERROR."
+    ) == "WARNING"
+    assert classify_bco_log_level("ERROR: Solution diverged at cell 12") == "ERROR"
+    assert classify_bco_log_level("forrtl: severe (157): Program Exception") == "ERROR"
+
+    window = SimulationWindow(
+        start=datetime(2024, 1, 1, 0, 0, 0),
+        end=datetime(2024, 1, 2, 0, 0, 0),
+    )
+    parser = ProgressParser(is_steady=False, sim_window=window)
+    bulk = (
+        ["Starting Unsteady Flow Computations"]
+        + [f"  {i:5d}  15370.43   945.21   0.0001   2345.67" for i in range(5000)]
+        + ["  01JAN2024 12:00:00"]
+        + [f"10 White {i}.00 945.21 2D Interior Area" for i in range(2000)]
+        + ["!WARNING, USED COMPUTED CHANGES IN FLOW AND STAGE AT MINIMUM ERROR."]
+        + ["  01JAN2024 24:00:00"]
+    )
+    snap = parser.feed_lines(bulk)
+    assert snap.stage == "Unsteady Flow Simulation"
+    assert snap.sim_time == "01JAN2024 24:00:00"
+    assert snap.percent == pytest.approx(99.0)
+
+
+def test_poll_bco_file_bounded_max_bytes_partial_tail_and_final_flush(tmp_path: Path) -> None:
+    assert DEFAULT_BCO_POLL_MAX_BYTES > 0
+    plan_file = tmp_path / "Large.p01"
+    plan_file.write_text(
+        "Simulation Date=01JAN2024,0000,02JAN2024,0000\n",
+        encoding="utf-8",
+    )
+    bco_file = tmp_path / "Large.bco01"
+
+    numeric_block = [f"  {i:4d}  100.25  200.50  0.0001  -0.002" for i in range(60)]
+    expected_lines = [
+        "Starting Geometry Preprocessor",
+        "Computing 2D Hydraulic Property Tables ... 50%",
+        "Starting Unsteady Flow Computations",
+        *numeric_block[:30],
+        "01JAN2024 06:00:00",
+        "!WARNING, USED COMPUTED CHANGES IN FLOW AND STAGE AT MINIMUM ERROR — check cell",
+        *numeric_block[30:],
+        "01JAN2024 18:00:00",
+        "Complete Process",
+    ]
+    # Omit trailing newline to verify final flush delivers the last partial line.
+    raw_content = "\r\n".join(expected_lines)
+    bco_file.write_bytes(raw_content.encode("utf-8"))
+
+    # 1. Public contract (notable_only=False) with tiny max_bytes=256.
+    parser_all = ProgressParser(is_steady=False, plan_file=plan_file)
+    collected_all: list[str] = []
+    ticks = 0
+    while parser_all.has_unread_bco_bytes(bco_file):
+        prev_off = parser_all.bco_offset
+        chunk_lines, _ = parser_all.poll_bco_file(bco_file, max_bytes=256)
+        assert 0 < (parser_all.bco_offset - prev_off) <= 256
+        collected_all.extend(chunk_lines)
+        ticks += 1
+
+    assert ticks > 5
+    expected_stripped = [ln.strip() for ln in expected_lines]
+    # Last line had no newline, so it must still be held in the partial-line buffer.
+    assert collected_all == expected_stripped[:-1]
+    assert parser_all.snapshot.complete_process_seen is False
+
+    tail_lines, snap_all = parser_all.poll_bco_file(bco_file, flush=True, max_bytes=256)
+    collected_all.extend(tail_lines)
+    assert collected_all == expected_stripped
+    assert snap_all.sim_time == "01JAN2024 18:00:00"
+    assert snap_all.percent == pytest.approx(99.0)
+    assert snap_all.complete_process_seen is True
+
+    # 2. notable_only=True yields identical snapshot while returning only notable lines.
+    parser_notable = ProgressParser(is_steady=False, plan_file=plan_file)
+    collected_notable: list[str] = []
+    while parser_notable.has_unread_bco_bytes(bco_file):
+        chunk_lines, _ = parser_notable.poll_bco_file(
+            bco_file, max_bytes=256, notable_only=True
+        )
+        collected_notable.extend(chunk_lines)
+    tail_notable, snap_notable = parser_notable.poll_bco_file(
+        bco_file, flush=True, max_bytes=256, notable_only=True
+    )
+    collected_notable.extend(tail_notable)
+
+    assert snap_notable.stage == snap_all.stage
+    assert snap_notable.sim_time == snap_all.sim_time
+    assert snap_notable.percent == snap_all.percent
+    assert snap_notable.complete_process_seen is True
+    assert collected_notable == [ln for ln in expected_lines if is_notable_bco_line(ln)]
+
+    with pytest.raises(ValueError, match="max_bytes"):
+        parser_all.poll_bco_file(bco_file, max_bytes=0)

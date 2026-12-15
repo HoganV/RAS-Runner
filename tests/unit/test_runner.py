@@ -358,6 +358,53 @@ def _fake_worker_spawns_grandchild_and_sleeps(
             grandchild.kill()
 
 
+def _fake_worker_large_numeric_bco(
+    request: WorkerRequest, msg_queue: Any, start_gate: Any
+) -> None:
+    """Write a multi-chunk synthetic `.bco##` packed with numeric rows and key signals."""
+    assert start_gate.wait(timeout=15.0)
+    bco = request.staged_prj.parent / f"{request.staged_prj.stem}.bco{request.plan_number}"
+
+    numeric_rows = "".join(
+        f"  {i:5d}  15370.43   945.21   0.0001   2345.67   -0.002\n"
+        for i in range(400)
+    )
+    iter_rows = "".join(
+        f"10 White {i:4d}.00 945.21 2D Interior Area 0.001\n"
+        for i in range(200)
+    )
+
+    bco.write_text(
+        "Starting Geometry Preprocessor\n"
+        "Starting Unsteady Flow Computations\n"
+        + numeric_rows
+        + "01JAN2024 06:00:00\n",
+        encoding="utf-8",
+    )
+    time.sleep(0.15)
+
+    with bco.open("a", encoding="utf-8") as handle:
+        handle.write(
+            iter_rows
+            + "!WARNING, USED COMPUTED CHANGES IN FLOW AND STAGE AT MINIMUM ERROR.\n"
+            + numeric_rows
+            + "01JAN2024 18:00:00\n"
+            + "Complete Process"  # Deliberately omit trailing newline to test final flush
+        )
+    time.sleep(0.15)
+
+    msg_queue.put(
+        {
+            "kind": "result",
+            "ok": True,
+            "success": True,
+            "verified": True,
+            "error": "",
+            "details": {},
+        }
+    )
+
+
 # ---------------------------------------------------------------------------
 # 1. In-process `execute_ras_plan` contract tests (faked ras_commander)
 # ---------------------------------------------------------------------------
@@ -647,6 +694,40 @@ def test_queue_execution_callback_matches_rascmdr_call_signatures() -> None:
     log_texts = [m["text"] for m in sent if m["kind"] == "log"]
     assert any("C:\\HEC-RAS\\Ras.exe -c Demo.prj Demo.p01" in t for t in log_texts)
     assert any("PID 9876" in t for t in log_texts)
+
+
+def test_queue_execution_callback_filters_numeric_and_iteration_flood() -> None:
+    """High-volume numeric/hydraulic rows must not flood IPC while all signals pass through."""
+    sent: list[dict[str, Any]] = []
+    cb = _QueueExecutionCallback(sent.append)
+
+    chunk = "\n".join(
+        [
+            "Starting Geometry Preprocessor",
+            "Computing 2D Hydraulic Property Tables ... 50%",
+            "Starting Unsteady Flow Computations",
+            *[f"  {i:5d}  15370.43   945.21   0.0001   2345.67" for i in range(1000)],
+            "*** Start of New Time Step ***",
+            "Solving for Time Window",
+            "10 White 15370.43 945.21 2D Interior Area 0.001",
+            "01JAN2024 12:00:00",
+            "!WARNING, USED COMPUTED CHANGES IN FLOW AND STAGE AT MINIMUM ERROR.",
+            "ERROR: Solution diverged at cell 9",
+            "Complete Process",
+        ]
+    )
+    cb.on_exec_message("01", chunk)
+
+    bco_texts = [m["text"] for m in sent if m["kind"] == "bco_msg"]
+    assert bco_texts == [
+        "Starting Geometry Preprocessor",
+        "Computing 2D Hydraulic Property Tables ... 50%",
+        "Starting Unsteady Flow Computations",
+        "01JAN2024 12:00:00",
+        "!WARNING, USED COMPUTED CHANGES IN FLOW AND STAGE AT MINIMUM ERROR.",
+        "ERROR: Solution diverged at cell 9",
+        "Complete Process",
+    ]
 
 
 def test_sanitize_frozen_dll_search_path(
@@ -1135,3 +1216,37 @@ def test_plan_runner_bounds_hung_teardown_after_terminal_result(tmp_path: Path) 
     with pytest.raises(RuntimeError, match="Solver crashed before hang"):
         runner2.run(cfg2, plan1, staged2, 2, lambda _e: None, threading.Event())
     assert (time.monotonic() - t1) < 10.0
+
+
+def test_plan_runner_bounded_bco_polling_handles_large_numeric_bco(tmp_path: Path) -> None:
+    """Bounded per-tick BCO polling preserves timestamps, warnings, and final flush."""
+    with pytest.raises(ValueError, match="bco_poll_max_bytes"):
+        PlanRunner(bco_poll_max_bytes=0)
+
+    staged_prj, _, fake_exe = _make_staged_project(tmp_path / "w_large_bco", plan_number="01")
+    config = _make_config(staged_prj, fake_exe, plan_number="01")
+    plan = PlanDescriptor(plan_number="01", is_steady=False)
+
+    events: list[object] = []
+    runner = PlanRunner(
+        poll_interval_seconds=0.04,
+        bco_poll_interval_seconds=0.05,
+        bco_poll_max_bytes=2048,  # Forces many bounded chunks + catchup + final flush
+        worker_target=_fake_worker_large_numeric_bco,
+    )
+
+    assert runner.run(config, plan, staged_prj, 1, events.append, threading.Event()) is None
+
+    progress_events = [ev for ev in events if isinstance(ev, PlanProgressEvent)]
+    log_events = [ev for ev in events if isinstance(ev, LogEvent)]
+
+    assert progress_events[-1].stage == "Completed"
+    assert progress_events[-1].percent == 100.0
+    assert progress_events[-1].sim_time == "01JAN2024 18:00:00"
+    assert any(ev.sim_time == "01JAN2024 06:00:00" for ev in progress_events)
+
+    warning_logs = [ev.text for ev in log_events if ev.level == "WARNING"]
+    assert any("MINIMUM ERROR" in text for text in warning_logs)
+    # Numeric table rows and routine hydraulic rows must never leak into logs.
+    assert not any("15370.43" in ev.text for ev in log_events)
+    assert not any("2D Interior Area" in ev.text for ev in log_events)

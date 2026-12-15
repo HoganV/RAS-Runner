@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ras_parallel_runner.engine.progress_parser import is_relevant_bco_line
 from ras_parallel_runner.logging_config import ensure_standard_streams
 
 logger = logging.getLogger(__name__)
@@ -122,7 +123,7 @@ class _QueueExecutionCallback:
             return
         for raw_line in str(message).splitlines():
             cleaned = raw_line.strip()
-            if cleaned:
+            if cleaned and is_relevant_bco_line(cleaned):
                 self._safe_send({"kind": "bco_msg", "text": cleaned})
 
     def on_exec_complete(

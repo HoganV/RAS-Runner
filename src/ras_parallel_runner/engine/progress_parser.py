@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import codecs
 import re
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+
+# Bounded `.bco##` incremental polling & streaming constants.
+DEFAULT_BCO_POLL_MAX_BYTES: int = 1 * 1024 * 1024  # 1 MiB per live poll tick
+_BCO_STREAM_CHUNK_BYTES: int = 512 * 1024  # 512 KiB streaming read chunk
+_MAX_BCO_PENDING_CHARS: int = 64 * 1024  # Safety cap for malformed lines without '\n'
+
+_HAS_ALPHA_RE = re.compile(r"[A-Za-z]")
+_HAS_ALPHA_OR_PCT_RE = re.compile(r"[A-Za-z%]")
+_HAS_DIGIT_RE = re.compile(r"\d")
 
 _MONTHS: dict[str, int] = {
     "JAN": 1,
@@ -248,20 +258,105 @@ def parse_plan_simulation_window(plan_file: Path) -> SimulationWindow | None:
 _WARNING_LINE_RE = re.compile(r"\bwarning\b\s*[:\-]?", re.IGNORECASE)
 
 
+def _has_stage_candidate(lower: str) -> bool:
+    return (
+        "steady" in lower
+        or "geometr" in lower
+        or "post" in lower
+        or "floodplain" in lower
+        or "mapper" in lower
+        or "hdf" in lower
+        or "computing" in lower
+        or "processing" in lower
+    )
+
+
+def _has_error_candidate(lower: str) -> bool:
+    return (
+        "error" in lower
+        or "failed" in lower
+        or "simulation" in lower
+        or "stopped" in lower
+        or "divergen" in lower
+        or "forrtl" in lower
+    )
+
+
+def _has_notable_candidate(lower: str) -> bool:
+    return (
+        "warning" in lower
+        or "error" in lower
+        or "starting" in lower
+        or "finished" in lower
+        or "complete" in lower
+        or "divergen" in lower
+        or "unstable" in lower
+        or "failed" in lower
+        or "forrtl" in lower
+        or "post" in lower
+        or "preprocessor" in lower
+        or "floodplain" in lower
+    )
+
+
+def _has_month_candidate(lower: str) -> bool:
+    return (
+        "jan" in lower
+        or "feb" in lower
+        or "mar" in lower
+        or "apr" in lower
+        or "may" in lower
+        or "jun" in lower
+        or "jul" in lower
+        or "aug" in lower
+        or "sep" in lower
+        or "oct" in lower
+        or "nov" in lower
+        or "dec" in lower
+    )
+
+
 def is_notable_bco_line(line: str) -> bool:
     """Return True if a `.bco##` line should be surfaced in the user log stream."""
     stripped = line.strip()
-    if not stripped:
+    if not stripped or _HAS_ALPHA_RE.search(stripped) is None:
         return False
-    return bool(_NOTABLE_LINE_RE.search(stripped))
+    if not _has_notable_candidate(stripped.lower()):
+        return False
+    return _NOTABLE_LINE_RE.search(stripped) is not None
+
+
+def is_relevant_bco_line(line: str) -> bool:
+    """Return True if a `.bco##` / callback line may carry progress, stage, error, or log signal.
+
+    Cheaply rejects pure-numeric and routine hydraulic table rows so high-volume
+    `.bco##` streams do not flood IPC queues, while preserving every warning,
+    error, percentage, simulation timestamp, stage transition, completion marker,
+    and notable log line.
+    """
+    stripped = line.strip()
+    if not stripped or _HAS_ALPHA_OR_PCT_RE.search(stripped) is None:
+        return False
+    lower = stripped.lower()
+    if (
+        _has_notable_candidate(lower)
+        or _has_stage_candidate(lower)
+        or _has_error_candidate(lower)
+        or "%" in stripped
+    ):
+        return True
+    return _HAS_DIGIT_RE.search(stripped) is not None and _has_month_candidate(lower)
 
 
 def classify_bco_log_level(line: str) -> str:
     """Return a log level (`ERROR`, `WARNING`, or `INFO`) for a `.bco##` line."""
     stripped = line.strip()
-    if _ERROR_LINE_RE.search(stripped):
+    if not stripped or _HAS_ALPHA_RE.search(stripped) is None:
+        return "INFO"
+    lower = stripped.lower()
+    if _has_error_candidate(lower) and _ERROR_LINE_RE.search(stripped):
         return "ERROR"
-    if _WARNING_LINE_RE.search(stripped):
+    if "warning" in lower and _WARNING_LINE_RE.search(stripped):
         return "WARNING"
     return "INFO"
 
@@ -307,9 +402,25 @@ class ProgressParser:
         self._error_detected: bool = False
         self._error_message: str = ""
 
-        # Incremental `.bco##` byte offset and partial-line buffer.
+        # Incremental `.bco##` byte offset, UTF-8 decoder, and partial-line buffer.
         self._bco_offset: int = 0
         self._bco_pending: str = ""
+        self._bco_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    @property
+    def bco_offset(self) -> int:
+        """Return the current byte offset tailed in the `.bco##` file."""
+        return self._bco_offset
+
+    def has_unread_bco_bytes(self, bco_path: Path) -> bool:
+        """Return True if ``bco_path`` currently has unread bytes beyond ``bco_offset``."""
+        try:
+            if not bco_path.is_file():
+                return False
+            file_size = bco_path.stat().st_size
+            return file_size > self._bco_offset or (0 < file_size < self._bco_offset)
+        except OSError:
+            return False
 
     @property
     def snapshot(self) -> ProgressSnapshot:
@@ -331,46 +442,59 @@ class ProgressParser:
             self._transition_stage(cleaned)
         return self.snapshot
 
-    def feed_line(self, line: str) -> ProgressSnapshot:
-        """Process a single log or `.bco##` line and return the updated snapshot."""
-        stripped = line.strip()
-        if not stripped:
-            return self.snapshot
+    def _feed_stripped_line(self, stripped: str, *, lower: str | None = None) -> None:
+        """Fast-path a single non-empty, already-stripped line into parser state."""
+        if lower is None:
+            if _HAS_ALPHA_OR_PCT_RE.search(stripped) is None:
+                return
+            lower = stripped.lower()
 
         # 1. Detect stage transitions.
-        for pattern, stage_name in _STAGE_PATTERNS:
-            if pattern.search(stripped):
-                self._transition_stage(stage_name)
-                break
+        if _has_stage_candidate(lower):
+            for pattern, stage_name in _STAGE_PATTERNS:
+                if pattern.search(stripped):
+                    self._transition_stage(stage_name)
+                    break
 
         # 2. Detect completion signal.
-        if _COMPLETE_PROCESS_RE.search(stripped):
+        if "complete" in lower and _COMPLETE_PROCESS_RE.search(stripped):
             self._complete_process_seen = True
             if not self.is_steady and self._percent is not None:
                 self._percent = max(self._percent, 99.0)
                 self._eta_seconds = 0.0
 
         # 3. Detect diagnostic error / divergence signals.
-        if _ERROR_LINE_RE.search(stripped):
+        if _has_error_candidate(lower) and _ERROR_LINE_RE.search(stripped):
             self._error_detected = True
             if not self._error_message:
                 self._error_message = stripped
 
         # 4. Extract progress (unsteady only; steady stays indeterminate).
         if not self.is_steady:
-            updated_pct = self._extract_simulation_timestamp_progress(stripped)
-            if updated_pct is None:
-                updated_pct = self._extract_explicit_percent(stripped)
+            updated_pct: float | None = None
+            if _HAS_DIGIT_RE.search(stripped) is not None and _has_month_candidate(lower):
+                updated_pct = self._extract_simulation_timestamp_progress(
+                    stripped, lower=lower
+                )
+            if updated_pct is None and "%" in stripped:
+                updated_pct = self._extract_explicit_percent(stripped, lower=lower)
 
             if updated_pct is not None:
                 self._apply_percent(updated_pct)
 
+    def feed_line(self, line: str) -> ProgressSnapshot:
+        """Process a single log or `.bco##` line and return the updated snapshot."""
+        stripped = line.strip()
+        if stripped:
+            self._feed_stripped_line(stripped)
         return self.snapshot
 
     def feed_lines(self, lines: Iterable[str]) -> ProgressSnapshot:
         """Process a sequence of lines in order and return the final snapshot."""
         for line in lines:
-            self.feed_line(line)
+            stripped = line.strip()
+            if stripped:
+                self._feed_stripped_line(stripped)
         return self.snapshot
 
     def poll_bco_file(
@@ -378,14 +502,59 @@ class ProgressParser:
         bco_path: Path,
         *,
         flush: bool = False,
+        max_bytes: int | None = DEFAULT_BCO_POLL_MAX_BYTES,
+        notable_only: bool = False,
     ) -> tuple[list[str], ProgressSnapshot]:
         """Tail newly appended bytes from a `.bco##` file and feed complete lines.
 
         Handles missing files, file truncation/recreation, and partial trailing lines.
-        Pass ``flush=True`` once the worker process has exited to flush any trailing
-        line that did not end with a newline.
+        Reads are streamed in bounded chunks and capped at ``max_bytes`` per live tick
+        (when ``flush=False``) to keep memory bounded and cancellation responsive on
+        very large `.bco##` files.
+
+        Pass ``flush=True`` once the worker process has exited to stream any remaining
+        bytes to EOF and flush any trailing line that did not end with a newline.
+        Pass ``notable_only=True`` to still feed every line into parser state while
+        returning only notable lines (``is_notable_bco_line``) to avoid allocating
+        large line lists.
         """
+        if max_bytes is not None and max_bytes <= 0:
+            raise ValueError("max_bytes must be > 0 or None")
+
         new_lines: list[str] = []
+
+        def _process_raw_line(part: str) -> None:
+            if notable_only:
+                if not part or _HAS_ALPHA_OR_PCT_RE.search(part) is None:
+                    return
+                stripped = part.strip()
+                if not stripped:
+                    return
+                lower = stripped.lower()
+                self._feed_stripped_line(stripped, lower=lower)
+                if _has_notable_candidate(lower) and _NOTABLE_LINE_RE.search(stripped) is not None:
+                    new_lines.append(stripped)
+            else:
+                stripped = part.strip()
+                if not stripped:
+                    return
+                new_lines.append(stripped)
+                self._feed_stripped_line(stripped)
+
+        def _consume_decoded_text(decoded: str) -> None:
+            if not decoded:
+                return
+            text = self._bco_pending + decoded
+            if "\r" in text:
+                text = text.replace("\r\n", "\n").replace("\r", "\n")
+            parts = text.split("\n")
+            self._bco_pending = parts[-1]
+            for part in parts[:-1]:
+                _process_raw_line(part)
+            if len(self._bco_pending) > _MAX_BCO_PENDING_CHARS:
+                # Safety cap against malformed lines with no newline.
+                _process_raw_line(self._bco_pending)
+                self._bco_pending = ""
 
         try:
             if bco_path.is_file():
@@ -394,30 +563,49 @@ class ProgressParser:
                     # File was recreated or truncated by a new run.
                     self._bco_offset = 0
                     self._bco_pending = ""
+                    self._bco_decoder.reset()
 
-                if file_size > self._bco_offset:
-                    with bco_path.open("rb") as handle:
-                        handle.seek(self._bco_offset)
-                        chunk = handle.read(file_size - self._bco_offset)
-                    self._bco_offset += len(chunk)
+                if flush or file_size > self._bco_offset:
+                    chunk_limit = (
+                        min(_BCO_STREAM_CHUNK_BYTES, max_bytes)
+                        if max_bytes is not None
+                        else _BCO_STREAM_CHUNK_BYTES
+                    )
+                    remaining = None if flush else (file_size - self._bco_offset)
+                    if remaining is not None and max_bytes is not None:
+                        remaining = min(remaining, max_bytes)
 
-                    text = self._bco_pending + chunk.decode("utf-8", errors="replace")
-                    text = text.replace("\r\n", "\n").replace("\r", "\n")
-                    parts = text.split("\n")
-                    self._bco_pending = parts[-1]
-                    for part in parts[:-1]:
-                        stripped = part.strip()
-                        if stripped:
-                            new_lines.append(stripped)
+                    if remaining is None or remaining > 0:
+                        with bco_path.open("rb") as handle:
+                            handle.seek(self._bco_offset)
+                            while True:
+                                to_read = (
+                                    chunk_limit
+                                    if remaining is None
+                                    else min(chunk_limit, remaining)
+                                )
+                                if to_read <= 0:
+                                    break
+                                raw = handle.read(to_read)
+                                if not raw:
+                                    break
+                                self._bco_offset += len(raw)
+                                if remaining is not None:
+                                    remaining -= len(raw)
+                                _consume_decoded_text(
+                                    self._bco_decoder.decode(raw, final=False)
+                                )
         except OSError:
             pass
 
-        if flush and self._bco_pending.strip():
-            new_lines.append(self._bco_pending.strip())
-            self._bco_pending = ""
-
-        if new_lines:
-            self.feed_lines(new_lines)
+        if flush:
+            tail_decoded = self._bco_decoder.decode(b"", final=True)
+            if tail_decoded:
+                _consume_decoded_text(tail_decoded)
+            if self._bco_pending:
+                _process_raw_line(self._bco_pending)
+                self._bco_pending = ""
+            self._bco_decoder.reset()
 
         return new_lines, self.snapshot
 
@@ -434,9 +622,11 @@ class ProgressParser:
                 self._percent = 0.0
                 self._sim_time = ""
 
-    def _extract_simulation_timestamp_progress(self, line: str) -> float | None:
-        lower = line.lower()
-        if any(marker in lower for marker in _WALL_CLOCK_MARKERS):
+    def _extract_simulation_timestamp_progress(
+        self, line: str, *, lower: str | None = None
+    ) -> float | None:
+        low = line.lower() if lower is None else lower
+        if any(marker in low for marker in _WALL_CLOCK_MARKERS):
             return None
 
         match = _SIM_TIMESTAMP_RE.search(line)
@@ -469,9 +659,11 @@ class ProgressParser:
         raw_pct = (elapsed_sim / self.sim_window.total_seconds) * 100.0
         return max(0.0, min(99.0, raw_pct))
 
-    def _extract_explicit_percent(self, line: str) -> float | None:
-        lower = line.lower()
-        if any(marker in lower for marker in _NON_PROGRESS_PERCENT_MARKERS):
+    def _extract_explicit_percent(
+        self, line: str, *, lower: str | None = None
+    ) -> float | None:
+        low = line.lower() if lower is None else lower
+        if any(marker in low for marker in _NON_PROGRESS_PERCENT_MARKERS):
             return None
 
         match = _EXPLICIT_PERCENT_RE.search(line)

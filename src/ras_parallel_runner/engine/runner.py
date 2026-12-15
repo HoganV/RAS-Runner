@@ -17,6 +17,7 @@ from typing import Any
 from ras_parallel_runner.engine._win_job import WindowsJobObject
 from ras_parallel_runner.engine._worker_proc import WorkerRequest, worker_main
 from ras_parallel_runner.engine.progress_parser import (
+    DEFAULT_BCO_POLL_MAX_BYTES,
     ProgressParser,
     ProgressSnapshot,
     classify_bco_log_level,
@@ -96,6 +97,7 @@ class PlanRunner:
         *,
         poll_interval_seconds: float = 0.2,
         bco_poll_interval_seconds: float = 1.0,
+        bco_poll_max_bytes: int = DEFAULT_BCO_POLL_MAX_BYTES,
         teardown_grace_seconds: float = 5.0,
         worker_target: Callable[..., None] | None = None,
     ) -> None:
@@ -103,10 +105,13 @@ class PlanRunner:
             raise ValueError("poll_interval_seconds must be > 0")
         if bco_poll_interval_seconds <= 0:
             raise ValueError("bco_poll_interval_seconds must be > 0")
+        if bco_poll_max_bytes <= 0:
+            raise ValueError("bco_poll_max_bytes must be > 0")
         if teardown_grace_seconds <= 0:
             raise ValueError("teardown_grace_seconds must be > 0")
         self._poll_interval = poll_interval_seconds
         self._bco_poll_interval = bco_poll_interval_seconds
+        self._bco_poll_max_bytes = bco_poll_max_bytes
         self._teardown_grace = teardown_grace_seconds
         self._worker_target: Callable[..., None] = worker_target or worker_main
 
@@ -352,11 +357,19 @@ class PlanRunner:
 
                 run_started_at = time.monotonic()
                 last_bco_poll = run_started_at
+                bco_catchup = False
 
                 while True:
                     # Drain IPC messages; block briefly on the first get so we stay
-                    # responsive without busy-spinning.
-                    wait_seconds = self._poll_interval
+                    # responsive without busy-spinning. When a large `.bco##` file has
+                    # unread bytes beyond the per-tick cap, keep the wait short so live
+                    # polling catches up in bounded chunks while checking cancellation
+                    # and timeout on every iteration.
+                    wait_seconds = (
+                        min(self._poll_interval, 0.02)
+                        if bco_catchup
+                        else self._poll_interval
+                    )
                     if config.max_runtime_seconds is not None:
                         remaining = config.max_runtime_seconds - (
                             time.monotonic() - run_started_at
@@ -364,15 +377,32 @@ class PlanRunner:
                         wait_seconds = min(wait_seconds, max(0.02, remaining))
                     drain_queue(initial_wait=wait_seconds)
 
+                    if cancel.is_set():
+                        terminate_owned_tree(job)
+                        emit_worker_status(f"{plan_tag}: Cancelled")
+                        emit_log(
+                            "WARNING",
+                            f"Cancelled {plan_tag}; terminated worker {worker_id} process tree.",
+                        )
+                        raise RuntimeError(f"Plan {plan_tag} was cancelled.")
+
                     now = time.monotonic()
-                    if now - last_bco_poll >= self._bco_poll_interval:
+                    if bco_catchup or (now - last_bco_poll >= self._bco_poll_interval):
                         last_bco_poll = now
-                        new_lines, snap = parser.poll_bco_file(staged_bco_file)
-                        if new_lines:
-                            maybe_emit_progress(snap)
-                            for line in new_lines:
-                                if is_notable_bco_line(line) and remember_log_line(line):
-                                    emit_log(classify_bco_log_level(line), line)
+                        prev_bco_offset = parser.bco_offset
+                        new_lines, snap = parser.poll_bco_file(
+                            staged_bco_file,
+                            max_bytes=self._bco_poll_max_bytes,
+                            notable_only=True,
+                        )
+                        maybe_emit_progress(snap)
+                        for line in new_lines:
+                            if remember_log_line(line):
+                                emit_log(classify_bco_log_level(line), line)
+                        bco_catchup = (
+                            parser.bco_offset != prev_bco_offset
+                            and parser.has_unread_bco_bytes(staged_bco_file)
+                        )
 
                     if cancel.is_set():
                         terminate_owned_tree(job)
@@ -441,12 +471,32 @@ class PlanRunner:
                     drain_queue(initial_wait=0.1, max_items=None)
                 drain_queue(max_items=None)
 
-                # Final `.bco##` flush for any trailing diagnostic lines.
-                final_lines, final_snap = parser.poll_bco_file(staged_bco_file, flush=True)
-                if final_lines:
+                # Final `.bco##` flush in bounded chunks so cancellation stays
+                # responsive and memory stays bounded on very large `.bco##` files.
+                final_snap = parser.snapshot
+                while not cancel.is_set() and parser.has_unread_bco_bytes(staged_bco_file):
+                    prev_bco_offset = parser.bco_offset
+                    chunk_lines, final_snap = parser.poll_bco_file(
+                        staged_bco_file,
+                        max_bytes=self._bco_poll_max_bytes,
+                        notable_only=True,
+                    )
+                    maybe_emit_progress(final_snap)
+                    for line in chunk_lines:
+                        if remember_log_line(line):
+                            emit_log(classify_bco_log_level(line), line)
+                    if parser.bco_offset == prev_bco_offset:
+                        break
+
+                if not cancel.is_set():
+                    final_lines, final_snap = parser.poll_bco_file(
+                        staged_bco_file,
+                        flush=True,
+                        notable_only=True,
+                    )
                     maybe_emit_progress(final_snap)
                     for line in final_lines:
-                        if is_notable_bco_line(line) and remember_log_line(line):
+                        if remember_log_line(line):
                             emit_log(classify_bco_log_level(line), line)
 
                 if cancel.is_set():
