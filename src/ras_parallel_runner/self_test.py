@@ -1,0 +1,430 @@
+"""Unattended offscreen self-test for source and frozen Windows builds.
+
+Verifies standard stream safety, core runtime dependencies, lazy ``ras_commander``
+APIs, synthetic project loading + HDF QA inspection, offscreen PySide6 GUI startup,
+and ``multiprocessing`` (``spawn``) worker startup without invoking HEC-RAS.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import multiprocessing
+import os
+import platform
+import sys
+import tempfile
+import traceback
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from ras_parallel_runner import __version__
+from ras_parallel_runner.logging_config import ensure_standard_streams
+
+logger = logging.getLogger(__name__)
+
+
+def _spawn_worker_probe(result_path: str) -> None:
+    """Child process entrypoint for verifying frozen ``spawn`` workers."""
+    ensure_standard_streams()
+    payload: dict[str, Any] = {
+        "ok": False,
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "executable": sys.executable,
+    }
+    try:
+        import h5py
+        import psutil
+        import ras_commander
+
+        resolved: dict[str, str] = {}
+        for symbol in (
+            "RasCmdr",
+            "RasPrj",
+            "init_ras_project",
+            "RasTcu",
+            "HdfResultsPlan",
+            "RasPlan",
+        ):
+            obj = getattr(ras_commander, symbol)
+            resolved[symbol] = getattr(obj, "__module__", type(obj).__name__)
+
+        win32_loaded = False
+        if sys.platform == "win32":
+            import win32con
+            import win32gui
+            import win32process
+
+            win32_loaded = all(
+                mod is not None for mod in (win32gui, win32con, win32process)
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            probe_hdf = Path(tmp) / "child_probe.hdf"
+            with h5py.File(probe_hdf, "w") as handle:
+                handle.attrs["probe"] = "ok"
+            with h5py.File(probe_hdf, "r") as handle:
+                assert handle.attrs["probe"] == "ok"
+
+        payload.update(
+            {
+                "ok": True,
+                "ras_commander_version": getattr(ras_commander, "__version__", "unknown"),
+                "h5py_version": h5py.__version__,
+                "psutil_version": psutil.__version__,
+                "win32_loaded": win32_loaded,
+                "resolved_symbols": resolved,
+            }
+        )
+    except Exception as exc:
+        payload["error"] = f"{type(exc).__name__}: {exc}"
+        payload["traceback"] = traceback.format_exc()
+
+    out = Path(result_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _run_check(name: str, fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    try:
+        details = fn()
+        return {"ok": True, "details": details}
+    except Exception as exc:
+        logger.exception("Self-test check '%s' failed", name)
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "traceback": traceback.format_exc(),
+        }
+
+
+def _check_streams_and_logging() -> dict[str, Any]:
+    ensure_standard_streams()
+    assert sys.stdout is not None
+    assert sys.stderr is not None
+    sys.stdout.write("")
+    sys.stdout.flush()
+    sys.stderr.write("")
+    sys.stderr.flush()
+    logger.info("Self-test unicode stream check: %s", "\u2550" * 4)
+    return {
+        "stdout_type": type(sys.stdout).__name__,
+        "stderr_type": type(sys.stderr).__name__,
+    }
+
+
+def _check_core_dependencies() -> dict[str, Any]:
+    import h5py
+    import numpy
+    import pandas
+    import psutil
+    import PySide6
+
+    cpu_logical = psutil.cpu_count(logical=True) or 0
+    assert cpu_logical >= 1, "psutil returned < 1 logical CPU"
+    mem_total = psutil.virtual_memory().total
+    assert mem_total > 0, "psutil returned invalid virtual_memory().total"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        probe_hdf = Path(tmp) / "probe.hdf"
+        with h5py.File(probe_hdf, "w") as handle:
+            handle.attrs["File Type"] = b"HEC-RAS Results"
+            handle.create_dataset("probe", data=numpy.array([1.0, 2.0, 3.0]))
+        with h5py.File(probe_hdf, "r") as handle:
+            values = handle["probe"][:].tolist()
+        assert values == [1.0, 2.0, 3.0]
+
+    win32_modules: list[str] = []
+    if sys.platform == "win32":
+        import pywintypes
+        import win32api
+        import win32con
+        import win32gui
+        import win32process
+
+        for mod in (pywintypes, win32api, win32con, win32gui, win32process):
+            win32_modules.append(mod.__name__)
+
+    return {
+        "PySide6": PySide6.__version__,
+        "h5py": h5py.__version__,
+        "hdf5": h5py.version.hdf5_version,
+        "numpy": numpy.__version__,
+        "pandas": pandas.__version__,
+        "psutil": psutil.__version__,
+        "cpu_logical": cpu_logical,
+        "win32_modules": win32_modules,
+    }
+
+
+def _check_ras_commander_apis() -> dict[str, Any]:
+    import ras_commander
+
+    required_symbols = {
+        "RasCmdr": ("compute_plan", "cancel_plan"),
+        "RasPrj": (),
+        "init_ras_project": (),
+        "RasTcu": ("is_accepted", "status"),
+        "HdfResultsPlan": (
+            "get_compute_messages",
+            "get_runtime_data",
+            "get_volume_accounting",
+            "get_unsteady_summary",
+        ),
+        "RasPlan": ("set_num_cores", "is_plan_steady_state"),
+        "ExecutionCallback": (),
+        "SynchronizedCallback": (),
+        "DialogWatchdog": (),
+    }
+
+    resolved: dict[str, dict[str, Any]] = {}
+    for name, attrs in required_symbols.items():
+        obj = getattr(ras_commander, name)
+        missing = [attr for attr in attrs if not callable(getattr(obj, attr, None))]
+        if missing:
+            raise AssertionError(
+                f"ras_commander.{name} missing callable attributes: {missing}"
+            )
+        resolved[name] = {
+            "module": getattr(obj, "__module__", type(obj).__name__),
+            "verified_callables": list(attrs),
+        }
+
+    return {
+        "ras_commander_version": getattr(ras_commander, "__version__", "unknown"),
+        "symbols": resolved,
+    }
+
+
+def _check_ras_commander_project_smoke() -> dict[str, Any]:
+    import h5py
+    from ras_commander import HdfResultsPlan, RasPlan, RasPrj, init_ras_project
+
+    with tempfile.TemporaryDirectory() as tmp:
+        project_dir = Path(tmp)
+        (project_dir / "SmokeProj.prj").write_text(
+            "Proj Title=Self Test Project\n"
+            "Current Plan=p01\n"
+            "Geom File=g01\n"
+            "Unsteady File=u01\n"
+            "Plan File=p01\n"
+            "English Units\n",
+            encoding="utf-8",
+        )
+        (project_dir / "SmokeProj.p01").write_text(
+            "Plan Title=Plan 01\n"
+            "Short Identifier=p01\n"
+            "Geom File=g01\n"
+            "Flow File=u01\n"
+            "Simulation Date=01JAN2020,0000,02JAN2020,0000\n"
+            "Computation Interval=1MIN\n",
+            encoding="utf-8",
+        )
+        (project_dir / "SmokeProj.g01").write_text("Geom Title=Geom 01\n", encoding="utf-8")
+        (project_dir / "SmokeProj.u01").write_text("Flow Title=Flow 01\n", encoding="utf-8")
+        (project_dir / "SmokeProj.rasmap").write_text(
+            "<RASMapper>\n"
+            "  <Version>2.0.0</Version>\n"
+            '  <Geometries Checked="True" Expanded="True">\n'
+            '    <Layer Name="Geom 01" Type="RASGeometry" Filename=".\\SmokeProj.g01.hdf" />\n'
+            "  </Geometries>\n"
+            "</RASMapper>\n",
+            encoding="utf-8",
+        )
+
+        hdf_path = project_dir / "SmokeProj.p01.hdf"
+        with h5py.File(hdf_path, "w") as handle:
+            handle.attrs["File Type"] = b"HEC-RAS Results"
+            summary = handle.create_group("Results/Summary")
+            summary.attrs["Compute Process"] = b"Complete Process"
+            handle.create_dataset(
+                "Results/Summary/Compute Messages (text)",
+                data=b"Complete Process\n",
+            )
+
+        prj = RasPrj()
+        init_ras_project(str(project_dir), "6.6", ras_object=prj)
+        assert len(prj.plan_df) == 1, f"Expected 1 plan row, got {len(prj.plan_df)}"
+        plan_num = str(prj.plan_df.iloc[0]["plan_number"])
+        assert plan_num == "01", f"Unexpected plan_number: {plan_num!r}"
+        is_steady = bool(RasPlan.is_plan_steady_state("01", ras_object=prj))
+        assert is_steady is False, "Expected unsteady plan classification"
+
+        messages = HdfResultsPlan.get_compute_messages(hdf_path)
+        assert "Complete Process" in (messages or ""), (
+            f"Unexpected compute messages: {messages!r}"
+        )
+
+        return {
+            "plan_count": len(prj.plan_df),
+            "plan_number": plan_num,
+            "is_steady": is_steady,
+            "compute_messages_verified": True,
+        }
+
+
+def _check_qt_gui_offscreen(argv: Sequence[str] | None) -> dict[str, Any]:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    from PySide6.QtCore import QLibraryInfo
+
+    from ras_parallel_runner.app import create_application, resolve_app_icon_path
+    from ras_parallel_runner.ui.main_window import MainWindow
+
+    plugins_path = Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath))
+    platforms_dir = plugins_path / "platforms"
+    assert platforms_dir.is_dir(), f"Qt platforms plugin directory missing: {platforms_dir}"
+
+    plugin_files = sorted(p.name for p in platforms_dir.iterdir() if p.is_file())
+    if sys.platform == "win32":
+        for required_plugin in ("qwindows.dll", "qoffscreen.dll"):
+            assert required_plugin in plugin_files, (
+                f"Missing required Qt platform plugin {required_plugin} in {platforms_dir}"
+            )
+
+    app = create_application(list(argv) if argv is not None else [sys.argv[0]])
+    icon_path = resolve_app_icon_path()
+    icon_loaded = not app.windowIcon().isNull()
+    if icon_path is not None:
+        assert icon_loaded, f"Application window icon failed to load from {icon_path}"
+
+    window = MainWindow()
+    try:
+        window.show()
+        app.processEvents()
+        title = window.windowTitle()
+        assert "RAS Parallel Runner" in title, f"Unexpected window title: {title!r}"
+        assert window.centralWidget() is not None, "MainWindow centralWidget is None"
+        return {
+            "platform_name": app.platformName(),
+            "plugins_path": str(plugins_path),
+            "platform_plugins": plugin_files,
+            "window_title": title,
+            "window_icon_path": str(icon_path) if icon_path is not None else None,
+            "window_icon_loaded": icon_loaded,
+        }
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def _check_multiprocessing_spawn(timeout_seconds: float) -> dict[str, Any]:
+    ctx = multiprocessing.get_context("spawn")
+    with tempfile.TemporaryDirectory() as tmp:
+        result_file = Path(tmp) / "mp_worker_result.json"
+        proc = ctx.Process(target=_spawn_worker_probe, args=(str(result_file),))
+        proc.start()
+        proc.join(timeout=timeout_seconds)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=5.0)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=5.0)
+            raise TimeoutError(
+                f"Spawned worker process did not exit within {timeout_seconds:.1f}s"
+            )
+
+        if proc.exitcode != 0:
+            raise RuntimeError(
+                f"Spawned worker process exited with non-zero code {proc.exitcode}"
+            )
+        if not result_file.is_file():
+            raise RuntimeError("Spawned worker process did not write its result file")
+
+        child_data = json.loads(result_file.read_text(encoding="utf-8"))
+        if not child_data.get("ok"):
+            raise RuntimeError(
+                f"Spawned worker probe reported failure: {child_data.get('error')}"
+            )
+        if child_data.get("pid") == os.getpid():
+            raise AssertionError("Spawned worker PID matched parent PID")
+        return child_data
+
+
+def _check_notices_bundle() -> dict[str, Any]:
+    if not getattr(sys, "frozen", False):
+        return {"skipped_not_frozen": True}
+
+    exe_dir = Path(sys.executable).resolve().parent
+    meipass = getattr(sys, "_MEIPASS", None)
+    candidates = [exe_dir / "THIRD_PARTY_NOTICES.txt"]
+    if meipass:
+        candidates.append(Path(meipass) / "THIRD_PARTY_NOTICES.txt")
+
+    found = next((p for p in candidates if p.is_file()), None)
+    assert found is not None, (
+        "THIRD_PARTY_NOTICES.txt not found in frozen bundle: "
+        + ", ".join(str(p) for p in candidates)
+    )
+    return {
+        "notices_path": str(found),
+        "notices_size_bytes": found.stat().st_size,
+    }
+
+
+def _write_report_atomic(report_path: Path, report: dict[str, Any]) -> None:
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = report_path.with_suffix(report_path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    os.replace(tmp_path, report_path)
+
+
+def run_self_test(
+    report_path: Path,
+    *,
+    argv: Sequence[str] | None = None,
+    mp_timeout_seconds: float = 30.0,
+) -> int:
+    """Run unattended offscreen self-test checks and write a JSON report.
+
+    Returns ``0`` when all checks pass and ``1`` otherwise.
+    """
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    checks: dict[str, dict[str, Any]] = {
+        "streams_and_logging": _run_check(
+            "streams_and_logging", _check_streams_and_logging
+        ),
+        "core_dependencies": _run_check(
+            "core_dependencies", _check_core_dependencies
+        ),
+        "ras_commander_apis": _run_check(
+            "ras_commander_apis", _check_ras_commander_apis
+        ),
+        "ras_commander_project_smoke": _run_check(
+            "ras_commander_project_smoke", _check_ras_commander_project_smoke
+        ),
+        "qt_gui_offscreen": _run_check(
+            "qt_gui_offscreen", lambda: _check_qt_gui_offscreen(argv)
+        ),
+        "multiprocessing_spawn": _run_check(
+            "multiprocessing_spawn",
+            lambda: _check_multiprocessing_spawn(mp_timeout_seconds),
+        ),
+        "notices_bundle": _run_check("notices_bundle", _check_notices_bundle),
+    }
+
+    all_passed = all(result.get("ok") is True for result in checks.values())
+    report: dict[str, Any] = {
+        "status": "passed" if all_passed else "failed",
+        "version": __version__,
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "environment": {
+            "frozen": bool(getattr(sys, "frozen", False)),
+            "meipass": getattr(sys, "_MEIPASS", None),
+            "executable": sys.executable,
+            "python_version": platform.python_version(),
+            "platform": platform.platform(),
+            "qt_qpa_platform": os.environ.get("QT_QPA_PLATFORM"),
+            "pid": os.getpid(),
+        },
+        "checks": checks,
+    }
+
+    _write_report_atomic(report_path, report)
+    return 0 if all_passed else 1

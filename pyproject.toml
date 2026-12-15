@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ras-parallel-runner"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Standalone Windows desktop GUI for parallel HEC-RAS plan execution with isolated workspaces, live telemetry, and HDF QA verification."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "PySide6>=6.7",
-    "ras-commander>=0.125",
+    "ras-commander[compute]>=0.125",
     "psutil>=5.9",
     "h5py>=3.10",
 ]
@@ -19,10 +19,14 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",
+    "pyinstaller>=6.10",
 ]
 
 [project.scripts]
 ras-parallel-runner = "ras_parallel_runner.app:main"
+
+[tool.hatch.version]
+path = "src/ras_parallel_runner/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ras_parallel_runner"]

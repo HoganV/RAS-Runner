@@ -30,4 +30,16 @@ Thumbs.db
 *.log
 _scratch/
 _failed_workers/
+*_Parallel_[0-9][0-9][0-9][0-9]*/
 run_manifest.json
+self_test_report*.json
+
+# Local HEC-RAS outputs
+*.hdf
+*.dss
+*.bco*
+*.ic.o*
+*.comp_msgs.txt
+*.computeMsgs.txt
+*.rasmap.backup
+*.p[0-9][0-9].tmp.*

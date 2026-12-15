@@ -1,0 +1,161 @@
+name: Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  release-windows:
+    name: Build, Verify, and Publish Windows Portable Release
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository (full history for main ancestry check)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify version tag matches project version and commit is on main
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
+            throw "Release tag '$tag' must follow vMAJOR.MINOR.PATCH format."
+          }
+          $tagVersion = $tag.Substring(1)
+
+          $initContent = Get-Content -LiteralPath "src/ras_parallel_runner/__init__.py" -Raw -Encoding UTF8
+          $match = [regex]::Match($initContent, '(?m)^__version__\s*=\s*["'']([^"'']+)["'']')
+          if (-not $match.Success) {
+            throw "Could not parse __version__ from src/ras_parallel_runner/__init__.py"
+          }
+          $projectVersion = $match.Groups[1].Value
+          if ($projectVersion -ne $tagVersion) {
+            throw "Tag version '$tagVersion' does not match src/ras_parallel_runner/__init__.py version '$projectVersion'."
+          }
+          Write-Host "Verified tag '$tag' matches project version '$projectVersion'."
+
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to fetch origin/main."
+          }
+          git merge-base --is-ancestor $env:GITHUB_SHA refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tagged commit $($env:GITHUB_SHA) is not an ancestor of origin/main. Release tags must point to commits on main."
+          }
+          Write-Host "Verified commit $($env:GITHUB_SHA) is on origin/main."
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.14
+        run: uv python install 3.14
+
+      - name: Run locked tests, PyInstaller build, packaged self-test, and ZIP packaging
+        shell: pwsh
+        run: |
+          .\packaging\build_windows.ps1 `
+            -Python 3.14 `
+            -ExpectedVersion $env:GITHUB_REF_NAME `
+            -CreateZip `
+            -Clean
+
+      - name: Verify package metadata version and ZIP SHA256 checksum
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+
+          $installedVersion = (& .\.venv\Scripts\python.exe -c "import importlib.metadata as m; print(m.version('ras-parallel-runner'))").Trim()
+          if ($installedVersion -ne $version) {
+            throw "Installed package metadata version '$installedVersion' does not match tag '$version'."
+          }
+
+          $zipName = "RAS-Parallel-Runner-v$version-win64.zip"
+          $zipPath = Join-Path "dist" $zipName
+          $shaPath = "$zipPath.sha256"
+
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
+            throw "Release ZIP missing: $zipPath"
+          }
+          if (-not (Test-Path -LiteralPath $shaPath -PathType Leaf)) {
+            throw "Checksum file missing: $shaPath"
+          }
+
+          $expectedHash = ((Get-Content -LiteralPath $shaPath -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "SHA256 mismatch for $zipName (expected $expectedHash, actual $actualHash)."
+          }
+          Write-Host "Verified $zipName SHA256: $actualHash"
+
+      - name: Upload frozen self-test report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-self-test-report-${{ github.ref_name }}
+          path: build/self_test_frozen.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          $zipName = "RAS-Parallel-Runner-v$version-win64.zip"
+          $zipPath = Join-Path "dist" $zipName
+          $shaPath = "$zipPath.sha256"
+          $shaLine = (Get-Content -LiteralPath $shaPath -Raw).Trim()
+
+          $notesTemplate = @'
+          Standalone Windows x64 desktop GUI for running multiple independent HEC-RAS plans concurrently in isolated working copies, with live progress monitoring and post-run HDF QA verification.
+
+          ### Requirements
+
+          - **Windows 10 or Windows 11 (x64)**
+          - **HEC-RAS (installed separately):** HEC-RAS is not bundled. Install a supported Windows HEC-RAS version separately and accept its Terms & Conditions before running headless simulations.
+
+          ### Portable Windows Build (`win64`)
+
+          1. Download `__ZIP_NAME__` and extract the `RasParallelRunner` folder to a short local path (outside cloud-synced folders).
+          2. Run `RasParallelRunner\RasParallelRunner.exe`.
+          3. Verify integrity with `__ZIP_NAME__.sha256`:
+
+          ```text
+          __SHA_LINE__
+          ```
+
+          This build was verified with offscreen unit tests and the packaged `--self-test` smoke suite (including frozen `multiprocessing` spawn worker verification).
+          '@
+          $notes = $notesTemplate.Replace("__ZIP_NAME__", $zipName).Replace("__SHA_LINE__", $shaLine)
+
+          gh release create $tag $zipPath $shaPath `
+            --verify-tag `
+            --target $env:GITHUB_SHA `
+            --title "RAS Parallel Runner $tag" `
+            --notes $notes `
+            --generate-notes
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }
