@@ -18,6 +18,7 @@ from ras_parallel_runner.engine._workspace_fs import (
     is_link_or_junction,
     is_same_or_subpath,
     paths_overlap,
+    rmdir_empty_with_retries,
     safe_copy_dir_no_links,
     safe_rmtree,
     volume_key,
@@ -139,3 +140,50 @@ def test_safe_copy_dir_no_links_refuses_nested_junction(tmp_path: Path) -> None:
 
     with pytest.raises(OSError, match="junction|symlink"):
         safe_copy_dir_no_links(src, tmp_path / "dst_dir")
+
+
+def test_rmdir_empty_with_retries_transient_lock_and_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Transient PermissionError on final os.rmdir clears on a subsequent retry.
+    empty_dir = tmp_path / "empty_locked"
+    empty_dir.mkdir()
+    real_rmdir = os.rmdir
+    attempts = 0
+
+    def _flaky_rmdir(target: os.PathLike[str] | str) -> None:
+        nonlocal attempts
+        if Path(target) == empty_dir:
+            attempts += 1
+            if attempts < 3:
+                raise PermissionError("simulated transient handle lock")
+        real_rmdir(target)
+
+    monkeypatch.setattr(os, "rmdir", _flaky_rmdir)
+    assert rmdir_empty_with_retries(empty_dir, retries=4, retry_delay=0.001) is True
+    assert attempts == 3
+    assert not empty_dir.exists()
+    monkeypatch.undo()
+
+    # 2. Non-empty directory is NEVER emptied or removed.
+    nonempty = tmp_path / "nonempty"
+    nonempty.mkdir()
+    keep = nonempty / "keep.txt"
+    keep.write_text("preserve", encoding="utf-8")
+    assert rmdir_empty_with_retries(nonempty, retries=2, retry_delay=0.001) is False
+    assert keep.read_text(encoding="utf-8") == "preserve"
+
+    # 3. Junctions are NEVER removed by rmdir_empty_with_retries.
+    target = tmp_path / "junc_target"
+    target.mkdir()
+    (target / "dem.tif").write_bytes(b"DEM")
+    link = tmp_path / "junc_link"
+    create_junction(target, link)
+    assert rmdir_empty_with_retries(link, retries=2, retry_delay=0.001) is False
+    assert is_junction(link)
+    assert (target / "dem.tif").read_bytes() == b"DEM"
+    os.rmdir(link)
+
+    # 4. Missing path returns True immediately.
+    assert rmdir_empty_with_retries(tmp_path / "already_gone", retries=2, retry_delay=0.001) is True

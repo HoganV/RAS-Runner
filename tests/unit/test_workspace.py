@@ -1039,3 +1039,111 @@ def test_stage_rerun_from_completed_destination_excludes_prior_outputs(tmp_path:
     wm2.cleanup(2)
     wm2.close()
     assert _tree_digests(dest1) == dest1_before
+
+
+def test_close_retries_already_emptied_orphan_slot_and_removes_run_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = tmp_path / "src"
+    prj = _build_sample_project(src)
+    dest = tmp_path / "dest"
+    wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest))
+    wm.prepare()
+
+    plan1 = PlanDescriptor(plan_number="01", geometry_number="01")
+    slot1 = wm.stage(1, plan1).parent
+    run_dir = wm.run_dir
+
+    # Simulate transient Windows directory-handle lock on slot1's final os.rmdir during cleanup().
+    real_rmdir = os.rmdir
+    lock_slot1 = True
+    slot1_close_attempts = 0
+
+    def _flaky_rmdir(target: os.PathLike[str] | str) -> None:
+        nonlocal slot1_close_attempts
+        if Path(target) == slot1:
+            if lock_slot1:
+                raise PermissionError("simulated transient directory handle lock")
+            slot1_close_attempts += 1
+            if slot1_close_attempts == 1:
+                raise PermissionError("still releasing on first close attempt")
+        real_rmdir(target)
+
+    monkeypatch.setattr(os, "rmdir", _flaky_rmdir)
+    monkeypatch.setattr(ws_mod, "_CLOSE_RMDIR_RETRY_DELAY", 0.001)
+
+    with pytest.raises(PermissionError, match="transient directory handle lock"):
+        wm.cleanup(1)
+
+    # All children inside slot1 were removed, leaving an empty tracked orphan directory.
+    assert slot1.is_dir()
+    assert list(slot1.iterdir()) == []
+    assert slot1 in wm._orphan_slots
+
+    # Ensure close() uses only os.rmdir (no recursive delete, no unlink, no directory scan).
+    def _forbid(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("close() must not scan directories or delete files")
+
+    monkeypatch.setattr(ws_mod, "safe_rmtree", _forbid)
+    monkeypatch.setattr(os, "scandir", _forbid)
+    monkeypatch.setattr(os, "unlink", _forbid)
+
+    lock_slot1 = False
+    wm.close()
+
+    assert slot1_close_attempts == 2
+    assert not slot1.exists()
+    assert not run_dir.exists()
+    assert wm._orphan_slots == []
+    assert (dest / "Terrain" / "DEM.tif").is_file()
+
+
+def test_close_preserves_nonempty_orphan_slot_and_untracked_or_retained_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = tmp_path / "src"
+    prj = _build_sample_project(src)
+    dest = tmp_path / "dest"
+    wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest))
+    wm.prepare()
+
+    plan1 = PlanDescriptor(plan_number="01", geometry_number="01")
+    plan2 = PlanDescriptor(plan_number="02", geometry_number="02")
+    slot1 = wm.stage(1, plan1).parent
+    slot2 = wm.stage(2, plan2).parent
+    run_dir = wm.run_dir
+
+    # Worker 2 fails and is retained under _failed_workers.
+    (slot2 / "failure.log").write_text("diverged", encoding="utf-8")
+    retained = wm.retain(2, plan2)
+
+    # Untracked empty directory inside run_dir must NOT be scanned or removed by close().
+    untracked_empty = run_dir / "untracked_empty_dir"
+    untracked_empty.mkdir()
+
+    # Worker 1 cleanup fails mid-way while a file still remains in slot1.
+    keep_file = slot1 / "partial_output.txt"
+    keep_file.write_text("keep-me", encoding="utf-8")
+
+    def _partial_rmtree(_root: Path, **_kwargs: object) -> None:
+        raise PermissionError("file locked before emptying slot")
+
+    monkeypatch.setattr(ws_mod, "safe_rmtree", _partial_rmtree)
+    monkeypatch.setattr(ws_mod, "_CLOSE_RMDIR_RETRY_DELAY", 0.001)
+
+    with pytest.raises(PermissionError, match="file locked"):
+        wm.cleanup(1)
+
+    assert slot1 in wm._orphan_slots
+
+    wm.close()
+
+    # Non-empty orphan slot, retained slot, untracked directory, and run_dir are all preserved.
+    assert run_dir.is_dir()
+    assert slot1.is_dir()
+    assert keep_file.read_text(encoding="utf-8") == "keep-me"
+    assert slot1 in wm._orphan_slots
+    assert (retained / "failure.log").read_text(encoding="utf-8") == "diverged"
+    assert untracked_empty.is_dir()

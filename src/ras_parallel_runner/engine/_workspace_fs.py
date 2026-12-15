@@ -121,7 +121,35 @@ def _unlink_real_file(path: Path) -> None:
             raise
 
 
-def safe_rmtree(root: Path, *, retries: int = 3, retry_delay: float = 0.05) -> None:
+def rmdir_empty_with_retries(
+    path: Path,
+    *,
+    retries: int = 5,
+    retry_delay: float = 0.05,
+) -> bool:
+    """Remove an empty, non-link directory via ``os.rmdir`` with bounded backoff.
+
+    Never deletes files, non-empty directories, symlinks, or junctions. Returns
+    ``True`` if *path* is absent after the attempt, or ``False`` if it remains.
+    """
+    if not os.path.lexists(path):
+        return True
+    if is_link_or_junction(path) or not os.path.isdir(path):
+        return False
+
+    for attempt in range(max(1, retries)):
+        try:
+            os.rmdir(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if attempt + 1 < retries:
+                time.sleep(retry_delay * (attempt + 1))
+    return False
+
+
+def safe_rmtree(root: Path, *, retries: int = 5, retry_delay: float = 0.05) -> None:
     """Safely delete *root* without ever descending into junctions or symlinks.
 
     Directory junctions and directory symlinks are unlinked via ``os.rmdir``
@@ -158,10 +186,6 @@ def safe_rmtree(root: Path, *, retries: int = 3, retry_delay: float = 0.05) -> N
             return
         except FileNotFoundError:
             return
-        except PermissionError as exc:
-            last_exc = exc
-            if attempt + 1 < retries:
-                time.sleep(retry_delay * (attempt + 1))
         except OSError as exc:
             last_exc = exc
             if attempt + 1 < retries:

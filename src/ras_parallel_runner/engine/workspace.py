@@ -40,6 +40,7 @@ from ras_parallel_runner.engine._workspace_fs import (
     is_same_or_subpath,
     nearest_existing_ancestor,
     paths_overlap,
+    rmdir_empty_with_retries,
     safe_copy_dir_no_links,
     safe_rmtree,
     volume_key,
@@ -51,6 +52,8 @@ _DISK_HEADROOM_FACTOR = 1.25
 _LOW_DISK_MARGIN_BYTES = 5 * 1024**3  # 5 GiB warning threshold
 _MAX_SCAN_DEPTH = 64
 _LONG_PATH_WARN_CHARS = 180
+_CLOSE_RMDIR_RETRIES = 5
+_CLOSE_RMDIR_RETRY_DELAY = 0.1
 
 _PLAN_NUM_RE = re.compile(r"^\d{2}$")
 _SHORT_RAS_ID_RE = re.compile(r"^[pguqfs]\d{2}$", re.IGNORECASE)
@@ -847,7 +850,12 @@ class WorkspaceManager:
             seq = self._slot_seq
 
         if previous_slot is not None:
-            safe_rmtree(previous_slot.slot_dir)
+            try:
+                safe_rmtree(previous_slot.slot_dir)
+            except OSError:
+                with self._state_lock:
+                    self._orphan_slots.append(previous_slot.slot_dir)
+                raise
 
         slot_dir = run_dir / f"worker_{worker_id:02d}_p{plan_num}_{seq:03d}"
         slot_dir.mkdir(parents=False, exist_ok=False)
@@ -903,7 +911,8 @@ class WorkspaceManager:
             try:
                 safe_rmtree(slot_dir)
             except OSError:
-                pass
+                with self._state_lock:
+                    self._orphan_slots.append(slot_dir)
             raise
 
         with self._state_lock:
@@ -1035,13 +1044,55 @@ class WorkspaceManager:
             raise
 
     def close(self) -> None:
-        """Remove the scratch run directory only if empty; preserve failed/orphan work and dest."""
+        """Remove already-emptied orphan slots and scratch run dir via ``os.rmdir`` only.
+
+        Never scans directories, never deletes files recursively, and never touches
+        active, retained, or preserved slots.
+        """
         with self._state_lock:
             self._closed = True
             run_dir = self._run_dir
+            orphan_slots = list(dict.fromkeys(self._orphan_slots))
+            protected_slots = (
+                {slot.slot_dir for slot in self._active_slots.values()}
+                | set(self._preserved_slots)
+                | set(self._retained_dirs)
+            )
+            has_non_orphan_holders = bool(
+                self._active_slots or self._preserved_slots or self._retained_dirs
+            )
 
         if run_dir is None or not os.path.lexists(run_dir):
             return
+
+        remaining_orphans: list[Path] = []
+        for slot_dir in orphan_slots:
+            if not os.path.lexists(slot_dir):
+                continue
+            if (
+                slot_dir in protected_slots
+                or slot_dir.parent != run_dir
+                or is_link_or_junction(slot_dir)
+                or not os.path.isdir(slot_dir)
+            ):
+                remaining_orphans.append(slot_dir)
+                continue
+            if not rmdir_empty_with_retries(
+                slot_dir,
+                retries=_CLOSE_RMDIR_RETRIES,
+                retry_delay=_CLOSE_RMDIR_RETRY_DELAY,
+            ):
+                remaining_orphans.append(slot_dir)
+
+        with self._state_lock:
+            snapshot_set = set(orphan_slots)
+            concurrent_additions = [p for p in self._orphan_slots if p not in snapshot_set]
+            self._orphan_slots = remaining_orphans + concurrent_additions
+            has_blockers = (
+                has_non_orphan_holders
+                or bool(self._orphan_slots)
+                or bool(self._active_slots or self._preserved_slots or self._retained_dirs)
+            )
 
         failed_root = run_dir / "_failed_workers"
         if failed_root.is_dir() and not is_link_or_junction(failed_root):
@@ -1050,11 +1101,18 @@ class WorkspaceManager:
             except OSError:
                 pass
 
-        try:
-            os.rmdir(run_dir)
-        except OSError:
-            # Non-empty (retained failures, preserved slots, or orphan work): leave intact.
-            pass
+        if has_blockers:
+            try:
+                os.rmdir(run_dir)
+            except OSError:
+                # Non-empty (retained failures, preserved slots, or orphan work): leave intact.
+                pass
+        else:
+            rmdir_empty_with_retries(
+                run_dir,
+                retries=_CLOSE_RMDIR_RETRIES,
+                retry_delay=_CLOSE_RMDIR_RETRY_DELAY,
+            )
 
     # ------------------------------------------------------------------
     # Internal preflight & seeding helpers
