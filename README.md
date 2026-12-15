@@ -28,16 +28,17 @@ Standalone Windows desktop GUI for running multiple independent HEC-RAS plans co
 
 ## Quick Workflow
 
-1. **Open a project:** Browse to your HEC-RAS `.prj` file and review discovered plans, flow types, existing `.p##.hdf` status, and any preflight path notices.
-2. **Confirm `Ras.exe` & TCU:** Verify the detected (or manually browsed) `Ras.exe` and confirm Terms & Conditions status is accepted.
-3. **Set output & scratch folders:**
-   - Use a **short, fresh (missing or empty) sibling output folder** (for example, `C:\Models\Proj_Run1` or the default timestamped sibling `<Project>_Parallel_<timestamp>`). Non-empty destination folders are rejected.
-   - Keep the **scratch** folder on a short local non-synced path (defaults to `%LOCALAPPDATA%\RasParallelRunner\scratch`).
-4. **Select plans & concurrency:** Check plans to run and set **Simultaneous Plans (Workers)** and **Cores/Plan**.
-   - As a starting point, keep `workers × cores` at or below physical cores (leaving headroom for Windows and the GUI) and well within available RAM.
-   - Because individual plans often see diminishing returns at high core counts, running more plans with fewer cores each can improve throughput depending on model size, memory, and disk I/O.
-5. **Run & monitor:** Track live per-worker progress and logs. Use **Stop After Current (Drain)** to finish active plans without starting remaining queued plans, or **Cancel All** to stop active solver processes immediately.
-6. **Review QA, retry & export:** Inspect each plan's post-run HDF QA metrics and compute messages, retry failed/incomplete plans if needed, and export **CSV** or **Markdown** reports alongside `run_manifest.json` in the output folder.
+The app opens on a project welcome page and guides you through four stages: **Plans → Run setup → Monitor → Results**.
+
+1. **Open a project:** Browse to a HEC-RAS `.prj` file from the welcome page, drag and drop a `.prj` onto the welcome page or onto `RasParallelRunner.exe`, or launch from PowerShell with `.\RasParallelRunner\RasParallelRunner.exe --project "C:\Models\YourModel\YourModel.prj"` (opens the project for review; never auto-runs).
+2. **Choose HEC-RAS & check TCU:** Use the HEC-RAS button in the header to select (or browse to) `Ras.exe` and check/re-check Terms & Conditions (TCU) acceptance.
+3. **Plans:** Review discovered plans, flow types, existing `.p##.hdf` status, and any preflight path notices, select the plan rows you want to run, and continue to **Run setup**.
+4. **Run setup:**
+   - Set **simultaneous workers** and **cores per plan** using the live CPU/memory budget feedback (as a starting point, keep `workers × cores` at or below physical cores with headroom for Windows and the GUI, and well within available RAM; more workers with fewer cores each can improve throughput).
+   - Expand workspace options as needed to confirm a **short, fresh (missing or empty) sibling output folder** (non-empty folders are rejected) and a local non-synced **scratch folder** (defaults to `%LOCALAPPDATA%\RasParallelRunner\scratch`).
+   - Configure **Smart Skip** (references the verified source `.p##.hdf` rather than copying it to the output folder), queue order, and advanced controls (such as CPU affinity mode and retaining failed workers), then start the run.
+5. **Monitor:** Follow live per-worker progress with an optional log view. Stop gracefully after currently running plans finish (without starting remaining queued plans) or cancel immediately to terminate active solver processes.
+6. **Results:** Review post-run `.p##.hdf` QA status (double-click a plan row for detailed QA metrics and compute messages), open the output folder containing confirmed plan HDFs and `run_manifest.json`, export **CSV** or **Markdown** reports, or retry failed/incomplete plans.
 
 ## Scope & Roadmap
 
