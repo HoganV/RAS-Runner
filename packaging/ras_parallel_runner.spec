@@ -130,9 +130,43 @@ repo_license = REPO_ROOT / "LICENSE"
 if repo_license.is_file():
     datas.append((str(repo_license), "."))
 
+_BLOCKED_PROJECT_DIST_INFO_FILES = frozenset(
+    {"direct_url.json", "uv_cache.json", "uv_build.json"}
+)
+
+
+def _copy_sanitized_project_metadata(dist_name: str) -> list[tuple[str, str]]:
+    """Copy project ``.dist-info`` metadata while excluding local editable/uv files."""
+    collected: list[tuple[str, str]] = []
+    for src, dst in copy_metadata(dist_name):
+        src_path = Path(src)
+        if src_path.is_dir():
+            for item in sorted(src_path.rglob("*")):
+                if not item.is_file():
+                    continue
+                if item.name.lower() in _BLOCKED_PROJECT_DIST_INFO_FILES:
+                    continue
+                rel_parent = item.parent.relative_to(src_path)
+                target_dir = dst if str(rel_parent) == "." else str(Path(dst) / rel_parent)
+                collected.append((str(item), target_dir))
+        elif src_path.name.lower() not in _BLOCKED_PROJECT_DIST_INFO_FILES:
+            collected.append((src, dst))
+    return collected
+
+
+def _is_blocked_project_dist_info_data(entry: tuple[str, ...]) -> bool:
+    dest = Path(entry[0])
+    parent_name = dest.parent.name.lower()
+    return (
+        parent_name.startswith("ras_parallel_runner-")
+        and parent_name.endswith(".dist-info")
+        and dest.name.lower() in _BLOCKED_PROJECT_DIST_INFO_FILES
+    )
+
+
 # Package metadata for importlib.metadata.version(...) lookups at runtime.
+datas += _copy_sanitized_project_metadata("ras-parallel-runner")
 for dist_name in (
-    "ras-parallel-runner",
     "ras-commander",
     "h5py",
     "psutil",
@@ -279,6 +313,9 @@ a.binaries = [
     entry
     for entry in a.binaries
     if not Path(entry[0]).name.lower().startswith(_BLOCKED_QT_DLL_PREFIXES)
+]
+a.datas = [
+    entry for entry in a.datas if not _is_blocked_project_dist_info_data(entry)
 ]
 
 pyz = PYZ(a.pure)

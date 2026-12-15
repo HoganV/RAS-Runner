@@ -41,6 +41,10 @@ def _spawn_worker_probe(result_path: str) -> None:
         import psutil
         import ras_commander
 
+        from ras_parallel_runner.engine._worker_proc import WorkerRequest, worker_main
+
+        assert callable(worker_main) and WorkerRequest is not None
+
         resolved: dict[str, str] = {}
         for symbol in (
             "RasCmdr",
@@ -200,13 +204,48 @@ def _check_ras_commander_apis() -> dict[str, Any]:
     }
 
 
+def _check_engine_modules() -> dict[str, Any]:
+    import importlib
+
+    required_modules: dict[str, tuple[str, ...]] = {
+        "ras_parallel_runner.engine.project_loader": ("load_project",),
+        "ras_parallel_runner.engine.hdf_qa": ("inspect_hdf", "classify_qa"),
+        "ras_parallel_runner.engine.workspace": ("WorkspaceManager",),
+        "ras_parallel_runner.engine.runner": ("PlanRunner",),
+        "ras_parallel_runner.engine.manifest": (
+            "ManifestWriter",
+            "export_csv",
+            "export_markdown",
+            "retry_plans",
+        ),
+        "ras_parallel_runner.engine.scheduler": ("BatchScheduler",),
+        "ras_parallel_runner.engine._worker_proc": ("WorkerRequest", "worker_main"),
+        "ras_parallel_runner.engine._win_job": ("WindowsJobObject",),
+    }
+
+    verified: dict[str, list[str]] = {}
+    for module_name, symbols in required_modules.items():
+        mod = importlib.import_module(module_name)
+        missing = [sym for sym in symbols if getattr(mod, sym, None) is None]
+        if missing:
+            raise AssertionError(f"{module_name} missing required symbols: {missing}")
+        verified[module_name] = list(symbols)
+
+    return {"modules": verified}
+
+
 def _check_ras_commander_project_smoke() -> dict[str, Any]:
     import h5py
     from ras_commander import HdfResultsPlan, RasPlan, RasPrj, init_ras_project
 
+    from ras_parallel_runner.engine.hdf_qa import inspect_hdf
+    from ras_parallel_runner.engine.project_loader import load_project
+    from ras_parallel_runner.models.plan import ExistingResultStatus
+
     with tempfile.TemporaryDirectory() as tmp:
         project_dir = Path(tmp)
-        (project_dir / "SmokeProj.prj").write_text(
+        prj_path = project_dir / "SmokeProj.prj"
+        prj_path.write_text(
             "Proj Title=Self Test Project\n"
             "Current Plan=p01\n"
             "Geom File=g01\n"
@@ -246,8 +285,17 @@ def _check_ras_commander_project_smoke() -> dict[str, Any]:
                 data=b"Complete Process\n",
             )
 
+        # Explicitly forbid implicit TCU/license acceptance during read-only smoke checks.
         prj = RasPrj()
-        init_ras_project(str(project_dir), "6.6", ras_object=prj)
+        init_ras_project(
+            str(project_dir),
+            "6.6",
+            ras_object=prj,
+            load_results_summary=False,
+            hide_intro=True,
+            accept_tcu=False,
+            load_hdf_metadata=False,
+        )
         assert len(prj.plan_df) == 1, f"Expected 1 plan row, got {len(prj.plan_df)}"
         plan_num = str(prj.plan_df.iloc[0]["plan_number"])
         assert plan_num == "01", f"Unexpected plan_number: {plan_num!r}"
@@ -259,11 +307,35 @@ def _check_ras_commander_project_smoke() -> dict[str, Any]:
             f"Unexpected compute messages: {messages!r}"
         )
 
+        # Exercise real engine project loader and HDF QA verification on the synthetic fixture.
+        snapshot = load_project(prj_path)
+        assert len(snapshot.plans) == 1, (
+            f"load_project expected 1 plan, got {len(snapshot.plans)}"
+        )
+        loaded_plan = snapshot.plans[0]
+        assert loaded_plan.plan_number == "01", (
+            f"load_project unexpected plan_number: {loaded_plan.plan_number!r}"
+        )
+        assert loaded_plan.is_steady is False, "load_project expected unsteady plan"
+        assert loaded_plan.existing_status == ExistingResultStatus.COMPLETE, (
+            f"Unexpected existing_status: {loaded_plan.existing_status!r}"
+        )
+
+        qa = inspect_hdf(hdf_path)
+        assert qa.completion_verified is True, (
+            f"inspect_hdf did not verify completion: {qa.summary_message!r}"
+        )
+        assert qa.error_count == 0, f"inspect_hdf reported errors: {qa.error_count}"
+
         return {
             "plan_count": len(prj.plan_df),
             "plan_number": plan_num,
             "is_steady": is_steady,
             "compute_messages_verified": True,
+            "loader_plan_count": len(snapshot.plans),
+            "loader_existing_status": loaded_plan.existing_status.value,
+            "hdf_qa_completion_verified": qa.completion_verified,
+            "hdf_qa_summary": qa.summary_message,
         }
 
 
@@ -396,6 +468,7 @@ def run_self_test(
         "ras_commander_apis": _run_check(
             "ras_commander_apis", _check_ras_commander_apis
         ),
+        "engine_modules": _run_check("engine_modules", _check_engine_modules),
         "ras_commander_project_smoke": _run_check(
             "ras_commander_project_smoke", _check_ras_commander_project_smoke
         ),
