@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -234,11 +235,17 @@ def test_check_tcu_accepted_unaccepted_unknown_and_never_accepts(
 
 def test_read_pe_version_windows_reads_python_executable() -> None:
     """Verify ctypes version.dll PE parsing works on a real Windows binary (read-only)."""
-    import sys
-
     if sys.platform != "win32":
         pytest.skip("Windows-only PE version test")
 
-    ver = ras_discovery._read_pe_version_windows(Path(sys.executable))
+    # Virtualenv launchers (e.g. uv shims) omit PE VERSIONINFO; inspect the base CPython binary.
+    python_pe = Path(sys.base_prefix) / "python.exe"
+    if not python_pe.is_file():
+        python_pe = Path(getattr(sys, "_base_executable", sys.executable))
+
+    ver = ras_discovery._read_pe_version_windows(python_pe)
+    expected_prefix = f"{sys.version_info.major}.{sys.version_info.minor}."
     assert ver is not None
-    assert str(sys.version_info.major) in ver
+    assert ver.startswith(expected_prefix), (
+        f"Expected PE version starting with {expected_prefix!r}, got {ver!r} from {python_pe}"
+    )
