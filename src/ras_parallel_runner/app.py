@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from types import TracebackType
 
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
@@ -91,7 +92,83 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional log file path.",
     )
+    parser.add_argument(
+        "--project",
+        metavar="PATH",
+        type=str,
+        default=None,
+        help="Optional HEC-RAS .prj file to load in the GUI on startup (does not auto-run).",
+    )
     return parser
+
+
+_QT_FLAG_OPTIONS = frozenset(
+    {
+        "-cmap",
+        "-dograb",
+        "-nograb",
+        "-reverse",
+        "-sync",
+        "-testability",
+        "-widgetcount",
+    }
+)
+
+
+def _extract_sole_positional_prj(
+    remaining: Sequence[str],
+) -> tuple[Path | None, list[str]]:
+    """Extract a sole positional ``*.prj`` argument while preserving Qt options."""
+    positional_indices: list[int] = []
+    after_double_dash = False
+    i = 0
+    while i < len(remaining):
+        token = remaining[i]
+        if after_double_dash:
+            positional_indices.append(i)
+            i += 1
+            continue
+        if token == "--":
+            after_double_dash = True
+            i += 1
+            continue
+        if token.startswith("-") and token != "-":
+            opt = token.lower()
+            if "=" in opt or opt in _QT_FLAG_OPTIONS:
+                i += 1
+                continue
+            if i + 1 < len(remaining) and not remaining[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        positional_indices.append(i)
+        i += 1
+
+    if len(positional_indices) != 1:
+        return None, list(remaining)
+
+    prj_idx = positional_indices[0]
+    candidate = remaining[prj_idx]
+    if not candidate.strip() or Path(candidate).suffix.lower() != ".prj":
+        return None, list(remaining)
+
+    qt_args = [tok for idx, tok in enumerate(remaining) if idx != prj_idx]
+    if qt_args and qt_args[-1] == "--":
+        qt_args.pop()
+    return Path(candidate).expanduser().resolve(), qt_args
+
+
+def _resolve_launch_project(
+    project_arg: str | None,
+    remaining: Sequence[str],
+) -> tuple[Path | None, list[str]]:
+    """Resolve an optional launch project from ``--project`` or a sole positional ``*.prj``."""
+    if project_arg is not None:
+        if not project_arg.strip():
+            return None, list(remaining)
+        return Path(project_arg).expanduser().resolve(), list(remaining)
+    return _extract_sole_positional_prj(remaining)
 
 
 def _install_exception_hook() -> None:
@@ -136,14 +213,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             argv=[sys.argv[0], *qt_remaining],
         )
 
+    initial_project, qt_args = _resolve_launch_project(args.project, qt_remaining)
+
     _install_exception_hook()
     logger.info("Starting RAS Parallel Runner v%s", __version__)
 
     from ras_parallel_runner.ui.main_window import MainWindow
 
-    app = create_application([sys.argv[0], *qt_remaining])
+    app = create_application([sys.argv[0], *qt_args])
     window = MainWindow()
     window.show()
+    if initial_project is not None:
+        logger.info("Scheduling initial project load: %s", initial_project)
+        QTimer.singleShot(
+            0,
+            lambda project_path=initial_project: window.load_project_async(project_path),
+        )
     return app.exec()
 
 
