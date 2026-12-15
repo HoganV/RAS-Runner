@@ -1,0 +1,706 @@
+"""Cross-component workflow tests for RAS Parallel Runner using synthetic projects.
+
+These tests exercise the real ``project_loader``, ``BatchScheduler``,
+``WorkspaceManager``, ``hdf_qa``, and ``manifest`` components end-to-end against
+synthetic ``tmp_path`` HEC-RAS projects and ``h5py`` HDF5 outputs.
+
+Only external compute (``PlanRunner.run``) and HEC-RAS Terms & Conditions
+checking (``ras_discovery.check_tcu``) are mocked. No real HEC-RAS process is
+ever launched.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import h5py
+import numpy as np
+import pytest
+
+from ras_parallel_runner.models import (
+    BatchConfig,
+    BatchFinishedEvent,
+    ExistingResultStatus,
+    OutputMode,
+    PlanDescriptor,
+    PlanFinishedEvent,
+    PlanProgressEvent,
+    PlanState,
+    PlanStateEvent,
+)
+
+# ---------------------------------------------------------------------------
+# Synthetic HEC-RAS Project & HDF5 Fixture Helpers
+# ---------------------------------------------------------------------------
+
+
+def _hash_directory_tree(root: Path) -> dict[str, tuple[int, str]]:
+    """Hash every regular file beneath ``root`` keyed by relative POSIX path."""
+    snapshot: dict[str, tuple[int, str]] = {}
+    for entry in sorted(root.rglob("*")):
+        if entry.is_file():
+            data = entry.read_bytes()
+            snapshot[entry.relative_to(root).as_posix()] = (
+                len(data),
+                hashlib.sha256(data).hexdigest(),
+            )
+    return snapshot
+
+
+def _write_synthetic_plan_hdf(
+    hdf_path: Path,
+    *,
+    project_stem: str,
+    plan_number: str,
+    plan_title: str,
+    complete: bool = True,
+    volume_error_pct: float = 0.05,
+    max_wsel_error: float = 0.02,
+    extra_messages: list[str] | None = None,
+    geom_ms: float = 1200.0,
+    unsteady_ms: float = 4500.0,
+) -> None:
+    """Create a synthetic HEC-RAS 6.6-compatible plan HDF5 file via ``h5py``."""
+    messages = [
+        "Computation Task",
+        "Preprocessing Geometry",
+        "Unsteady Flow Computations",
+    ]
+    if extra_messages:
+        messages.extend(extra_messages)
+    if complete:
+        messages.append("Complete Process")
+    messages_text = "\n".join(messages) + "\n"
+
+    with h5py.File(hdf_path, "w") as handle:
+        plan_info = handle.create_group("Plan Data/Plan Information")
+        plan_info.attrs["Plan Name"] = np.bytes_(plan_title)
+        plan_info.attrs["Simulation Start Time"] = np.bytes_("01Jan2025 00:00:00")
+        plan_info.attrs["Simulation End Time"] = np.bytes_("01Jan2025 06:00:00")
+
+        summary = handle.create_group("Results/Summary")
+        summary.create_dataset(
+            "Compute Messages (text)",
+            data=np.bytes_(messages_text),
+        )
+        process_dtype = np.dtype(
+            [
+                ("Process", "S48"),
+                ("Filename", "S48"),
+                ("Compute Time (ms)", "<f8"),
+            ]
+        )
+        process_rows = np.array(
+            [
+                (
+                    b"Preprocessing Geometry",
+                    f"{project_stem}.g01.hdf".encode("ascii"),
+                    geom_ms,
+                ),
+                (
+                    b"Unsteady Flow Computations",
+                    f"{project_stem}.p{plan_number}.hdf".encode("ascii"),
+                    unsteady_ms,
+                ),
+            ],
+            dtype=process_dtype,
+        )
+        summary.create_dataset("Compute Processes", data=process_rows)
+
+        unsteady_summary = handle.create_group("Results/Unsteady/Summary")
+        unsteady_summary.attrs["Maximum WSEL Error"] = float(max_wsel_error)
+
+        vol_acct = unsteady_summary.create_group("Volume Accounting")
+        vol_acct.attrs["Error Percent"] = float(volume_error_pct)
+        vol_acct.attrs["Error"] = float(abs(volume_error_pct) * 2.0)
+        vol_acct.attrs["Vol Accounting in"] = np.bytes_("Acre Feet")
+
+
+def _create_synthetic_project(
+    tmp_path: Path,
+    plan_numbers: list[str],
+    *,
+    stem: str = "SyntheticModel",
+) -> tuple[Path, Path]:
+    """Create a realistic synthetic HEC-RAS project tree and fake ``Ras.exe``."""
+    project_dir = tmp_path / "source_project"
+    project_dir.mkdir(parents=True, exist_ok=True)
+
+    prj_lines = [
+        f"Proj Title={stem} Workflow Test",
+        f"Current Plan=p{plan_numbers[0]}",
+        "English Units",
+        "Geom File=g01",
+    ]
+    for num in plan_numbers:
+        prj_lines.append(f"Unsteady File=u{num}")
+    for num in plan_numbers:
+        prj_lines.append(f"Plan File=p{num}")
+
+    project_prj = project_dir / f"{stem}.prj"
+    project_prj.write_text("\n".join(prj_lines) + "\n", encoding="utf-8")
+
+    (project_dir / f"{stem}.g01").write_text(
+        "Geom Title=Base Geometry\nProgram Version=6.60\n",
+        encoding="utf-8",
+    )
+    with h5py.File(project_dir / f"{stem}.g01.hdf", "w") as geom_hdf:
+        geom_hdf.create_group("Geometry")
+
+    (project_dir / "Boundary.dss").write_bytes(b"SYNTHETIC-DSS-INPUT-DATA")
+    (project_dir / f"{stem}.rasmap").write_text(
+        "<RASMapper><Version>2.0.0</Version></RASMapper>\n",
+        encoding="utf-8",
+    )
+
+    terrain_dir = project_dir / "Terrain"
+    terrain_dir.mkdir(exist_ok=True)
+    (terrain_dir / "dem.tif").write_bytes(b"SYNTHETIC-TERRAIN-RASTER")
+
+    for num in plan_numbers:
+        (project_dir / f"{stem}.u{num}").write_text(
+            f"Flow Title=Event {num}\nProgram Version=6.60\nDSS File=Boundary.dss\n",
+            encoding="utf-8",
+        )
+        (project_dir / f"{stem}.p{num}").write_text(
+            "\n".join(
+                [
+                    f"Plan Title=Synthetic Plan {num}",
+                    "Program Version=6.60",
+                    f"Short Identifier=P{num}",
+                    "Simulation Date=01JAN2025,0000,01JAN2025,0600",
+                    "Geom File=g01",
+                    f"Flow File=u{num}",
+                    "Run HTab=-1",
+                    "Run UNet=-1",
+                    "Run PostProcess=-1",
+                    "UNET D2 Cores=2",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    fake_ras_exe = tmp_path / "hecras" / "6.6" / "Ras.exe"
+    fake_ras_exe.parent.mkdir(parents=True, exist_ok=True)
+    fake_ras_exe.write_bytes(b"FAKE-RAS-EXECUTABLE")
+
+    return project_prj, fake_ras_exe
+
+
+def _import_engine_components() -> tuple[Any, Any, Any, Any, Any, Any]:
+    """Import all real engine components exercised by the cross-component suite."""
+    from ras_parallel_runner.engine import (
+        hdf_qa,
+        manifest,
+        project_loader,
+        ras_discovery,
+        runner,
+        scheduler,
+    )
+
+    return hdf_qa, manifest, project_loader, ras_discovery, runner, scheduler
+
+
+def _extract_manifest_records(manifest_data: dict[str, Any]) -> list[dict[str, Any]]:
+    records = manifest_data.get("plans")
+    if records is None:
+        records = manifest_data.get("jobs")
+    assert isinstance(records, list), "Manifest JSON must contain a 'plans' or 'jobs' list"
+    return [row for row in records if isinstance(row, dict)]
+
+
+# ---------------------------------------------------------------------------
+# Cross-Component Workflow Tests
+# ---------------------------------------------------------------------------
+
+
+def test_parallel_batch_workflow_qa_retention_retry_and_exports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise full scheduler + workspace + HDF QA + manifest + retry + CSV/MD export flow.
+
+    Plans:
+        - ``01``: Clean completion -> consolidated to destination, QA ``COMPLETED``.
+        - ``02``: High volume/WSEL error + warning -> consolidated, QA ``COMPLETED_WITH_WARNINGS``.
+        - ``03``: Simulated compute crash (raises) -> NOT consolidated, failed worker retained.
+        - ``04``: Exits cleanly but writes incomplete HDF -> fails QA before consolidation,
+          NOT consolidated, failed worker retained.
+    """
+    hdf_qa, manifest, project_loader, ras_discovery, runner, scheduler = _import_engine_components()
+
+    plan_numbers = ["01", "02", "03", "04"]
+    project_prj, fake_ras_exe = _create_synthetic_project(tmp_path, plan_numbers)
+    source_dir = project_prj.parent
+    source_hashes_before = _hash_directory_tree(source_dir)
+
+    # Mock ONLY TCU preflight and external compute (PlanRunner.run).
+    tcu_calls: list[tuple[Path, str]] = []
+
+    def _mock_check_tcu(exe: Path, version: str) -> tuple[bool, str]:
+        tcu_calls.append((Path(exe), version))
+        return True, f"Mocked TCU OK for {version}"
+
+    monkeypatch.setattr(ras_discovery, "check_tcu", _mock_check_tcu)
+
+    invoked_plans: list[str] = []
+    invoked_lock = threading.Lock()
+
+    def _mock_plan_runner_run(
+        self: Any,
+        config: BatchConfig,
+        plan: PlanDescriptor,
+        staged_prj: Path,
+        worker_id: int,
+        emit: Callable[[object], None],
+        cancel: threading.Event,
+    ) -> None:
+        assert staged_prj.is_file(), f"Staged .prj missing for p{plan.plan_number}: {staged_prj}"
+        assert staged_prj.parent.resolve() != source_dir.resolve(), (
+            "Worker staged_prj must never point inside the source project directory"
+        )
+        assert not cancel.is_set()
+
+        with invoked_lock:
+            invoked_plans.append(plan.plan_number)
+
+        emit(
+            PlanProgressEvent(
+                plan_number=plan.plan_number,
+                worker_id=worker_id,
+                stage="Unsteady Flow Computations",
+                percent=50.0,
+                sim_time="01Jan2025 03:00:00",
+                eta_seconds=1.5,
+            )
+        )
+
+        staged_dir = staged_prj.parent
+        stem = staged_prj.stem
+        staged_hdf = staged_dir / f"{stem}.p{plan.plan_number}.hdf"
+        (staged_dir / f"{stem}.bco{plan.plan_number}").write_text(
+            f"Synthetic BCO log for p{plan.plan_number}\n",
+            encoding="utf-8",
+        )
+
+        if plan.plan_number == "01":
+            _write_synthetic_plan_hdf(
+                staged_hdf,
+                project_stem=stem,
+                plan_number="01",
+                plan_title=plan.plan_title,
+                complete=True,
+                volume_error_pct=0.05,
+                max_wsel_error=0.02,
+            )
+            return
+
+        if plan.plan_number == "02":
+            _write_synthetic_plan_hdf(
+                staged_hdf,
+                project_stem=stem,
+                plan_number="02",
+                plan_title=plan.plan_title,
+                complete=True,
+                volume_error_pct=2.45,
+                max_wsel_error=0.25,
+                extra_messages=[
+                    "WARNING: 2D cell volume accounting exceeded threshold",
+                ],
+            )
+            return
+
+        if plan.plan_number == "03":
+            (staged_dir / f"{stem}.p03.computeMsgs.txt").write_text(
+                "ERROR: Simulated solver instability in p03\n",
+                encoding="utf-8",
+            )
+            _write_synthetic_plan_hdf(
+                staged_hdf,
+                project_stem=stem,
+                plan_number="03",
+                plan_title=plan.plan_title,
+                complete=False,
+                volume_error_pct=15.0,
+                max_wsel_error=4.5,
+                extra_messages=["ERROR: Solver crashed at iteration 12"],
+            )
+            raise RuntimeError("Simulated HEC-RAS solver crash for plan p03")
+
+        if plan.plan_number == "04":
+            _write_synthetic_plan_hdf(
+                staged_hdf,
+                project_stem=stem,
+                plan_number="04",
+                plan_title=plan.plan_title,
+                complete=False,
+                volume_error_pct=9.8,
+                max_wsel_error=1.7,
+                extra_messages=["ERROR: Unsteady flow failed before Complete Process"],
+            )
+            return
+
+        raise AssertionError(f"Unexpected plan number {plan.plan_number!r}")
+
+    monkeypatch.setattr(runner.PlanRunner, "run", _mock_plan_runner_run)
+
+    # 1. Load project using the real read-only project_loader.
+    snapshot = project_loader.load_project(project_prj, ras_exe=fake_ras_exe)
+    assert snapshot.is_metric is False
+    assert [p.plan_number for p in snapshot.plans] == plan_numbers
+
+    dest_folder = tmp_path / "working_copy_dest"
+    scratch_root = tmp_path / "scratch"
+    config = BatchConfig(
+        project_prj=project_prj,
+        ras_exe=fake_ras_exe,
+        ras_version="6.6",
+        selected_plans=list(plan_numbers),
+        max_workers=2,
+        num_cores=2,
+        output_mode=OutputMode.WORKING_COPY,
+        dest_folder=dest_folder,
+        scratch_root=scratch_root,
+        smart_skip=False,
+        dedup_geompre=False,
+        keep_failed_workers=True,
+        max_vol_error_pct_warn=1.0,
+        max_wsel_error_warn=0.1,
+    )
+
+    events: list[object] = []
+    events_lock = threading.Lock()
+
+    def _emit(event: object) -> None:
+        with events_lock:
+            events.append(event)
+
+    batch_scheduler = scheduler.BatchScheduler(
+        config=config,
+        plans=snapshot.plans,
+        emit=_emit,
+    )
+    batch_event = batch_scheduler.run()
+
+    # 2. Verify source project immutability (strict SHA-256 tree equality).
+    source_hashes_after = _hash_directory_tree(source_dir)
+    assert source_hashes_after == source_hashes_before
+    assert len(tcu_calls) == 1
+    assert set(invoked_plans) == set(plan_numbers)
+
+    # 3. Verify BatchFinishedEvent summary and PlanFinishedEvent states/metrics.
+    assert isinstance(batch_event, BatchFinishedEvent)
+    assert batch_event.summary["total"] == 4
+    assert batch_event.summary[PlanState.COMPLETED.value] == 1
+    assert batch_event.summary[PlanState.COMPLETED_WITH_WARNINGS.value] == 1
+    assert batch_event.summary[PlanState.FAILED.value] == 2
+
+    finished_by_plan = {ev.plan_number: ev for ev in events if isinstance(ev, PlanFinishedEvent)}
+    assert set(finished_by_plan) == set(plan_numbers)
+    assert finished_by_plan["01"].state is PlanState.COMPLETED
+    assert finished_by_plan["02"].state is PlanState.COMPLETED_WITH_WARNINGS
+    assert finished_by_plan["03"].state is PlanState.FAILED
+    assert finished_by_plan["04"].state is PlanState.FAILED
+
+    assert finished_by_plan["01"].metrics.completion_verified is True
+    assert finished_by_plan["02"].metrics.completion_verified is True
+    assert finished_by_plan["02"].metrics.volume_error_pct == pytest.approx(2.45, abs=0.01)
+    assert finished_by_plan["02"].metrics.max_wsel_error == pytest.approx(0.25, abs=0.01)
+    assert finished_by_plan["03"].metrics.completion_verified is False
+    assert finished_by_plan["04"].metrics.completion_verified is False
+
+    # Confirm progress events were forwarded through BatchScheduler.
+    progress_plans = {ev.plan_number for ev in events if isinstance(ev, PlanProgressEvent)}
+    assert progress_plans == set(plan_numbers)
+
+    # Confirm QA-failed p04 never entered CONSOLIDATING.
+    p04_states = [
+        ev.state for ev in events if isinstance(ev, PlanStateEvent) and ev.plan_number == "04"
+    ]
+    assert PlanState.VERIFYING in p04_states
+    assert PlanState.CONSOLIDATING not in p04_states
+
+    # 4. Verify consolidated working-copy outputs vs excluded failed outputs.
+    p01_out = dest_folder / "SyntheticModel.p01.hdf"
+    p02_out = dest_folder / "SyntheticModel.p02.hdf"
+    p03_out = dest_folder / "SyntheticModel.p03.hdf"
+    p04_out = dest_folder / "SyntheticModel.p04.hdf"
+
+    assert p01_out.is_file()
+    assert p02_out.is_file()
+    assert not p03_out.exists(), "Failed plan p03 must not be consolidated into destination"
+    assert not p04_out.exists(), "QA-failed plan p04 must not be consolidated into destination"
+
+    # Freshly inspect consolidated HDFs through real hdf_qa.inspect_hdf.
+    fresh_p01 = hdf_qa.inspect_hdf(p01_out)
+    fresh_p02 = hdf_qa.inspect_hdf(p02_out)
+    assert fresh_p01.completion_verified is True
+    assert fresh_p01.volume_error_pct == pytest.approx(0.05, abs=0.01)
+    assert fresh_p02.completion_verified is True
+    assert fresh_p02.volume_error_pct == pytest.approx(2.45, abs=0.01)
+
+    # 5. Verify retained failed worker directories exist and preserve diagnostic artifacts.
+    p03_retained = finished_by_plan["03"].metrics.retained_worker_dir
+    p04_retained = finished_by_plan["04"].metrics.retained_worker_dir
+    assert p03_retained is not None and p03_retained.is_dir()
+    assert p04_retained is not None and p04_retained.is_dir()
+    assert p03_retained.resolve() != source_dir.resolve()
+    assert p04_retained.resolve() != source_dir.resolve()
+    assert (p03_retained / "SyntheticModel.p03.computeMsgs.txt").is_file()
+    assert (p04_retained / "SyntheticModel.p04.hdf").is_file()
+
+    # 6. Verify manifest JSON, manifest.retry_plans, and CSV / Markdown exports.
+    assert batch_event.manifest_path is not None
+    manifest_path = Path(batch_event.manifest_path)
+    assert manifest_path.is_file()
+
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_records = _extract_manifest_records(manifest_data)
+    recorded_plans = {str(rec.get("plan_number", "")).strip() for rec in manifest_records}
+    assert recorded_plans == set(plan_numbers)
+
+    retryable = manifest.retry_plans(manifest_path, project_prj)
+    assert "01" not in retryable
+    assert "03" in retryable
+    assert "04" in retryable
+    assert set(retryable).issubset({"02", "03", "04"})
+
+    csv_path = tmp_path / "exports" / "batch_summary.csv"
+    md_path = tmp_path / "exports" / "batch_summary.md"
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+
+    manifest.export_csv(manifest_path, csv_path)
+    manifest.export_markdown(manifest_path, md_path)
+
+    assert csv_path.is_file()
+    csv_text = csv_path.read_text(encoding="utf-8")
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        csv_rows = list(csv.DictReader(handle))
+    assert len(csv_rows) == 4
+    for plan_num in plan_numbers:
+        assert plan_num in csv_text
+    assert "2.45" in csv_text
+
+    assert md_path.is_file()
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "|" in md_text
+    for plan_num in plan_numbers:
+        assert plan_num in md_text
+    assert "completed" in md_text.lower()
+    assert "failed" in md_text.lower()
+
+
+def test_retry_workflow_recovers_failed_plan_from_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``manifest.retry_plans`` drives a follow-up batch that recovers only failed plans."""
+    _hdf_qa, manifest, project_loader, ras_discovery, runner, scheduler = (
+        _import_engine_components()
+    )
+
+    project_prj, fake_ras_exe = _create_synthetic_project(tmp_path, ["01", "02"])
+    source_hashes_before = _hash_directory_tree(project_prj.parent)
+
+    monkeypatch.setattr(
+        ras_discovery,
+        "check_tcu",
+        lambda exe, version: (True, f"Mocked TCU OK for {version}"),
+    )
+
+    fail_p02 = {"should_fail": True}
+    executed_by_run: list[str] = []
+
+    def _mock_runner(
+        self: Any,
+        config: BatchConfig,
+        plan: PlanDescriptor,
+        staged_prj: Path,
+        worker_id: int,
+        emit: Callable[[object], None],
+        cancel: threading.Event,
+    ) -> None:
+        executed_by_run.append(plan.plan_number)
+        if plan.plan_number == "02" and fail_p02["should_fail"]:
+            raise RuntimeError("Transient solver failure on first attempt")
+        _write_synthetic_plan_hdf(
+            staged_prj.parent / f"{staged_prj.stem}.p{plan.plan_number}.hdf",
+            project_stem=staged_prj.stem,
+            plan_number=plan.plan_number,
+            plan_title=plan.plan_title,
+            complete=True,
+            volume_error_pct=0.04,
+            max_wsel_error=0.01,
+        )
+
+    monkeypatch.setattr(runner.PlanRunner, "run", _mock_runner)
+
+    snapshot = project_loader.load_project(project_prj, ras_exe=fake_ras_exe)
+
+    # First run: p01 succeeds, p02 fails.
+    first_config = BatchConfig(
+        project_prj=project_prj,
+        ras_exe=fake_ras_exe,
+        ras_version="6.6",
+        selected_plans=["01", "02"],
+        max_workers=2,
+        num_cores=2,
+        output_mode=OutputMode.WORKING_COPY,
+        dest_folder=tmp_path / "dest_run1",
+        scratch_root=tmp_path / "scratch_run1",
+        smart_skip=False,
+        dedup_geompre=False,
+        keep_failed_workers=True,
+    )
+    first_event = scheduler.BatchScheduler(first_config, snapshot.plans, lambda _ev: None).run()
+    assert first_event.manifest_path is not None
+    assert first_event.summary[PlanState.COMPLETED.value] == 1
+    assert first_event.summary[PlanState.FAILED.value] == 1
+
+    retry_list = manifest.retry_plans(first_event.manifest_path, project_prj)
+    assert retry_list == ["02"]
+
+    # Second run: retry only the plan returned by manifest.retry_plans.
+    fail_p02["should_fail"] = False
+    executed_by_run.clear()
+
+    retry_dest = tmp_path / "dest_retry"
+    retry_config = BatchConfig(
+        project_prj=project_prj,
+        ras_exe=fake_ras_exe,
+        ras_version="6.6",
+        selected_plans=retry_list,
+        max_workers=2,
+        num_cores=2,
+        output_mode=OutputMode.WORKING_COPY,
+        dest_folder=retry_dest,
+        scratch_root=tmp_path / "scratch_retry",
+        smart_skip=False,
+        dedup_geompre=False,
+        keep_failed_workers=True,
+    )
+    retry_event = scheduler.BatchScheduler(retry_config, snapshot.plans, lambda _ev: None).run()
+    assert executed_by_run == ["02"]
+    assert retry_event.manifest_path is not None
+    assert retry_event.summary[PlanState.COMPLETED.value] == 1
+    assert retry_event.summary[PlanState.FAILED.value] == 0
+    assert (retry_dest / "SyntheticModel.p02.hdf").is_file()
+    assert manifest.retry_plans(retry_event.manifest_path, project_prj) == []
+
+    # Source project remains untouched across both runs.
+    assert _hash_directory_tree(project_prj.parent) == source_hashes_before
+
+
+def test_smart_skip_combines_real_loader_staleness_and_hdf_qa(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify real ``project_loader`` + ``hdf_qa`` skip current plans and run stale ones."""
+    _hdf_qa, _manifest, project_loader, ras_discovery, runner, scheduler = (
+        _import_engine_components()
+    )
+
+    project_prj, fake_ras_exe = _create_synthetic_project(tmp_path, ["01", "02"])
+    source_dir = project_prj.parent
+
+    # Write verified pre-existing HDFs for both plans, then set deterministic mtimes:
+    # - p01.hdf newer than all inputs (current -> COMPLETE -> smart-skipped)
+    # - p02.hdf older than SyntheticModel.p02 (stale -> STALE -> re-executed)
+    base_time = time.time() - 120.0
+    for item in source_dir.rglob("*"):
+        if item.is_file():
+            os.utime(item, (base_time, base_time))
+
+    p01_hdf = source_dir / "SyntheticModel.p01.hdf"
+    p02_hdf = source_dir / "SyntheticModel.p02.hdf"
+    _write_synthetic_plan_hdf(
+        p01_hdf,
+        project_stem="SyntheticModel",
+        plan_number="01",
+        plan_title="Synthetic Plan 01",
+        complete=True,
+        volume_error_pct=0.03,
+        max_wsel_error=0.01,
+    )
+    _write_synthetic_plan_hdf(
+        p02_hdf,
+        project_stem="SyntheticModel",
+        plan_number="02",
+        plan_title="Synthetic Plan 02",
+        complete=True,
+        volume_error_pct=0.03,
+        max_wsel_error=0.01,
+    )
+    os.utime(p01_hdf, (base_time + 60.0, base_time + 60.0))
+    os.utime(p02_hdf, (base_time + 10.0, base_time + 10.0))
+    os.utime(source_dir / "SyntheticModel.p02", (base_time + 90.0, base_time + 90.0))
+
+    source_hashes_before = _hash_directory_tree(source_dir)
+
+    monkeypatch.setattr(
+        ras_discovery,
+        "check_tcu",
+        lambda exe, version: (True, f"Mocked TCU OK for {version}"),
+    )
+
+    executed: list[str] = []
+
+    def _mock_runner(
+        self: Any,
+        config: BatchConfig,
+        plan: PlanDescriptor,
+        staged_prj: Path,
+        worker_id: int,
+        emit: Callable[[object], None],
+        cancel: threading.Event,
+    ) -> None:
+        executed.append(plan.plan_number)
+        _write_synthetic_plan_hdf(
+            staged_prj.parent / f"{staged_prj.stem}.p{plan.plan_number}.hdf",
+            project_stem=staged_prj.stem,
+            plan_number=plan.plan_number,
+            plan_title=plan.plan_title,
+            complete=True,
+            volume_error_pct=0.02,
+            max_wsel_error=0.01,
+        )
+
+    monkeypatch.setattr(runner.PlanRunner, "run", _mock_runner)
+
+    snapshot = project_loader.load_project(project_prj, ras_exe=fake_ras_exe)
+    status_by_plan = {p.plan_number: p.existing_status for p in snapshot.plans}
+    assert status_by_plan["01"] is ExistingResultStatus.COMPLETE
+    assert status_by_plan["02"] is ExistingResultStatus.STALE
+
+    dest_folder = tmp_path / "dest_smart_skip"
+    config = BatchConfig(
+        project_prj=project_prj,
+        ras_exe=fake_ras_exe,
+        ras_version="6.6",
+        selected_plans=["01", "02"],
+        max_workers=2,
+        num_cores=2,
+        output_mode=OutputMode.WORKING_COPY,
+        dest_folder=dest_folder,
+        scratch_root=tmp_path / "scratch_smart_skip",
+        smart_skip=True,
+        dedup_geompre=False,
+    )
+
+    events: list[object] = []
+    batch_event = scheduler.BatchScheduler(config, snapshot.plans, events.append).run()
+
+    assert executed == ["02"]
+    assert batch_event.summary[PlanState.SKIPPED.value] == 1
+    assert batch_event.summary[PlanState.COMPLETED.value] == 1
+    assert (dest_folder / "SyntheticModel.p02.hdf").is_file()
+    assert _hash_directory_tree(source_dir) == source_hashes_before
