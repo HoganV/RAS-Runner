@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Sequence
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import (
     QAbstractTableModel,
@@ -52,6 +54,44 @@ from ras_parallel_runner.ui.theme import current_theme
 SORT_ROLE = Qt.ItemDataRole.UserRole + 1
 PROGRESS_DATA_ROLE = Qt.ItemDataRole.UserRole + 2
 PLAN_NUMBER_ROLE = Qt.ItemDataRole.UserRole + 3
+
+_FLOW_SUFFIX_RE = re.compile(r"^\.([fuq])(\d+)$", re.IGNORECASE)
+_EXISTING_STATUS_SEARCH_TERMS: dict[ExistingResultStatus, tuple[str, ...]] = {
+    ExistingResultStatus.MISSING: ("Missing", "No results"),
+    ExistingResultStatus.COMPLETE: ("Complete", "Current"),
+    ExistingResultStatus.STALE: ("Stale", "Outdated"),
+    ExistingResultStatus.INCOMPLETE: ("Incomplete",),
+}
+
+
+def _flow_component_tag(desc: PlanDescriptor) -> str:
+    """Return the flow tag (e.g. ``u01``, ``f01``, ``q01``) using audited inputs when available."""
+    cleaned = desc.flow_number.strip()
+    if not cleaned:
+        return "--"
+
+    expected_num = cleaned
+    if len(cleaned) > 1 and cleaned[0].lower() in {"f", "u", "q"} and cleaned[1:].isdigit():
+        expected_num = cleaned[1:]
+
+    plan_parent = desc.plan_file.parent if desc.plan_file is not None else None
+    plan_stem = desc.plan_file.stem.casefold() if desc.plan_file is not None else None
+
+    for raw_path in desc.input_files:
+        path = Path(raw_path)
+        if plan_parent is not None and (
+            path.parent != plan_parent or path.stem.casefold() != plan_stem
+        ):
+            continue
+        match = _FLOW_SUFFIX_RE.match(path.suffix)
+        if match is None:
+            continue
+        prefix, number = match.group(1).lower(), match.group(2)
+        if number == expected_num:
+            return f"{prefix}{number}"
+
+    fallback_prefix = "f" if desc.is_steady else "u"
+    return format_component_tag(fallback_prefix, desc.flow_number)
 
 
 class PlanTableModel(QAbstractTableModel):
@@ -505,8 +545,7 @@ class PlanTableModel(QAbstractTableModel):
         if col == self.COL_GEOM:
             return format_component_tag("g", desc.geometry_number)
         if col == self.COL_FLOW:
-            prefix = "f" if desc.is_steady else "u"
-            return format_component_tag(prefix, desc.flow_number)
+            return _flow_component_tag(desc)
         if col == self.COL_TYPE:
             return desc.flow_type_label
         if col == self.COL_EXISTING:
@@ -645,20 +684,38 @@ class PlanFilterProxyModel(QSortFilterProxyModel):
         self.setSortRole(SORT_ROLE)
         self.setDynamicSortFilter(True)
 
+    def _apply_filter_change(self, updater: Callable[[], None]) -> None:
+        """Apply a filter mutation using Qt 6.10+ begin/endFilterChange with Qt 6.7-6.9 fallback."""
+        begin = getattr(self, "beginFilterChange", None)
+        end = getattr(self, "endFilterChange", None)
+        if callable(begin) and callable(end):
+            begin()
+            try:
+                updater()
+            finally:
+                end()
+        else:
+            updater()
+            self.invalidateFilter()
+
     def set_text_filter(self, text: str) -> None:
         cleaned = text.strip().lower()
         if cleaned == self._text_filter:
             return
-        self.beginFilterChange()
-        self._text_filter = cleaned
-        self.endFilterChange()
+
+        def _update() -> None:
+            self._text_filter = cleaned
+
+        self._apply_filter_change(_update)
 
     def set_status_filter(self, mode: str) -> None:
         if mode == self._status_filter:
             return
-        self.beginFilterChange()
-        self._status_filter = mode
-        self.endFilterChange()
+
+        def _update() -> None:
+            self._status_filter = mode
+
+        self._apply_filter_change(_update)
 
     def filterAcceptsRow(
         self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex
@@ -684,9 +741,10 @@ class PlanFilterProxyModel(QSortFilterProxyModel):
                 desc.plan_title,
                 desc.short_id,
                 format_component_tag("g", desc.geometry_number),
-                format_component_tag("f" if desc.is_steady else "u", desc.flow_number),
+                _flow_component_tag(desc),
                 desc.flow_type_label,
                 existing_status_label(desc.existing_status),
+                *_EXISTING_STATUS_SEARCH_TERMS.get(desc.existing_status, ()),
                 state_display_label(job.state),
                 job.status_message,
             ]
