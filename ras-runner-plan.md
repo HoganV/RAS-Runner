@@ -1,9 +1,9 @@
 # RAS Parallel Runner — Full Project Plan & Technical Architecture
 
-**Document Version:** 1.0  
-**Date:** December 15, 2026  
-**Target Platform:** Windows 10 / 11 (64-bit)  
-**Target HEC-RAS Versions:** HEC-RAS 6.0 – 7.0+ (with best-effort 5.x compatibility via `ras-commander`)  
+**Document Version:** 1.0\
+**Date:** December 15, 2026\
+**Target Platform:** Windows 10 / 11 (64-bit)\
+**Target HEC-RAS Versions:** HEC-RAS 6.0 – 7.0+ (with best-effort 5.x compatibility via `ras-commander`)\
 **Core Engine:** Python 3.11+ · PySide6 (Qt 6) · `ras-commander` (>= 0.125) · `psutil` · `h5py`
 
 ---
@@ -612,7 +612,7 @@ Run against small standard HEC-RAS example projects (e.g., *Bald Eagle Creek* / 
 
 ## 10. Immediate Next Steps to Start Building
 
-1. **Confirm workspace location** for the new repository (e.g., `C:\Users\g6cdfhv9\local\Code\ras-parallel-runner`).
+1. **Confirm workspace location** for the new repository (e.g., `C:\Code\RAS-Runner`).
 2. **Install `PySide6`** into a dedicated project virtual environment alongside `ras-commander`, `psutil`, and `h5py` (keeping the shared `OpenCodeWorkspace` environment clean unless you want it there).
 3. **Pick a small local HEC-RAS test project** (3–4 unsteady plans sharing a geometry) to serve as the Phase 1 integration fixture.
 4. **Kick off Phase 1 MVP** — scaffold the package and get the first real parallel GUI run working end-to-end before layering Phase 2/3 enhancements.

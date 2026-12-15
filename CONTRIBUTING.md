@@ -23,24 +23,24 @@ $uv = if ($uvCmd) { $uvCmd.Source } else { Join-Path $env:LOCALAPPDATA "OpenCode
 Launch the desktop app from source:
 
 ```powershell
-.venv\Scripts\ras-parallel-runner
+.\.venv\Scripts\ras-parallel-runner.exe
 # or:
-.venv\Scripts\python.exe -m ras_parallel_runner
+.\.venv\Scripts\python.exe -m ras_parallel_runner
 ```
 
 ## Lint, Unit Tests & Self-Test (No HEC-RAS Required)
 
 ```powershell
 # Lint (matches CI scope)
-.venv\Scripts\ruff.exe check src tests packaging
+.\.venv\Scripts\ruff.exe check src tests packaging
 
 # Offscreen unit & GUI tests (tests/conftest.py also defaults QT_QPA_PLATFORM=offscreen)
 $env:QT_QPA_PLATFORM = "offscreen"
-.venv\Scripts\python.exe -m pytest -m "not integration"
+.\.venv\Scripts\python.exe -m pytest -m "not integration"
 
 # Source self-test (offscreen)
 New-Item -ItemType Directory -Path build -Force | Out-Null
-.venv\Scripts\python.exe -m ras_parallel_runner --self-test build\self_test_source.json
+.\.venv\Scripts\python.exe -m ras_parallel_runner --self-test build\self_test_source.json
 ```
 
 ## Local Packaging & Frozen Self-Test
@@ -60,19 +60,21 @@ New-Item -ItemType Directory -Path build -Force | Out-Null
 
 ## Opt-In Integration Tests (Local HEC-RAS Only)
 
-**CI never runs a real HEC-RAS solver.** `.github/workflows/ci.yml` runs Ruff (`src tests packaging`), offscreen `pytest -m "not integration"`, source `--self-test` (Python 3.12 and 3.14), and the frozen PyInstaller build + packaged `--self-test` smoke job (`.\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean`).
+**CI never runs a real HEC-RAS solver.** `.github/workflows/ci.yml` runs two Windows jobs:
+- **Unit tests (Python 3.12 and 3.14):** Ruff (`src tests packaging`), offscreen `pytest -m "not integration"`, and source `--self-test` run on pushes to `main`, `feature/**`, and `fix/**`, on pull requests to `main`, and on `workflow_dispatch`.
+- **Frozen EXE smoke (Python 3.14):** `.\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean` (PyInstaller build + packaged `--self-test`) runs on **pull requests to `main`**, **pushes to `main`**, and **`workflow_dispatch`** (skipped on `feature/**` and `fix/**` branch pushes).
 
 To run real-solver acceptance tests (`tests/integration/test_parallel_real_ras.py`) locally against your own HEC-RAS install (with accepted Terms & Conditions) and test project, point `RPR_TEST_ROOT` to a **fresh/empty folder under `_scratch/`** (gitignored; outputs are retained for review):
 
 ```powershell
-$env:RPR_PROJECT = "C:\path\to\YourModel\YourModel.prj"           # read-only source .prj
+$env:RPR_PROJECT = "C:\Models\YourModel\YourModel.prj"            # read-only source .prj
 $env:RPR_RAS_EXE = "C:\Program Files (x86)\HEC\HEC-RAS\7.0\Ras.exe" # local Ras.exe (TCU accepted)
 $env:RPR_PLANS = "01,02"                                           # comma-separated plan numbers
 $env:RPR_RUN_INTEGRATION = "1"                                     # required opt-in flag
 $env:RPR_TEST_ROOT = "_scratch\integration_run_01"                 # fresh/empty folder under _scratch/
 # Optional: $env:RPR_MAX_RUNTIME_SECONDS = "600"
 
-.venv\Scripts\python.exe -m pytest -m integration
+.\.venv\Scripts\python.exe -m pytest -m integration
 ```
 
 ## Branch, PR, Release & Rollback Workflow
@@ -80,28 +82,32 @@ $env:RPR_TEST_ROOT = "_scratch\integration_run_01"                 # fresh/empty
 ### 1. Feature Branch -> Pull Request -> CI -> Merge
 
 ```powershell
+$branch = "feature/my-change"
+
 git checkout main
 git pull --ff-only origin main
-git checkout -b feature/<name>
+git checkout -b $branch
 
 # Make edits, then run ruff and offscreen pytest before committing
-git add <files>
+git add README.md
 git commit -m "Describe change"
-git push -u origin feature/<name>
+git push -u origin $branch
 gh pr create --base main --fill
 ```
 
-Wait for `.github/workflows/ci.yml` (unit tests + frozen EXE smoke check) to pass and obtain review, then merge the PR into `main`.
+Wait for `.github/workflows/ci.yml` on the PR (unit tests on Python 3.12 & 3.14 + frozen EXE smoke on Python 3.14) to pass and obtain review, then merge the PR into `main`.
 
 ### 2. Tag on `main` -> Automated GitHub Release
 
-Before tagging, confirm `pyproject.toml`, `src/ras_parallel_runner/__init__.py`, and `CHANGELOG.md` share the target version and are merged on `main`. Then fast-forward `main` and push an annotated tag matching the source version:
+`src/ras_parallel_runner/__init__.py` is the single source of truth for `__version__` (`pyproject.toml` reads it dynamically via Hatch). When bumping the version, update `src/ras_parallel_runner/__init__.py` and `CHANGELOG.md`, and run `uv lock` (or `& $uv lock`) if dependencies change.
+
+Before tagging, confirm `src/ras_parallel_runner/__init__.py` and `CHANGELOG.md` match the target version, `uv lock --check` (or `& $uv lock --check`) passes, and the commits are merged on `main`. Then fast-forward `main` and push an annotated tag matching `__version__`:
 
 ```powershell
 git checkout main
 git pull --ff-only origin main
 
-$ver = (& .venv\Scripts\python.exe -c "import ras_parallel_runner as r; print(r.__version__)").Trim()
+$ver = (& .\.venv\Scripts\python.exe -c "import ras_parallel_runner as r; print(r.__version__)").Trim()
 $tag = "v$ver"
 git tag -a $tag -m "Release $tag"
 git push origin $tag
