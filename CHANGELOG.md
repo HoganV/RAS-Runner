@@ -4,10 +4,13 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+## [1.0.0rc2] - 2026-12-16
+
 ### Fixed
 
 - Fixed cramped tables in the multi-project queue, core-count benchmark, and Monte Carlo sweep. Separate **Setup** and **Progress and results** tabs give the tables more space, and starting a run opens **Progress and results** automatically.
 - Fixed **QA & Compute Details** at smaller window heights, where **Summary** hid workspace buttons and metrics and **Full Details** cropped tables and the log.
+- Fixed preflight treating valid observed time-series labels in unselected flow files as paths, blocking both **Working copy** and **In-place copy-back** before workers started. Actual DSS files still follow input protection and output routing rules.
 
 ## [1.0.0rc1] - 2026-12-16
 

@@ -4,7 +4,7 @@ Run independent HEC-RAS plans side by side on Windows. Choose a CPU and memory b
 
 **[Download Windows x64 Portable](https://github.com/HoganV/RAS-Runner/releases)** · [User Guide](docs/user-guide.md) · [Changelog](CHANGELOG.md)
 
-Stable download: 0.1.0 · Screenshots and features below: 1.0.0rc1 ([build from source](CONTRIBUTING.md)).
+Stable download: 0.1.0 · [Download 1.0.0rc2 pre-release](https://github.com/HoganV/RAS-Runner/releases/tag/v1.0.0rc2) · Screenshots below: 1.0.0rc1 ([build from source](CONTRIBUTING.md)).
 
 ![Monitor stage](docs/screenshots/monitor.png)
 
