@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
 
 import h5py
 import numpy as np
 import pytest
 
-from ras_parallel_runner.engine.hdf_qa import DEFAULT_TAIL_LINES, classify_qa, inspect_hdf
+from ras_parallel_runner.engine.hdf_qa import (
+    DEFAULT_TAIL_LINES,
+    _inspect_hdf,
+    classify_qa,
+    inspect_hdf,
+)
 from ras_parallel_runner.models import BatchConfig, PlanQaMetrics, PlanState
 
 
@@ -583,3 +589,118 @@ def test_inspect_hdf_negative_completion_flag_and_positive_flags_with_post_stead
     pos_metrics = inspect_hdf(pos_hdf)
     assert pos_metrics.completion_verified is True
     assert classify_qa(pos_metrics, _make_config(tmp_path)) is PlanState.COMPLETED
+
+
+_OMP_182 = "OMP: Warning #182: OMP_PLACES: ignored because KMP_AFFINITY has been defined"
+
+
+@pytest.mark.parametrize(
+    "omp_line",
+    [
+        _OMP_182,
+        f"  {_OMP_182}  \r",
+        "\tOMP:  Warning\t#182: OMP_PLACES:  ignored because KMP_AFFINITY has been defined\t",
+    ],
+)
+def test_omp_182_filtered_only_when_scoped_and_tail_preserved(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, omp_line: str
+) -> None:
+    hdf_path = tmp_path / "OmpNotice.p01.hdf"
+    _write_unsteady_hdf(hdf_path, messages=f"Unsteady\n{omp_line}\nComplete Process\n")
+    digest = hashlib.sha256(hdf_path.read_bytes()).hexdigest()
+
+    standalone = inspect_hdf(hdf_path)
+    assert standalone.warning_count == 1
+    assert classify_qa(standalone, _make_config(tmp_path)) is PlanState.COMPLETED_WITH_WARNINGS
+
+    with caplog.at_level(logging.INFO, logger="ras_parallel_runner.engine.hdf_qa"):
+        scoped = _inspect_hdf(hdf_path, ignore_expected_omp_affinity_warning=True)
+
+    assert hashlib.sha256(hdf_path.read_bytes()).hexdigest() == digest
+    assert (scoped.completion_verified, scoped.warning_count, scoped.error_count) == (True, 0, 0)
+    assert classify_qa(scoped, _make_config(tmp_path)) is PlanState.COMPLETED
+    assert omp_line.rstrip() in scoped.compute_messages_tail
+    assert any("OMP #182" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("messages", "vol_err", "expected_state", "expected_warns", "snippet", "check_mixed_omp"),
+    [
+        (
+            f"{_OMP_182}\nWARNING: Max iterations at cell 42\nComplete Process\n",
+            0.01, PlanState.COMPLETED_WITH_WARNINGS, 1, "WARNING: Max iterations at cell 42", True,
+        ),
+        (
+            f"{_OMP_182}\nERROR: Unsteady flow simulation failed to converge\nComplete Process\n",
+            0.01, PlanState.FAILED, 0, "error", False,
+        ),
+        (f"{_OMP_182}\n", 0.01, PlanState.FAILED, 0, "Complete Process", False),
+        (
+            f"{_OMP_182}\nComplete Process\n",
+            2.5, PlanState.COMPLETED_WITH_WARNINGS, 0, "volume error", False,
+        ),
+        (
+            f"{_OMP_182.replace('#182', '#181')}\nComplete Process\n",
+            0.01, PlanState.COMPLETED_WITH_WARNINGS, 1, "Warning #181", False,
+        ),
+        (
+            f"{_OMP_182.replace('OMP_PLACES', 'OMP_PROC_BIND')}\nComplete Process\n",
+            0.01, PlanState.COMPLETED_WITH_WARNINGS, 1, "OMP_PROC_BIND", False,
+        ),
+        (
+            f"Note: {_OMP_182}\nComplete Process\n",
+            0.01, PlanState.COMPLETED_WITH_WARNINGS, 1, f"Note: {_OMP_182}", False,
+        ),
+        (
+            f"{_OMP_182}.\nComplete Process\n",
+            0.01, PlanState.COMPLETED_WITH_WARNINGS, 1, f"{_OMP_182}.", False,
+        ),
+        (
+            f"{_OMP_182.replace('Warning', 'Error')}\nComplete Process\n",
+            0.01, PlanState.FAILED, 0, "OMP: Error #182", False,
+        ),
+    ],
+)
+def test_omp_182_filter_preserves_other_warnings_errors_completion_thresholds_and_near_misses(
+    tmp_path: Path,
+    messages: str,
+    vol_err: float,
+    expected_state: PlanState,
+    expected_warns: int,
+    snippet: str,
+    check_mixed_omp: bool,
+) -> None:
+    hdf_path = tmp_path / "Case.p01.hdf"
+    _write_unsteady_hdf(hdf_path, messages=messages, volume_error_pct=vol_err)
+    metrics = _inspect_hdf(
+        hdf_path, max_vol_error_pct_warn=1.0, ignore_expected_omp_affinity_warning=True
+    )
+    assert metrics.warning_count == expected_warns
+    assert classify_qa(metrics, _make_config(tmp_path)) is expected_state
+    assert snippet.lower() in metrics.summary_message.lower()
+    if check_mixed_omp:
+        assert _OMP_182 not in metrics.summary_message
+        assert _OMP_182 in metrics.compute_messages_tail
+
+
+def test_completing_geometry_does_not_populate_geompre_on_reused_geometry(tmp_path: Path) -> None:
+    reused_hdf, processed_hdf = tmp_path / "Muncie.p02.hdf", tmp_path / "Muncie.p01.hdf"
+    header = "Computations Summary\nComputation Task\tTime(hh:mm:ss)\n"
+    _write_unsteady_hdf(
+        reused_hdf,
+        messages=f"{header}Completing Geometry, Flow and Plan\t       1\nComplete Process\n",
+        geom_ms=None, unsteady_ms=12000.0, postprocess_ms=1062.0, complete_ms=15546.0,
+    )
+    reused = inspect_hdf(reused_hdf)
+    assert reused.completion_verified and reused.geompre_seconds is None
+    assert reused.solver_seconds == pytest.approx(15.546)
+
+    _write_unsteady_hdf(
+        processed_hdf,
+        messages=(
+            f"{header}Completing Geometry, Flow and Plan\t       1\n"
+            "Preprocessing Geometry\t<1\nComplete Process\n"
+        ),
+        geom_ms=859.0, unsteady_ms=11812.0, postprocess_ms=969.0, complete_ms=16078.0,
+    )
+    assert inspect_hdf(processed_hdf).geompre_seconds == pytest.approx(0.859)

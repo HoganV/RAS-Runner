@@ -1032,7 +1032,17 @@ class BatchScheduler:
                 f"Expected output HDF not found: {staged_hdf.name}", stage="Verification"
             )
         try:
-            inspector = self._hdf_inspector or _lazy("hdf_qa", "inspect_hdf")
+            inspector = self._hdf_inspector
+            if inspector is None:
+                if self._config.disable_omp_affinity and self._config.remote_profile is None:
+                    from functools import partial
+
+                    inspector = partial(
+                        _lazy("hdf_qa", "_inspect_hdf"),
+                        ignore_expected_omp_affinity_warning=True,
+                    )
+                else:
+                    inspector = _lazy("hdf_qa", "inspect_hdf")
             classifier = self._qa_classifier or _lazy("hdf_qa", "classify_qa")
             metrics = inspector(
                 staged_hdf,

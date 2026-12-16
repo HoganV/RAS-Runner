@@ -26,6 +26,9 @@ DEFAULT_TAIL_LINES = 40
 _COMPUTE_MESSAGES_PATH = "Results/Summary/Compute Messages (text)"
 _MAX_WARNING_SNIPPET_CHARS = 160
 _WARNING_LABEL_RE = re.compile(r"^warning\s*:", re.IGNORECASE)
+_EXPECTED_OMP_AFFINITY_NOTICE = (
+    "OMP: Warning #182: OMP_PLACES: ignored because KMP_AFFINITY has been defined"
+)
 
 _COMPLETION_FLAG_TARGETS: tuple[tuple[str, str], ...] = (
     ("Event Conditions", "Completed Successfully"),
@@ -295,9 +298,10 @@ def _extract_runtime_and_vol_from_messages(messages: str) -> tuple[_Runtime, flo
     if solver_seconds is None:
         solver_seconds = unsteady_seconds
 
+    # Only actual 'Preprocessing Geometry' rows represent geometric preprocessing;
+    # 'Completing Geometry, Flow and Plan' (runtime_geometry_seconds) runs even when
+    # preprocessed geometry is reused.
     geompre_seconds = _nonnegative_float(parsed.get("runtime_preprocessing_seconds"))
-    if geompre_seconds is None:
-        geompre_seconds = _nonnegative_float(parsed.get("runtime_geometry_seconds"))
 
     vol_error_pct = _parse_float(parsed.get("vol_error_percent"), preserve_nonfinite=True)
     return _Runtime(solver_seconds, geompre_seconds, unsteady_seconds), vol_error_pct
@@ -522,18 +526,36 @@ def _build_summary_message(
     return " | ".join(parts)
 
 
-def inspect_hdf(
+def _is_expected_omp_affinity_notice(line: str) -> bool:
+    """Return True only for the exact expected Intel OpenMP affinity override notice."""
+    return " ".join(line.split()) == _EXPECTED_OMP_AFFINITY_NOTICE
+
+
+def _filter_expected_omp_affinity_notices(messages: str) -> tuple[str, int]:
+    """Filter exact expected OMP #182 affinity notices before actionable warning parsing."""
+    if not messages:
+        return messages, 0
+    filtered_lines: list[str] = []
+    filtered_count = 0
+    for raw_line in messages.splitlines(keepends=True):
+        if _is_expected_omp_affinity_notice(raw_line):
+            filtered_count += 1
+            filtered_lines.append("\n" if raw_line.endswith(("\r", "\n")) else "")
+            continue
+        filtered_lines.append(raw_line)
+    if filtered_count == 0:
+        return messages, 0
+    return "".join(filtered_lines), filtered_count
+
+
+def _inspect_hdf(
     path: Path,
     *,
     max_vol_error_pct_warn: float = 1.0,
     max_wsel_error_warn: float = 0.1,
+    ignore_expected_omp_affinity_warning: bool = False,
 ) -> PlanQaMetrics:
-    """Inspect a HEC-RAS plan HDF file read-only and return hydraulic QA metrics.
-
-    Never raises for missing, unreadable, corrupt, or incomplete HDF files; instead
-    returns a ``PlanQaMetrics`` with ``completion_verified=False`` and an informative
-    ``summary_message``.
-    """
+    """Internal HDF QA inspector with scoped expected OMP affinity notice handling."""
     hdf_path = Path(path)
 
     if not hdf_path.exists():
@@ -584,8 +606,18 @@ def inspect_hdf(
             summary_message=f"Unreadable HDF file ({hdf_path.name}): {exc}",
         )
 
+    parse_messages = messages
+    if ignore_expected_omp_affinity_warning:
+        parse_messages, filtered_omp_count = _filter_expected_omp_affinity_notices(messages)
+        if filtered_omp_count:
+            logger.info(
+                "Ignored %d expected OpenMP affinity override notice(s) in %s (OMP #182).",
+                filtered_omp_count,
+                hdf_path.name,
+            )
+
     # 1. Parse compute messages via ras-commander.
-    parsed_msgs = ResultsParser.parse_compute_messages(messages)
+    parsed_msgs = ResultsParser.parse_compute_messages(parse_messages)
     has_complete_process = bool(parsed_msgs.get("completed", False))
     error_count = int(parsed_msgs.get("error_count", 0))
     warning_count = int(parsed_msgs.get("warning_count", 0))
@@ -596,7 +628,7 @@ def inspect_hdf(
     first_warning_line: str | None = None
     if warning_count > 0:
         first_warning_line = _extract_first_warning_line(
-            messages,
+            parse_messages,
             diagnostics=parsed_msgs.get("diagnostics"),
         )
 
@@ -679,6 +711,26 @@ def inspect_hdf(
         unsteady_seconds=runtime.unsteady,
         postprocess_seconds=runtime.postprocess,
         max_iterations=max_iterations,
+    )
+
+
+def inspect_hdf(
+    path: Path,
+    *,
+    max_vol_error_pct_warn: float = 1.0,
+    max_wsel_error_warn: float = 0.1,
+) -> PlanQaMetrics:
+    """Inspect a HEC-RAS plan HDF file read-only and return hydraulic QA metrics.
+
+    Never raises for missing, unreadable, corrupt, or incomplete HDF files; instead
+    returns a ``PlanQaMetrics`` with ``completion_verified=False`` and an informative
+    ``summary_message``.
+    """
+    return _inspect_hdf(
+        path,
+        max_vol_error_pct_warn=max_vol_error_pct_warn,
+        max_wsel_error_warn=max_wsel_error_warn,
+        ignore_expected_omp_affinity_warning=False,
     )
 
 
