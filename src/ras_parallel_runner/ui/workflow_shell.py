@@ -85,31 +85,23 @@ class _PickerButton(QPushButton):
     _GAP_RIGHT = 6
     _HEIGHT = 34
     _TEXT_EXTRA_PX = 3
+    _ELIDE_MODE: Qt.TextElideMode = Qt.TextElideMode.ElideNone
+    _MIN_WIDTH: int | None = None
+    _MAX_WIDTH: int | None = None
+    _HORIZONTAL_POLICY: QSizePolicy.Policy = QSizePolicy.Policy.Fixed
 
-    def __init__(
-        self,
-        parent: QWidget | None = None,
-        *,
-        accessible_name: str = "",
-        elide_mode: Qt.TextElideMode = Qt.TextElideMode.ElideNone,
-        min_width: int | None = None,
-        max_width: int | None = None,
-        horizontal_policy: QSizePolicy.Policy = QSizePolicy.Policy.Fixed,
-    ) -> None:
+    def __init__(self, parent: QWidget | None = None, *, accessible_name: str = "") -> None:
         super().__init__(parent)
-        self._elide_mode = elide_mode
-        self._min_width = min_width
-        self._max_width = max_width
         self._disabled_icon: QIcon | None = None
         self.setObjectName("quiet")
         if accessible_name:
             self.setAccessibleName(accessible_name)
         self.setFixedHeight(self._HEIGHT)
-        if min_width is not None:
-            self.setMinimumWidth(min_width)
-        if max_width is not None:
-            self.setMaximumWidth(max_width)
-        self.setSizePolicy(horizontal_policy, QSizePolicy.Policy.Fixed)
+        if self._MIN_WIDTH is not None:
+            self.setMinimumWidth(self._MIN_WIDTH)
+        if self._MAX_WIDTH is not None:
+            self.setMaximumWidth(self._MAX_WIDTH)
+        self.setSizePolicy(self._HORIZONTAL_POLICY, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setIconSize(QSize(self._ICON_SIZE, self._ICON_SIZE))
 
@@ -124,9 +116,7 @@ class _PickerButton(QPushButton):
         return font
 
     def minimumSizeHint(self) -> QSize:
-        if self._min_width is not None:
-            return QSize(self._min_width, self._HEIGHT)
-        return self.sizeHint()
+        return QSize(self._MIN_WIDTH, self._HEIGHT) if self._MIN_WIDTH else self.sizeHint()
 
     def sizeHint(self) -> QSize:
         fm = QFontMetrics(self._label_font())
@@ -135,10 +125,10 @@ class _PickerButton(QPushButton):
         icon_w = (self._ICON_SIZE + self._GAP_LEFT) if not self.icon().isNull() else 0
         chrome_w = self._PAD_X * 2 + icon_w + self._GAP_RIGHT + self._CHEVRON_SIZE
         width = chrome_w + text_w + self._TEXT_EXTRA_PX
-        if self._min_width is not None:
-            width = max(self._min_width, width)
-        if self._max_width is not None:
-            width = min(self._max_width, width)
+        if self._MIN_WIDTH is not None:
+            width = max(self._MIN_WIDTH, width)
+        if self._MAX_WIDTH is not None:
+            width = min(self._MAX_WIDTH, width)
         return QSize(width, self._HEIGHT)
 
     def paintEvent(self, event: QEvent) -> None:  # type: ignore[override]
@@ -171,15 +161,13 @@ class _PickerButton(QPushButton):
                 lead_icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter, mode)
             x += self._ICON_SIZE + self._GAP_LEFT
 
-        right_reserve = self._GAP_RIGHT + self._CHEVRON_SIZE + self._PAD_X
-        avail_w = max(0, w - x - right_reserve)
-
+        avail_w = max(0, w - x - self._GAP_RIGHT - self._CHEVRON_SIZE - self._PAD_X)
         font = self._label_font()
         painter.setFont(font)
         fm = QFontMetrics(font)
         text = self.text()
-        if self._elide_mode != Qt.TextElideMode.ElideNone:
-            text = fm.elidedText(text, self._elide_mode, avail_w)
+        if self._ELIDE_MODE != Qt.TextElideMode.ElideNone:
+            text = fm.elidedText(text, self._ELIDE_MODE, avail_w)
 
         if enabled:
             text_color = opt.palette.color(QPalette.ColorRole.ButtonText)
@@ -205,18 +193,13 @@ class _PickerButton(QPushButton):
 class _ProjectPickerButton(_PickerButton):
     """Quiet borderless project filename picker with folder icon, elision, and chevron."""
 
+    _ELIDE_MODE = Qt.TextElideMode.ElideMiddle
     _MIN_WIDTH = 110
     _MAX_WIDTH = 340
+    _HORIZONTAL_POLICY = QSizePolicy.Policy.Preferred
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(
-            parent,
-            accessible_name="Project options",
-            elide_mode=Qt.TextElideMode.ElideMiddle,
-            min_width=self._MIN_WIDTH,
-            max_width=self._MAX_WIDTH,
-            horizontal_policy=QSizePolicy.Policy.Preferred,
-        )
+        super().__init__(parent, accessible_name="Project options")
         self.setIcon(icon("folder", color=_COLOR_MUTED, size=self._ICON_SIZE))
         self._disabled_icon = icon("folder", color=_COLOR_DISABLED, size=self._ICON_SIZE)
 
