@@ -110,7 +110,9 @@ solver.
   Smart Skip. Reload the project after editing its file references.
 - **Reuse shared geometry** runs one separate preprocessing pass for compatible
   1D, 2D, or mixed unsteady plans sharing missing, stale or explicitly rebuilt
-  geometry products. Verified HDF tables and matching native run geometry
+  geometry products. One representative plan prepares the geometry; the other
+  participating plans wait without occupying worker slots or counting as
+  finished. Verified HDF tables and matching native run geometry
   (`.g##.hdf` with `.c##` or `.x##` as produced by that HEC-RAS version) seed
   private workers. Unsupported or failed preprocessing falls back to independent
   runs with diagnostics in the log.
@@ -137,12 +139,16 @@ solver.
 
 ## Monitor, inspect and retry
 
-Live worker progress reads authentic computed `.bco` time-step records (never
-header metadata) and, when available (such as HEC-RAS 7.0 2D runs), latest
-readings from the PID-scoped, read-only native HEC-RAS Computations dialog
-without interacting with the UI. Solver progress updates can pause between
-reported steps, and steady-flow progress is indeterminate. The batch progress
-bar counts finished plans, and ETA is approximate.
+During geometry preprocessing, the batch bar, worker bars and active plan rows
+show a moving busy indicator when the preprocessor does not report a reliable
+percentage. Any preprocessing percentage applies only to that stage. The batch
+count continues to track finished plans.
+
+Once hydraulic computation starts, live worker progress follows reported solver
+time steps from computed `.bco` records (never header metadata) or, when available
+(such as HEC-RAS 7.0 2D runs), readings from the PID-scoped, read-only native
+HEC-RAS Computations dialog. Updates can pause between reported steps, and
+steady-flow progress is indeterminate. Each plan’s ETA is an estimate.
 
 Right-click to promote or cancel one plan. **Reduce workers** lets excess slots
 retire when their current jobs finish. **Stop after current** drains active
