@@ -1,8 +1,13 @@
 # RAS Parallel Runner
 
+[![Latest release](https://img.shields.io/github/v/release/HoganV/RAS-Runner)](https://github.com/HoganV/RAS-Runner/releases/latest)
+[![Windows CI](https://github.com/HoganV/RAS-Runner/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HoganV/RAS-Runner/actions/workflows/ci.yml)
+[![Release downloads](https://img.shields.io/github/downloads/HoganV/RAS-Runner/total)](https://github.com/HoganV/RAS-Runner/releases)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Run independent HEC-RAS plans side by side on Windows. Choose a CPU and memory budget, follow each plan as it runs, and open the verified results in HEC-RAS.
 
-**[Download Windows x64 portable v0.1.1](https://github.com/HoganV/RAS-Runner/releases/tag/v0.1.1)** · [User Guide](docs/user-guide.md) · [Changelog](CHANGELOG.md) · [Build from source](CONTRIBUTING.md)
+**[Download Windows x64 portable](https://github.com/HoganV/RAS-Runner/releases/latest)** · [User Guide](docs/user-guide.md) · [Changelog](CHANGELOG.md) · [Build from source](CONTRIBUTING.md)
 
 ![Monitor stage](docs/screenshots/monitor.png)
 
@@ -43,3 +48,14 @@ Each **Working copy** batch creates one full project copy with terrain in a fres
 ## Documentation
 
 [User Guide](docs/user-guide.md) · [Batch Tools](docs/experiments.md) · [Remote Execution](docs/remote.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
+
+## Feedback and contributions
+
+[Report a bug or request a feature](https://github.com/HoganV/RAS-Runner/issues/new/choose).
+For vulnerabilities, follow the [security reporting instructions](SECURITY.md).
+
+## Citation and license
+
+If you use RAS Parallel Runner in a study, cite the [software](CITATION.cff) and record the Runner and HEC-RAS versions used.
+
+RAS Parallel Runner is available under the [MIT License](LICENSE). HEC-RAS is installed separately. Third-party software and data retain their own terms.

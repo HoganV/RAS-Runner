@@ -1,0 +1,43 @@
+name: Bug report
+description: Describe a problem running RAS Parallel Runner.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. Remove credentials, client data and private paths.
+        For security concerns, follow the [private reporting instructions](https://github.com/HoganV/RAS-Runner/blob/main/SECURITY.md).
+  - type: input
+    id: runner
+    attributes:
+      label: Runner version or commit
+      placeholder: "0.1.1"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Windows and HEC-RAS versions
+      placeholder: Windows 11, HEC-RAS 7.0.2
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Use a public example project if possible. Include the output mode, worker count and any remote backend.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Include any error message or a short, sanitized excerpt from the run log or run_manifest.json.
+    validations:
+      required: true
