@@ -263,6 +263,7 @@ class BatchScheduler:
         self._geom_cache: Path | None = None
         self._cached_plans: set[str] = set()
         self._preprocessing: set[str] = set()
+        self._geometry_display_job: PlanJob | None = None
         self._preprocess_cancel = threading.Event()
         self._active_cancels: dict[str, threading.Event] = {}
         self._workspace: WorkspaceManagerProtocol | None = None
@@ -370,6 +371,8 @@ class BatchScheduler:
                         self._preprocessing.discard(plan_number)
                         if not self._preprocessing:
                             self._preprocess_cancel.set()
+                        if job is self._geometry_display_job:
+                            self._transfer_geometry_display(job)
                         break
 
         if active_event is not None:
@@ -391,6 +394,25 @@ class BatchScheduler:
                     self._lock.notify_all()
             return True
         return False
+
+    def _transfer_geometry_display(self, previous: PlanJob) -> None:
+        """Move only the shared slot display while holding the queue lock."""
+        replacement = next(
+            (job for job in self._queue if job.plan_number in self._preprocessing), None
+        )
+        self._geometry_display_job = replacement
+        if replacement is None or self._preprocess_cancel.is_set():
+            return
+        replacement.state = PlanState.PREPROCESSING
+        replacement.worker_id = previous.worker_id
+        replacement.stage = replacement.status_message = previous.stage
+        # The next fresh worker sample can supply a percentage for the new row.
+        replacement.progress_percent = None
+        self._safe_emit(
+            PlanStateEvent(
+                replacement.plan_number, replacement.state, replacement.worker_id, replacement.stage
+            )
+        )
 
     def run(self) -> BatchFinishedEvent:
         """Execute the batch synchronously and emit exactly one final ``BatchFinishedEvent``."""
@@ -731,7 +753,7 @@ class BatchScheduler:
             self._log("WARNING", f"Geometry cache unavailable; using independent runs: {exc}")
             return
 
-        for number, group in groups.items():
+        for label, group in groups.items():
             numbers = {p.plan_number for p in group}
             with self._lock:
                 if self._stop_event.is_set():
@@ -741,40 +763,110 @@ class BatchScheduler:
                     continue
                 self._preprocessing = {job.plan_number for job in members}
                 self._preprocess_cancel.clear()
-            rep = members[0].descriptor
-            label = f"g{number.removeprefix('g')}"
-            try:
-                self._mark_geometry_group(members, PlanState.PREPROCESSING, f"Preparing {label}")
-                self._write_manifest()
+            self._prepare_geometry_group(ws, root, label, members)
+
+    def _prepare_geometry_group(
+        self, ws: WorkspaceManagerProtocol, root: Path, label: str, members: list[PlanJob]
+    ) -> None:
+        rep = members[0]
+        worker_id = 1
+        staging = f"Staging {label}"
+        staging_attempted = False
+        accepting_events = True
+
+        def emit_geometry(event: object) -> None:
+            # Serialize delivery with queue cancellation; a cancelled plan stays
+            # terminal even when its staged slot is still serving other members.
+            with self._lock:
                 if self._preprocess_cancel.is_set():
-                    continue
-                staged = ws.stage(1, rep)
+                    return
+                display = self._geometry_display_job
+                if display is None:
+                    return
+                if isinstance(event, PlanProgressEvent):
+                    display.stage = display.status_message = event.stage
+                    display.progress_percent = event.percent
+                if isinstance(event, (PlanProgressEvent, WorkerStatusEvent)):
+                    if event.plan_number != display.plan_number:
+                        event = replace(event, plan_number=display.plan_number)
+                self._safe_emit(event)
+
+        def forward_preparation(event: object) -> None:
+            with self._lock:
+                if accepting_events:
+                    emit_geometry(event)
+
+        def emit_phase(stage: str) -> None:
+            emit_geometry(PlanProgressEvent(rep.plan_number, worker_id, stage))
+            emit_geometry(WorkerStatusEvent(worker_id, rep.plan_number, stage))
+
+        try:
+            self._mark_geometry_group(members, label, staging, worker_id)
+            emit_phase(staging)
+            self._write_manifest()
+            if self._preprocess_cancel.is_set():
+                return
+            staging_attempted = True
+            staged = ws.stage(worker_id, rep.descriptor)
+            if self._preprocess_cancel.is_set():
+                return
+            try:
                 _lazy("geom_dedup", "prepare_geometry")(
-                    self._config, rep, staged, root, self._safe_emit, self._preprocess_cancel
+                    self._config, rep.descriptor, staged, root,
+                    forward_preparation, self._preprocess_cancel,
                 )
-                if not self._preprocess_cancel.is_set():
-                    self._cached_plans.update(numbers)
-                    self._log("INFO", f"Cached shared geometry {label} for {len(members)} plans.")
-            except Exception as exc:
-                if not self._preprocess_cancel.is_set():
-                    self._log("WARNING", f"Cannot cache {label}; running independently: {exc}")
             finally:
                 with self._lock:
-                    self._preprocessing.clear()
-                self._cleanup_slot_safely(ws, 1, rep.plan_number)
-                self._emit_worker_status(1, None, "Idle")
-                self._mark_geometry_group(members, PlanState.QUEUED, "Queued")
+                    accepting_events = False
+            with self._lock:
+                if not self._preprocess_cancel.is_set():
+                    self._cached_plans.update(self._preprocessing)
+                    count = len(self._preprocessing)
+                    self._log("INFO", f"Cached shared geometry {label} for {count} plan(s).")
+        except Exception as exc:
+            if not self._preprocess_cancel.is_set():
+                self._log("WARNING", f"Cannot cache {label}; running independently: {exc}")
+        finally:
+            if staging_attempted:
+                emit_phase("Cleaning up geometry")
+                self._cleanup_slot_safely(ws, worker_id, rep.plan_number)
+            with self._lock:
+                self._preprocessing.clear()
+                self._geometry_display_job = None
+            self._emit_worker_status(worker_id, None, "Idle")
+            self._mark_geometry_group(members, label)
 
     def _mark_geometry_group(
-        self, members: list[PlanJob], state: PlanState, message: str
+        self,
+        members: list[PlanJob],
+        label: str,
+        stage: str = "Queued",
+        worker_id: int | None = None,
     ) -> None:
+        state = PlanState.PREPROCESSING if worker_id is not None else PlanState.QUEUED
         for job in members:
             with self._lock:
+                if self._stop_event.is_set():
+                    break
                 if job not in self._queue:
                     continue
+                if worker_id is not None and self._geometry_display_job is None:
+                    self._geometry_display_job = job
+                slot = worker_id if job is self._geometry_display_job else None
+                if slot is not None and job.state is state:
+                    continue  # A cancellation already transferred the display to this job.
+                message = (
+                    f"Waiting for {label}"
+                    if state is PlanState.PREPROCESSING and slot is None
+                    else stage
+                )
                 job.state = state
+                job.worker_id = slot
                 job.stage = job.status_message = message
-            self._safe_emit(PlanStateEvent(job.plan_number, state, message=message))
+                job.progress_percent = None
+                job.sim_time = ""
+                job.eta_seconds = None
+                self._safe_emit(PlanStateEvent(job.plan_number, state, slot, message))
 
     def _worker_loop(self, worker_id: int) -> None:
         self._emit_worker_status(worker_id, None, "Idle")
@@ -1096,8 +1188,13 @@ class BatchScheduler:
         def _forward(event: object) -> None:
             if isinstance(event, PlanProgressEvent) and event.plan_number == job.plan_number:
                 with self._lock:
+                    was_geometry = job.stage == "Geometry Preprocessor"
                     job.stage = event.stage
-                    if event.percent is not None:
+                    if (
+                        event.percent is not None
+                        or was_geometry
+                        or event.stage == "Geometry Preprocessor"
+                    ):
                         job.progress_percent = event.percent
                     if event.sim_time:
                         job.sim_time = event.sim_time

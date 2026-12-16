@@ -14,13 +14,24 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ras_parallel_runner.engine._worker_proc import WorkerRequest, _sanitize_frozen_dll_search_path
+import psutil
+
+from ras_parallel_runner.engine._worker_proc import (
+    ProgressReader,
+    WorkerRequest,
+    _load_windows_progress_reader,
+    _sanitize_frozen_dll_search_path,
+)
 from ras_parallel_runner.engine._workspace_fs import (
     file_digest,
     is_link_or_junction,
     is_same_or_subpath,
 )
-from ras_parallel_runner.engine.runner import PlanRunner, _validate_staged_not_source
+from ras_parallel_runner.engine.runner import (
+    PlanRunner,
+    _norm_resolved_path,
+    _validate_staged_not_source,
+)
 from ras_parallel_runner.logging_config import ensure_standard_streams
 from ras_parallel_runner.models.config import BatchConfig
 from ras_parallel_runner.models.events import LogEvent, PlanProgressEvent, WorkerStatusEvent
@@ -41,6 +52,8 @@ _2D_COMPILED_DATASETS = (
     "Faces Area Elevation Values",
 )
 _PHASE_WORKER_ID = 1  # The scheduler stages the representative in slot 1.
+_NATIVE_STAGE = "Geometry Preprocessor"
+_NATIVE_PROGRESS = re.compile(r"Geometry Preprocessor(?: [0-9]{1,3}\.[0-9]%)?")
 _SEED_FLAGS = {"run htab": "0", "unet use existing ib tables": "-1"}
 _FLAG_LABELS = {
     "run htab": "Run HTab",
@@ -315,6 +328,62 @@ def _verify_products(
     return (hdf, xfile)
 
 
+def _find_geometry_launcher(
+    owner: psutil.Process, executable: Path, project: Path, plan: Path, started: float
+) -> tuple[int, float] | None:
+    """Only accept an unambiguous direct launch for the exact staged project and plan."""
+    expected = tuple(_norm_resolved_path(path) for path in (executable, project, plan))
+    matches = []
+    for child in owner.children(recursive=False):
+        try:
+            created = child.create_time()
+            if created < started or child.ppid() != owner.pid:
+                continue
+            args = child.cmdline()
+            if len(args) != 4 or args[1] != "-c":
+                continue
+            paths = (child.exe(), args[0], args[2], args[3])
+            if not all(Path(path).is_absolute() for path in paths):
+                continue
+            actual = tuple(_norm_resolved_path(Path(path)) for path in paths)
+            if actual == (expected[0], *expected):
+                matches.append((child.pid, created))
+        except (OSError, psutil.Error):
+            continue
+    return matches[0] if len(matches) == 1 else None
+
+
+def _sample_geometry_progress(
+    reader: ProgressReader,
+    executable: Path,
+    project: Path,
+    plan: Path,
+    started: float,
+    send: Callable[[str], None],
+    stop: threading.Event,
+) -> None:
+    """Observe the owned launcher until the native geometry call returns."""
+    owner = psutil.Process()
+    identity = None
+    previous = None
+    while not stop.is_set():
+        try:
+            if identity is None:
+                identity = _find_geometry_launcher(owner, executable, project, plan, started)
+            line = reader(*identity) if identity is not None else None
+        except (OSError, psutil.Error):
+            line = None
+        if (
+            line is not None
+            and line != previous
+            and _NATIVE_PROGRESS.fullmatch(line)
+            and not stop.is_set()
+        ):
+            send(line)
+            previous = line
+        stop.wait(0.75)
+
+
 def _geometry_worker(request: WorkerRequest, msg_queue: Any, start_gate: Any) -> None:
     """Native geometry-only target for the PlanRunner supervisor."""
     ensure_standard_streams()
@@ -347,19 +416,51 @@ def _geometry_worker(request: WorkerRequest, msg_queue: Any, start_gate: Any) ->
         # Explicitly disable them so the library's narrower matcher cannot
         # leave an unsteady or post-processing step enabled.
         plan_path.write_bytes(_updated_flags(plan_text, _GEOMETRY_ONLY_FLAGS))
-        result = GeomPreprocessor.run_geometry_preprocessor(
-            plan_path,
-            ras_object=ras,
-            max_wait=request.max_runtime_seconds,
-            force=True,
-            clear_geompre=True,
-            geometry_only=True,
-            restore_plan_settings=True,
-            dialog_watchdog=True,
-            native_worker_threads=request.num_cores,
-            require_complete_products=True,
-            engine="native",
-        )
+
+        reader = _load_windows_progress_reader()
+        executable = getattr(ras, "ras_exe_path", None)
+        stop = threading.Event()
+        progress_lock = threading.Lock()
+
+        def send_progress(text: str) -> None:
+            with progress_lock:
+                if not stop.is_set():
+                    msg_queue.put({"kind": "bco_msg", "text": text})
+
+        sampler = None
+        if reader is not None and executable:
+            sampler = threading.Thread(
+                target=_sample_geometry_progress,
+                args=(
+                    reader, Path(executable), request.staged_prj, plan_path,
+                    time.time(), send_progress, stop,
+                ),
+                daemon=True,
+            )
+            try:
+                sampler.start()
+            except RuntimeError:
+                sampler = None  # Missing telemetry must not stop preprocessing.
+        try:
+            msg_queue.put({"kind": "stage", "stage": _NATIVE_STAGE})
+            result = GeomPreprocessor.run_geometry_preprocessor(
+                plan_path,
+                ras_object=ras,
+                max_wait=request.max_runtime_seconds,
+                force=True,
+                clear_geompre=True,
+                geometry_only=True,
+                restore_plan_settings=True,
+                dialog_watchdog=True,
+                native_worker_threads=request.num_cores,
+                require_complete_products=True,
+                engine="native",
+            )
+        finally:
+            with progress_lock:
+                stop.set()
+            if sampler is not None:
+                sampler.join(timeout=0.2)
         if not result.success:
             raise RuntimeError(result.error or "Native geometry preprocessing failed.")
         plan_path.write_bytes(plan_text)
@@ -388,14 +489,21 @@ def prepare_geometry(
     target = cache_root / tag
     if target.exists() or is_link_or_junction(target):
         raise RuntimeError(f"Geometry cache entry already exists: {target}")
-    if cancel.is_set():
-        raise RuntimeError(f"Shared preprocessing for {tag} was cancelled.")
 
+    def check_cancel() -> None:
+        if cancel.is_set():
+            raise RuntimeError(f"Shared preprocessing for {tag} was cancelled.")
+
+    def emit_stage(stage: str, percent: float | None = None) -> None:
+        if not cancel.is_set():
+            emit(PlanProgressEvent(plan.plan_number, _PHASE_WORKER_ID, stage, percent))
+        if not cancel.is_set():
+            status = stage if percent is None else f"{stage} ({round(percent)}%)"
+            emit(WorkerStatusEvent(_PHASE_WORKER_ID, plan.plan_number, f"{tag}: {status}"))
+
+    check_cancel()
     geom_digest = file_digest(geom)
     input_hdf = _stamp(hdf)
-    stage = "Geometry Preprocessor"
-    emit(PlanProgressEvent(plan.plan_number, _PHASE_WORKER_ID, stage))
-    emit(WorkerStatusEvent(_PHASE_WORKER_ID, plan.plan_number, f"{tag}: {stage}"))
     emit(
         LogEvent(
             datetime.now().strftime("%H:%M:%S"),
@@ -406,20 +514,44 @@ def prepare_geometry(
         )
     )
 
+    accepting_worker_events = True
+
     def forward_diagnostics(event: object) -> None:
-        # The supervisor's ordinary progress parser reports hydraulic plan
-        # stages (including 100% / Completed). This phase owns its own stage.
+        if not accepting_worker_events or cancel.is_set():
+            return
         if isinstance(event, LogEvent) and event.level in {"WARNING", "ERROR"}:
             emit(replace(event, text=f"{tag} geometry preprocessing: {event.text}"))
+        elif (
+            isinstance(event, PlanProgressEvent)
+            and event.worker_id == _PHASE_WORKER_ID
+            and event.plan_number == plan.plan_number
+            and event.stage == _NATIVE_STAGE
+            and not event.sim_time
+            and event.eta_seconds is None
+            and (event.percent is None or 0.0 < event.percent < 99.5)
+        ):
+            emit_stage(f"Running {_NATIVE_STAGE}", event.percent)
 
     # Remove disposable .c##/.x## beforehand to enforce fresh outputs; preserve
     # authored data in a copied HDF and let the native preprocessor refresh it.
     tables.unlink(missing_ok=True)
     xfile.unlink(missing_ok=True)
     started = time.time_ns()
-    PlanRunner(worker_target=_geometry_worker).run(
-        config, plan, staged_prj, _PHASE_WORKER_ID, forward_diagnostics, cancel
-    )
+    emit_stage("Starting geometry worker")
+    check_cancel()
+    try:
+        # Workspace staging excludes source .bco files, but the native launch
+        # can create a new one. Only the worker's scoped dialog samples drive
+        # shared geometry progress.
+        PlanRunner(worker_target=_geometry_worker, poll_bco=False).run(
+            config, plan, staged_prj, _PHASE_WORKER_ID, forward_diagnostics, cancel
+        )
+    finally:
+        accepting_worker_events = False
+
+    check_cancel()
+    emit_stage("Verifying geometry")
+    check_cancel()
     if file_digest(geom) != geom_digest:
         raise RuntimeError(f"Native preprocessing changed the authored geometry text {geom.name}.")
     if _stamp(hdf) == input_hdf:
@@ -431,6 +563,9 @@ def prepare_geometry(
         oldest_ns=max(geom.stat().st_mtime_ns, started - 1_000_000_000),
     )
 
+    check_cancel()
+    emit_stage("Caching geometry")
+    check_cancel()
     cache_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache_root, prefix=f".{tag}-") as tmp:
         pending = Path(tmp) / tag
@@ -450,8 +585,7 @@ def prepare_geometry(
             ),
             encoding="utf-8",
         )
-        if cancel.is_set():
-            raise RuntimeError(f"Shared preprocessing for {tag} was cancelled.")
+        check_cancel()
         pending.rename(target)
 
 

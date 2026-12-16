@@ -15,7 +15,8 @@ Optional environment variables:
       (default: ``600``).
     - ``RPR_REQUIRE_LIVE_PROGRESS``: Set to ``1`` on long unsteady samples to
       require multiple distinct progressing ``0 < p < 99`` simulation updates
-      before verification and validate progress against available simulation clocks.
+      before verification, validate progress against available simulation clocks,
+      and check emitted startup and geometry progress.
 
 Results under ``RPR_TEST_ROOT`` are intentionally retained for post-run review.
 """
@@ -52,6 +53,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 APPROVED_SCRATCH_ROOT = (REPO_ROOT / "_scratch").resolve()
 DEFAULT_MAX_RUNTIME_SECONDS = 600.0
 _HASH_CHUNK_BYTES = 1024 * 1024
+_GEOMETRY_STAGE = "Geometry Preprocessor"
+_LIVE_STARTUP_STAGES = {"Preparing", "Starting HEC-RAS", "Running HEC-RAS"}
 
 
 @dataclass(frozen=True)
@@ -399,6 +402,16 @@ def _collect_live_progress(
             "intermediate_sim_percents": distinct[:20],
             "intermediate_sim_distinct": len(distinct),
             "progressing": len(distinct) >= 2 and any(b > a for a, b in pairwise(pcts)),
+            "geometry_events": [
+                {
+                    "stage": e.stage,
+                    "percent": e.percent,
+                    "sim_time": e.sim_time,
+                    "eta_seconds": e.eta_seconds,
+                }
+                for e in evs
+                if e.stage == _GEOMETRY_STAGE or e.stage in _LIVE_STARTUP_STAGES
+            ],
             "samples": [
                 {"stage": e.stage, "percent": e.percent, "sim_time": e.sim_time} for e in sampled
             ],
@@ -627,8 +640,23 @@ def test_parallel_real_ras_acceptance() -> None:
         # 6. Verify dedicated scratch root was emptied on clean success.
         _assert_scratch_empty(scratch_root)
 
-        # 7. Opt-in live intermediate simulation progress check (long unsteady samples only).
+        # 7. Opt-in startup, geometry, and live simulation progress checks.
         if os.environ.get("RPR_REQUIRE_LIVE_PROGRESS") == "1":
+            for plan_num, summary in progress_summary.items():
+                for event in summary["geometry_events"]:
+                    detail = f"Plan p{plan_num}: {event}; see {progress_path}"
+                    if event["stage"] == _GEOMETRY_STAGE:
+                        assert event["percent"] not in (0.0, 100.0), (
+                            f"Geometry reported 0% or 100%: {detail}"
+                        )
+                        assert not event["sim_time"] and event["eta_seconds"] is None, (
+                            f"Geometry reported a simulation clock or ETA: {detail}"
+                        )
+                    elif event["percent"] == 0.0:
+                        assert event["sim_time"].strip(), (
+                            f"Startup reported 0% without a simulation clock: {detail}"
+                        )
+
             unsteady = [
                 p
                 for p in snapshot.plans

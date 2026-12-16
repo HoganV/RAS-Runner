@@ -154,15 +154,13 @@ def _fake_worker_unsteady_success(
 
     msg_queue.put({"kind": "stage", "stage": "Preparing"})
     msg_queue.put({"kind": "log", "level": "INFO", "text": f"Prep p{request.plan_number}"})
+    msg_queue.put({"kind": "stage", "stage": "Starting HEC-RAS"})
+    msg_queue.put({"kind": "stage", "stage": "Running HEC-RAS"})
     msg_queue.put({"kind": "bco_msg", "text": "Starting Geometry Preprocessor"})
-    bco.write_text(
-        "Starting Geometry Preprocessor\nStarting Unsteady Flow Computations\n",
-        encoding="utf-8",
-    )
+    msg_queue.put({"kind": "bco_msg", "text": "Unsteady Flow Simulation 01JAN2024 00:00:00 60.0%"})
     time.sleep(0.15)
 
-    with bco.open("a", encoding="utf-8") as handle:
-        handle.write("01JAN2024 06:00:00\n01JAN2024 12:00:00\n")
+    bco.write_text("01JAN2024 06:00:00\n01JAN2024 12:00:00\n", encoding="utf-8")
     time.sleep(0.2)
 
     with bco.open("a", encoding="utf-8") as handle:
@@ -968,8 +966,16 @@ def test_plan_runner_unsteady_success_events_and_source_protection(tmp_path: Pat
     assert log_events
 
     stages = [ev.stage for ev in progress_events]
-    assert "Preparing" in stages
-    assert "Unsteady Flow Simulation" in stages
+    assert stages[:5] == [
+        "Preparing",
+        "Starting HEC-RAS",
+        "Running HEC-RAS",
+        "Geometry Preprocessor",
+        "Unsteady Flow Simulation",
+    ]
+    assert all(ev.percent is None and ev.eta_seconds is None for ev in progress_events[:4])
+    assert progress_events[4].sim_time == "01JAN2024 00:00:00"
+    assert progress_events[4].percent == 0.0
     assert progress_events[-1].stage == "Completed"
     assert progress_events[-1].percent == 100.0
     assert any(
@@ -1492,7 +1498,7 @@ def test_plan_runner_throttles_progress_bursts_and_flushes_latest(
 
     runner.run(_make_config(staged, exe), plan, staged, 1, emit, threading.Event())
     assert [(ev.stage, ev.percent) for ev in events if isinstance(ev, PlanProgressEvent)] == [
-        ("Preparing", 0.0),
+        ("Preparing", None),
         ("Unsteady Flow Simulation", 0.0),
         ("Unsteady Flow Simulation", 10.0),
         ("Unsteady Flow Simulation", 40.0),

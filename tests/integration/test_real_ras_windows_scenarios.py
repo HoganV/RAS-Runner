@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,7 +24,10 @@ from ras_parallel_runner.models import (
     LogEvent,
     OutputMode,
     PlanFinishedEvent,
+    PlanProgressEvent,
     PlanState,
+    PlanStateEvent,
+    WorkerStatusEvent,
 )
 
 from .test_parallel_real_ras import (
@@ -118,6 +122,7 @@ class BatchResult:
     logs: list[LogEvent]
     seconds: float
     affinity_masks: tuple[tuple[int, ...], ...]
+    events: list[object]
 
 
 def _run_batch(
@@ -187,7 +192,7 @@ def _run_batch(
     assert {record["plan_number"]: record["state"] for record in records} == {
         number: plan.state.value for number, plan in plans.items()
     }
-    return BatchResult(manifest, plans, logs, elapsed, scheduler.config.affinity_masks)
+    return BatchResult(manifest, plans, logs, elapsed, scheduler.config.affinity_masks, events)
 
 
 def _verify_completed(result: BatchResult, snapshot: ProjectSnapshot, expected: list[str]) -> None:
@@ -204,6 +209,60 @@ def _verify_completed(result: BatchResult, snapshot: ProjectSnapshot, expected: 
         assert qa.completion_verified and qa.error_count == 0, (hdf, qa.summary_message)
 
 
+def _verify_shared_geometry_progress(
+    result: BatchResult, members: list[str], report_path: Path
+) -> None:
+    starts = []
+    handoffs = []
+    assignments = set()
+    for number in members:
+        states = [
+            (index, event)
+            for index, event in enumerate(result.events)
+            if isinstance(event, PlanStateEvent) and event.plan_number == number
+        ]
+        preprocessing = [
+            index
+            for index, (_, event) in enumerate(states)
+            if event.state is PlanState.PREPROCESSING
+        ]
+        assert len(preprocessing) == 1, f"Expected one shared preprocessing phase for p{number}"
+        position = preprocessing[0]
+        start, entry = states[position]
+        assert position + 1 < len(states), f"Missing shared geometry handoff for p{number}"
+        end, handoff = states[position + 1]
+        assert handoff.state is PlanState.QUEUED and handoff.worker_id is None, handoff
+        if entry.worker_id is not None:
+            assignments.add((number, entry.worker_id))
+        starts.append(start)
+        handoffs.append(end)
+
+    phase = result.events[min(starts) : max(handoffs)]
+    progress = [
+        event
+        for event in phase
+        if isinstance(event, PlanProgressEvent) and event.plan_number in members
+    ]
+    report_path.write_text(
+        json.dumps([asdict(event) for event in progress], indent=2) + "\n", encoding="utf-8"
+    )
+    assert len(assignments) == 1, f"Expected one assigned representative; got {assignments}"
+    assert {
+        (event.plan_number, event.worker_id)
+        for event in phase
+        if isinstance(event, WorkerStatusEvent) and event.plan_number in members
+    } == assignments
+    assert {(event.plan_number, event.worker_id) for event in progress} == assignments
+    # Changing only the percentage in a repeated label doesn't count as a new stage.
+    stages = {
+        re.sub(r"\d+(?:\.\d+)?\s*%", "", event.stage).strip().casefold() for event in progress
+    }
+    assert len(stages - {""}) >= 2, f"Expected distinct geometry stages; see {report_path}"
+    for event in progress:
+        assert not event.sim_time and event.eta_seconds is None, event
+        assert event.percent is None or round(event.percent) < 100, event
+
+
 def test_phase0_shared_geometry(scenario_params: IntegrationParams) -> None:
     params = scenario_params
     project = _copy_project(params, params.test_root / "phase0")
@@ -216,6 +275,9 @@ def test_phase0_shared_geometry(scenario_params: IntegrationParams) -> None:
         plan.geometry_number for plan in snapshot.plans if plan.plan_number in params.selected_plans
     } == {"01"}, "All four selected plans must share geometry g01."
     result = _run_batch(params, snapshot, params.selected_plans, dedup=True)
+    _verify_shared_geometry_progress(
+        result, params.selected_plans, project.parent.parent / "geometry-progress.json"
+    )
     _verify_completed(result, snapshot, params.selected_plans)
     _assert_scratch_empty(snapshot.project_dir.parent / "scratch")
     cached = [event.text for event in result.logs if "Cached shared geometry g01" in event.text]

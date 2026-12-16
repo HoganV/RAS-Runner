@@ -23,6 +23,7 @@ from ras_parallel_runner.engine import hardware
 from ras_parallel_runner.engine._win_job import WindowsJobObject
 from ras_parallel_runner.engine._worker_proc import WorkerRequest, worker_main
 from ras_parallel_runner.engine.progress_parser import (
+    _GENERIC_INITIAL_STAGES,
     DEFAULT_BCO_POLL_MAX_BYTES,
     ProgressParser,
     ProgressSnapshot,
@@ -139,6 +140,7 @@ class PlanRunner:
         poll_interval_seconds: float = 0.2,
         bco_poll_interval_seconds: float = 1.0,
         bco_poll_max_bytes: int = DEFAULT_BCO_POLL_MAX_BYTES,
+        poll_bco: bool = True,
         teardown_grace_seconds: float = 5.0,
         worker_target: Callable[..., None] | None = None,
     ) -> None:
@@ -153,6 +155,7 @@ class PlanRunner:
         self._poll_interval = poll_interval_seconds
         self._bco_poll_interval = bco_poll_interval_seconds
         self._bco_poll_max_bytes = bco_poll_max_bytes
+        self._poll_bco = poll_bco
         self._teardown_grace = teardown_grace_seconds
         self._worker_target: Callable[..., None] = worker_target or worker_main
 
@@ -233,7 +236,9 @@ class PlanRunner:
         # Derive staged plan & .bco paths strictly from staged_prj — never touch
         # plan.plan_file (which points to the protected source project).
         staged_plan_file = staged_prj.parent / f"{staged_prj.stem}.p{plan_number}"
-        staged_bco_file = staged_prj.parent / f"{staged_prj.stem}.bco{plan_number}"
+        staged_bco_file = (
+            staged_prj.parent / f"{staged_prj.stem}.bco{plan_number}" if self._poll_bco else None
+        )
 
         parser = ProgressParser(
             is_steady=plan.is_steady,
@@ -261,7 +266,11 @@ class PlanRunner:
 
         def maybe_emit_progress(snap: ProgressSnapshot, *, force: bool = False) -> None:
             nonlocal last_progress_key, last_progress_at, has_emitted_sim_progress, last_status_text
-            rounded_pct = None if snap.percent is None else int(round(snap.percent * 2.0))
+            percent = snap.percent
+            # The parser's startup zero is a default, before any work can be measured.
+            if percent == 0.0 and snap.stage in _GENERIC_INITIAL_STAGES:
+                percent = None
+            rounded_pct = None if percent is None else int(round(percent * 2.0))
             key = (snap.stage, rounded_pct, snap.sim_time)
             if key == last_progress_key:
                 return
@@ -283,7 +292,7 @@ class PlanRunner:
                     plan_number=plan_number,
                     worker_id=worker_id,
                     stage=snap.stage,
-                    percent=snap.percent,
+                    percent=percent,
                     sim_time=snap.sim_time,
                     eta_seconds=snap.eta_seconds,
                 )
@@ -507,7 +516,9 @@ class PlanRunner:
                         )
                         emit_log("ERROR", msg)
                         raise RuntimeError(msg)
-                    if bco_catchup or (now - last_bco_poll >= self._bco_poll_interval):
+                    if staged_bco_file is not None and (
+                        bco_catchup or now - last_bco_poll >= self._bco_poll_interval
+                    ):
                         last_bco_poll = now
                         prev_bco_offset = parser.bco_offset
                         new_lines, _ = parser.poll_bco_file(
@@ -583,33 +594,34 @@ class PlanRunner:
                 # Final `.bco##` flush in bounded chunks so cancellation stays
                 # responsive and memory stays bounded on very large `.bco##` files.
                 final_snap = parser.snapshot
-                try:
-                    final_size = staged_bco_file.stat().st_size
-                except OSError:
-                    final_size = 0
-                while not cancel.is_set() and parser.bco_offset < final_size:
-                    prev_bco_offset = parser.bco_offset
-                    chunk_lines, final_snap = parser.poll_bco_file(
-                        staged_bco_file,
-                        max_bytes=self._bco_poll_max_bytes,
-                        notable_only=True,
-                    )
-                    maybe_emit_progress(final_snap)
-                    for line in chunk_lines:
-                        if remember_log_line(line):
-                            emit_log(classify_bco_log_level(line), line)
-                    if parser.bco_offset == prev_bco_offset:
-                        break
+                if staged_bco_file is not None:
+                    try:
+                        final_size = staged_bco_file.stat().st_size
+                    except OSError:
+                        final_size = 0
+                    while not cancel.is_set() and parser.bco_offset < final_size:
+                        prev_bco_offset = parser.bco_offset
+                        chunk_lines, final_snap = parser.poll_bco_file(
+                            staged_bco_file,
+                            max_bytes=self._bco_poll_max_bytes,
+                            notable_only=True,
+                        )
+                        maybe_emit_progress(final_snap)
+                        for line in chunk_lines:
+                            if remember_log_line(line):
+                                emit_log(classify_bco_log_level(line), line)
+                        if parser.bco_offset == prev_bco_offset:
+                            break
 
-                if not cancel.is_set():
-                    final_lines, final_snap = parser.poll_bco_file(
-                        staged_bco_file,
-                        flush=True,
-                        notable_only=True,
-                    )
-                    for line in final_lines:
-                        if remember_log_line(line):
-                            emit_log(classify_bco_log_level(line), line)
+                    if not cancel.is_set():
+                        final_lines, final_snap = parser.poll_bco_file(
+                            staged_bco_file,
+                            flush=True,
+                            notable_only=True,
+                        )
+                        for line in final_lines:
+                            if remember_log_line(line):
+                                emit_log(classify_bco_log_level(line), line)
 
                 maybe_emit_progress(final_snap, force=True)
                 if cancel.is_set():
