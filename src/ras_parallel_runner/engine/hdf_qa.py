@@ -504,9 +504,17 @@ def _build_summary_message(
     if max_wsel_error is not None and not math.isfinite(max_wsel_error):
         warning_reasons.append("non-finite max WSEL error")
     elif max_wsel_error is not None and abs(max_wsel_error) > max_wsel_error_warn:
-        warning_reasons.append(
-            f"max WSEL error {abs(max_wsel_error):.4g} > {max_wsel_error_warn:.4g}"
-        )
+        actual = abs(max_wsel_error)
+        limit = 0.0 if max_wsel_error_warn == 0.0 else max_wsel_error_warn
+        actual_text = f"{actual:.6g}"
+        limit_text = f"{limit:.6g}"
+        if actual_text == limit_text:
+            for digits in range(7, 18):
+                actual_text = f"{actual:.{digits}g}"
+                limit_text = f"{limit:.{digits}g}"
+                if actual_text != limit_text:
+                    break
+        warning_reasons.append(f"max WSEL error {actual_text} > {limit_text}")
     if warning_count > 0:
         if first_warning_line:
             warning_reasons.append(
@@ -522,7 +530,8 @@ def _build_summary_message(
     if volume_error_pct is not None:
         parts.append(f"Vol Err: {_format_pct(volume_error_pct)}")
     if max_wsel_error is not None:
-        parts.append(f"Max WSEL Err: {max_wsel_error:.4g}")
+        wsel_value = 0.0 if max_wsel_error == 0.0 else max_wsel_error
+        parts.append(f"Max WSEL Err: {wsel_value:.6g}")
     return " | ".join(parts)
 
 

@@ -576,7 +576,7 @@ class ExperimentsDialog(QDialog):
         for plan in trial.plan_results:
             line = f"p{plan['plan']}: {plan['state'].replace('_', ' ')}"
             if "max_wsel_error" in plan:
-                line += f" · WSEL error {plan['max_wsel_error']:.4g} {trial.project_units}"
+                line += f" · WSEL error {plan['max_wsel_error']:.6g} {trial.project_units}"
             if "volume_error_pct" in plan:
                 line += f" · Volume error {plan['volume_error_pct']:.4g}%"
             if plan["message"]:

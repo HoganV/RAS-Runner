@@ -589,7 +589,8 @@ def _md_wsel(value: Any) -> str:
     parsed = _finite_float_or_none(value)
     if parsed is None:
         return "--"
-    return f"{parsed:.4g}"
+    cleaned = 0.0 if parsed == 0.0 else parsed
+    return f"{cleaned:.6g}"
 
 
 def export_markdown(manifest_path: Path, output_path: Path) -> None:
