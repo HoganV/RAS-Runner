@@ -131,6 +131,18 @@ def test_plan_table_model_selection_helpers_and_lock(qapp) -> None:
     assert bool(model.flags(idx0) & Qt.ItemFlag.ItemIsUserCheckable)
 
 
+def test_existing_results_tooltip_explains_outdated_selection(qapp) -> None:
+    model = PlanTableModel()
+    plan = _sample_descriptors()[1]
+    plan.stale_reason = "Study.u02 is newer than Study.p02.hdf"
+    model.set_plans([plan], is_metric=False)
+    cell = model.index(0, PlanTableModel.COL_EXISTING)
+    tooltip = cell.data(Qt.ItemDataRole.ToolTipRole)
+    assert "Outdated: Study.u02 is newer than Study.p02.hdf" in tooltip
+    plan.existing_status = ExistingResultStatus.COMPLETE
+    assert "Outdated" not in cell.data(Qt.ItemDataRole.ToolTipRole)
+
+
 def test_plan_table_model_event_to_grid_updates_and_qa_units(qapp, tmp_path: Path) -> None:
     model = PlanTableModel()
     model.set_plans(_sample_descriptors(), is_metric=True, max_vol_warn=1.0, max_wsel_warn=0.03)

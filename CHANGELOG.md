@@ -12,6 +12,7 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 - Log worker and plan filters now list choices in ascending alphanumeric order, with **All** first.
 - Selecting a worker card in **Monitor** now filters both the plan table and the run log to that worker.
+- Saving RAS Mapper results or view settings no longer marks verified plans **Outdated** when the saved terrain links still match. Hover over **Outdated** to see what triggered the check. [#7](https://github.com/HoganV/RAS-Runner/issues/7)
 
 ## [1.0.0rc2] - 2026-12-16
 

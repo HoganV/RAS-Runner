@@ -667,6 +667,12 @@ class PlanTableModel(QAbstractTableModel):
         lines.append(f"Configured .p## cores: {cores_text}")
         if desc.prior_runtime_seconds is not None:
             lines.append(f"Prior runtime: {format_duration(desc.prior_runtime_seconds)}")
+        if (
+            col == self.COL_EXISTING
+            and desc.existing_status is ExistingResultStatus.STALE
+            and desc.stale_reason
+        ):
+            lines.append(f"Outdated: {desc.stale_reason}")
         if job.sim_time:
             lines.append(f"Simulation time: {job.sim_time}")
         if job.state is PlanState.RUNNING and job.stage in PAUSE_STAGES:

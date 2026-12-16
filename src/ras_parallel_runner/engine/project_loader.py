@@ -18,7 +18,7 @@ from typing import Any
 import pandas as pd
 from ras_commander import RasPlan, RasPrj, init_ras_project
 
-from ras_parallel_runner.engine._workspace_fs import safe_rmtree, stale_input_reason
+from ras_parallel_runner.engine._workspace_fs import MapperTerrain, safe_rmtree, stale_input_reason
 from ras_parallel_runner.engine.external_inputs import terrain_dependencies
 from ras_parallel_runner.models.plan import (
     ExistingResultStatus,
@@ -184,6 +184,7 @@ class _AuditCollector:
     missing_files: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     missing_terrain: bool = False
+    mapper: MapperTerrain | None = None
 
     def record_missing(self, label: str, warning: str) -> None:
         self.missing_files.append(label)
@@ -461,7 +462,11 @@ def _audit_rasmap(rasmap_path: Path, audit: _AuditCollector) -> list[Path]:
     if not rasmap_path.is_file():
         return terrain_inputs
 
-    content = _read_text_safe(rasmap_path)
+    try:
+        mtime_ns = rasmap_path.stat().st_mtime_ns
+        content = _read_text_safe(rasmap_path)
+    except OSError:
+        content = None
     if not content:
         audit.missing_terrain = True
         audit.warnings.append(f"Could not read RASMapper file: {rasmap_path.name}")
@@ -475,12 +480,13 @@ def _audit_rasmap(rasmap_path: Path, audit: _AuditCollector) -> list[Path]:
         return terrain_inputs
 
     # Audit input sections (Terrains, Geometries, MapLayers); skip Results (outputs).
+    registrations: list[tuple[str, Path]] = []
     for section in root:
         section_tag = section.tag.rsplit("}", 1)[-1]
         if section_tag not in {"Terrains", "Geometries", "MapLayers"}:
             continue
         if section_tag == "Terrains":
-            # Selecting a different (older) terrain also changes the model inputs.
+            # Keep the Mapper file so freshness checks can verify terrain registrations.
             terrain_inputs.append(rasmap_path)
         for layer in section.iter():
             if layer.tag.rsplit("}", 1)[-1] not in {"Layer", "Terrain"}:
@@ -499,6 +505,8 @@ def _audit_rasmap(rasmap_path: Path, audit: _AuditCollector) -> list[Path]:
             if is_missing or resolved is None:
                 audit.missing_terrain = True
                 continue
+            if layer in section:  # Nested elevation edits aren't independent terrains.
+                registrations.append((layer.get("Name", "").strip(), resolved))
             try:
                 terrain_inputs.extend(terrain_dependencies(resolved, audit.project_dir))
             except (OSError, ValueError, ET.ParseError, RuntimeError, KeyError) as exc:
@@ -510,17 +518,23 @@ def _audit_rasmap(rasmap_path: Path, audit: _AuditCollector) -> list[Path]:
                 else:
                     audit.warnings.append(warning)
 
+    if rasmap_path in terrain_inputs:
+        audit.mapper = MapperTerrain(rasmap_path, mtime_ns, tuple(registrations))
     return list(dict.fromkeys(terrain_inputs))
 
 
 def current_terrain_inputs(project_prj: Path) -> frozenset[Path]:
     """Re-discover new tiles or sidecars once per batch, before allowing Smart Skip."""
+    return _current_terrain_inventory(project_prj)[0]
+
+
+def _current_terrain_inventory(project_prj: Path) -> tuple[frozenset[Path], MapperTerrain | None]:
     project_prj = project_prj.resolve()
     audit = _AuditCollector(project_prj.parent)
     paths = _audit_rasmap(project_prj.with_suffix(".rasmap"), audit)
     if audit.missing_terrain:
         raise ValueError("; ".join(audit.warnings))
-    return frozenset(paths)
+    return frozenset(paths), audit.mapper
 
 
 def _is_file_write_locked(path: Path) -> bool:
@@ -799,21 +813,20 @@ def _audit_plan_inputs(
 def _inspect_existing_plan_hdf(
     *,
     hdf_candidate: Path,
-    plan_num: str,
-    input_files_for_staleness: list[Path],
-    input_dirs: list[Path],
+    plan: PlanDescriptor,
     has_missing_required_input: bool,
     locked_hdf_files: list[Path],
     audit: _AuditCollector,
-) -> tuple[Path | None, ExistingResultStatus, float | None]:
-    """Inspect an existing ``.p##.hdf`` via ``hdf_qa.inspect_hdf`` and evaluate staleness."""
+) -> None:
+    """Populate a new plan's result metadata from its source ``.p##.hdf``."""
     if not hdf_candidate.is_file():
-        return None, ExistingResultStatus.MISSING, None
+        return
 
+    plan.hdf_file = hdf_candidate
     if _is_file_write_locked(hdf_candidate):
         locked_hdf_files.append(hdf_candidate)
         audit.warnings.append(
-            f"Result file {hdf_candidate.name} (plan p{plan_num}) appears "
+            f"Result file {hdf_candidate.name} (plan {plan.plan_tag}) appears "
             "write-locked by another process (e.g., open in RASMapper)."
         )
 
@@ -825,20 +838,22 @@ def _inspect_existing_plan_hdf(
         logger.warning("HDF QA inspection failed for %s: %s", hdf_candidate, exc)
         qa = PlanQaMetrics(completion_verified=False, summary_message=str(exc))
 
-    prior_runtime_seconds: float | None = None
     if qa.solver_seconds is not None and qa.solver_seconds >= 0:
-        prior_runtime_seconds = float(qa.solver_seconds)
+        plan.prior_runtime_seconds = float(qa.solver_seconds)
 
     if not qa.completion_verified:
-        return hdf_candidate, ExistingResultStatus.INCOMPLETE, prior_runtime_seconds
+        plan.existing_status = ExistingResultStatus.INCOMPLETE
+        return
 
     # Never mark a plan COMPLETE for smart-skip when required inputs are missing.
     if has_missing_required_input:
-        return hdf_candidate, ExistingResultStatus.STALE, prior_runtime_seconds
-
-    reason = stale_input_reason(hdf_candidate, input_files_for_staleness, input_dirs)
-    status = ExistingResultStatus.STALE if reason else ExistingResultStatus.COMPLETE
-    return hdf_candidate, status, prior_runtime_seconds
+        reason = "A required input is missing or could not be verified. See project notices."
+    else:
+        reason = stale_input_reason(
+            hdf_candidate, plan.input_files, plan.input_dirs, mapper=audit.mapper
+        )
+    plan.stale_reason = reason or ""
+    plan.existing_status = ExistingResultStatus.STALE if reason else ExistingResultStatus.COMPLETE
 
 
 def load_project(
@@ -1006,33 +1021,26 @@ def load_project(
                 audit=audit,
             )
 
-            hdf_file, existing_status, prior_runtime_seconds = _inspect_existing_plan_hdf(
+            plan = PlanDescriptor(
+                plan_number=plan_num,
+                plan_title=plan_title,
+                short_id=short_id,
+                geometry_number=geom_num,
+                flow_number=flow_num,
+                is_steady=is_steady,
+                configured_cores=configured_cores,
+                plan_file=plan_file if plan_file.is_file() else None,
+                input_files=tuple(dict.fromkeys(input_files)),
+                input_dirs=tuple(dict.fromkeys(input_dirs)),
+            )
+            _inspect_existing_plan_hdf(
                 hdf_candidate=project_dir / f"{project_stem}.p{plan_num}.hdf",
-                plan_num=plan_num,
-                input_files_for_staleness=input_files,
-                input_dirs=input_dirs,
+                plan=plan,
                 has_missing_required_input=has_missing_required_input,
                 locked_hdf_files=locked_hdf_files,
                 audit=audit,
             )
-
-            plans.append(
-                PlanDescriptor(
-                    plan_number=plan_num,
-                    plan_title=plan_title,
-                    short_id=short_id,
-                    geometry_number=geom_num,
-                    flow_number=flow_num,
-                    is_steady=is_steady,
-                    configured_cores=configured_cores,
-                    existing_status=existing_status,
-                    prior_runtime_seconds=prior_runtime_seconds,
-                    plan_file=plan_file if plan_file.is_file() else None,
-                    hdf_file=hdf_file,
-                    input_files=tuple(dict.fromkeys(input_files)),
-                    input_dirs=tuple(dict.fromkeys(input_dirs)),
-                )
-            )
+            plans.append(plan)
     finally:
         try:
             safe_rmtree(stage_dir)

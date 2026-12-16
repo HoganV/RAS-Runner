@@ -16,6 +16,7 @@ import stat
 import time
 import uuid
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -324,18 +325,64 @@ def volume_key(path: Path) -> str:
     return f"device:{existing.stat().st_dev}"
 
 
-def stale_input_reason(hdf: Path, files: Iterable[Path], folders: Iterable[Path]) -> str | None:
+@dataclass(frozen=True)
+class MapperTerrain:
+    """Terrain registrations from one inventory or preflight pass, shared by all plans."""
+
+    path: Path
+    mtime_ns: int
+    layers: tuple[tuple[str, Path], ...]
+
+    def matches(self, hdf: Path) -> bool:
+        """Check the geometry and any area-specific overrides stored in the result."""
+        from ras_commander import RasMap
+
+        try:
+            geometry = RasMap.get_hdf_geometry_association(hdf)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
+            logger.debug("Cannot verify terrain for %s: %s", hdf.name, exc)
+            return False
+
+        matched = False
+        for record in (geometry, *geometry.get("two_d_area_terrain_associations", ())):
+            name = record.get("terrain_layer_name")
+            filename = record.get("terrain_hdf_path")
+            if not name and not filename:
+                continue  # An area can inherit the geometry's terrain.
+            # A named layer can point to a different, older file even if both
+            # files are still registered. Check the name/path pair together.
+            candidates = [path for layer, path in self.layers if not name or name == layer]
+            if not filename or Path(filename) not in candidates or (name and len(candidates) != 1):
+                return False
+            matched = True
+        # An empty <Terrains/> section with no saved association is display-only.
+        return matched or not self.layers
+
+
+def stale_input_reason(
+    hdf: Path,
+    files: Iterable[Path],
+    folders: Iterable[Path],
+    *,
+    mapper: MapperTerrain | None = None,
+) -> str | None:
     """Apply the same freshness checks at inventory time and just before Smart Skip."""
     path = hdf
     try:
         result = path.stat()
         if not stat.S_ISREG(result.st_mode):
             return f"HDF file is missing: {path.name}"
+        newer_mapper = None
         for path in files:
             info = path.stat()
             if not stat.S_ISREG(info.st_mode):
                 return f"input is not a file: {path.name}"
             if info.st_mtime_ns > result.st_mtime_ns:
+                if mapper and path == mapper.path and info.st_mtime_ns == mapper.mtime_ns:
+                    # Mapper also saves result layers and view settings here.
+                    # Check actual inputs first, including terrain tiles and sidecars.
+                    newer_mapper = mapper
+                    continue
                 return f"{path.name} is newer than {hdf.name}"
         for path in folders:
             # GDAL time series can change through either directory membership
@@ -351,6 +398,9 @@ def stale_input_reason(hdf: Path, files: Iterable[Path], folders: Iterable[Path]
                             return f"{entry.name} is newer than {hdf.name}"
             if not has_files:
                 return f"no input files in {path.name}"
+        if newer_mapper and not newer_mapper.matches(hdf):
+            name = newer_mapper.path.name
+            return f"{name} is newer and its terrain cannot be matched to {hdf.name}"
     except FileNotFoundError:
         return f"missing file or folder: {path.name}"
     except OSError as exc:
