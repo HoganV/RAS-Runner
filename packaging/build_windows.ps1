@@ -67,7 +67,6 @@ function Resolve-UvExecutable {
         $candidates += $onPath.Source
     }
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $candidates += (Join-Path $env:LOCALAPPDATA "OpenCodeWorkspace\tools\uv.exe")
         $candidates += (Join-Path $env:LOCALAPPDATA "Programs\uv\uv.exe")
     }
     if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {

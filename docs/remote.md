@@ -1,18 +1,20 @@
 # Remote HEC-RAS execution
 
-Select a version 1 JSON profile for the batch and use **Working Copy** mode.
-Use a profile and infrastructure you are authorized to run HEC-RAS on. The
-plan's staged project tree is copied into a private job bundle and sent to, or
-mounted by, the chosen worker. The runner retrieves the final plan HDF into
-the local worker slot; normal local HDF QA and atomic publication still apply.
+Select a version 1 JSON profile under **More options** and use **Working Copy**
+mode to dispatch plans to Docker, Slurm, or Windows PsExec workers you are
+authorized to use. Each plan's staged project tree is copied into a private job
+bundle and sent to, or mounted by, the chosen worker. The runner retrieves the
+final plan HDF into the local worker slot, where standard local HDF QA and
+atomic publication still apply.
 
-Install `ras-commander[compute]>=0.127.0` on the controller. The remote
-adapters used here are included with ras-commander; the Docker adapter uses the
-Docker CLI so the Python `remote-docker` extra is unnecessary. Use a
-compatible HEC-RAS version on the controller and worker and provision any
-required HEC-RAS terms acceptance before running. Profiles accept only the
-fields shown below and the documented optional fields. Authentication comes
-from the current user and their environment or client configuration.
+The portable Windows build bundles the required `ras-commander` remote adapters,
+so you do not need to install Python on the controller (source installs include
+`ras-commander[compute]>=0.127.0` automatically, and no extra `remote-docker`
+package is needed because the Docker backend uses the Docker CLI). Use a
+compatible HEC-RAS version on the controller and worker and complete any
+required HEC-RAS terms acceptance on the worker before running. Profiles accept
+only the fields shown below and the documented optional fields. Authentication
+comes from the current user and their environment or client configuration.
 
 ## Docker
 

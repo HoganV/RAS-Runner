@@ -1,10 +1,10 @@
 # HEC-RAS experiments
 
-Experiments implement the multi-project queue, core-count benchmark, and Monte Carlo
-parameter sweep from the [v2 roadmap](../ras-runner-plan.md#13-scope-boundaries).
-Open a project, select plans, and choose your local HEC-RAS version, Working Copy
-output, and batch settings before opening an experiment. Each dialog has its own
-settings and output folder.
+Use **Batch tools** from the top-right menu to run a multi-project batch queue,
+a core-count benchmark, or a seeded Monte Carlo parameter sweep. Open a project,
+select plans, and choose your local HEC-RAS version, **Working Copy** output, and
+batch settings before opening a tool. Each dialog manages its own settings and
+output folder.
 
 ## Multi-project batch queue
 
@@ -22,8 +22,7 @@ length units, and the report labels each project's QA metrics in its native unit
 Edit the suggested worker × cores-per-worker rows, or add your own. Use at least
 two different settings. A trial cannot use more workers than the number of
 selected plans. For example, with four plans and a sufficient resource budget,
-compare `1 × 8`, `2 × 4`, and `4 × 2` as in
-[roadmap §7.2](../ras-runner-plan.md#72-integration-tests-testsintegration--real-hec-ras-on-windows).
+compare `1 × 8`, `2 × 4`, and `4 × 2`.
 
 Every trial runs the same plans from the same input snapshot with smart skip off.
 Timing is elapsed batch wall time, including the scheduler's preflight, staging,

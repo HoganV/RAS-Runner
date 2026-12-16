@@ -1,23 +1,31 @@
 # Contributing to RAS Parallel Runner
 
-Guide for local development, testing, packaging, pull requests, releases, and rollbacks on Windows x64.
+Guide for reporting issues, local development, testing, packaging, pull requests, and releases on Windows x64.
+
+## Reporting Issues
+
+Before opening an issue, check existing issues for duplicates. Include:
+
+- App version (or commit SHA), Windows version, and HEC-RAS version
+- Clear steps to reproduce and expected vs. actual behavior
+- Relevant `run_manifest.json` or error-log excerpts
+- A minimal reproducer based on a small public sample project (such as a standard HEC-RAS example)
+
+**Do not attach proprietary, client, or sensitive models, credentials, or private local machine paths.**
 
 ## Prerequisites
 
 - **OS:** Windows 10 or Windows 11 (64-bit / x64)
-- **Package manager:** [`uv`](https://docs.astral.sh/uv/)
+- **Package manager:** [`uv`](https://docs.astral.sh/uv/) on `PATH` (or set `$env:UV_EXE` for packaging scripts)
 - **Python:** Python 3.14 for local development (`pyproject.toml` supports `>=3.11`; CI tests Python 3.12 and 3.14)
-- **HEC-RAS:** Not required for lint, unit tests, or packaging self-tests; required only for opt-in local integration tests.
+- **HEC-RAS:** Not required for lint, unit tests, or packaging self-tests; required only for opt-in local Windows integration tests
 
 ## Local Setup & Launch
 
-Sync the locked environment with Python 3.14 and the `dev` extra (falls back to `$env:LOCALAPPDATA\OpenCodeWorkspace\tools\uv.exe` if `uv` is not on `PATH`):
+Sync the locked environment with Python 3.14 and the `dev` extra:
 
 ```powershell
-$uvCmd = Get-Command uv -ErrorAction SilentlyContinue
-$uv = if ($uvCmd) { $uvCmd.Source } else { Join-Path $env:LOCALAPPDATA "OpenCodeWorkspace\tools\uv.exe" }
-
-& $uv sync --locked --python 3.14 --extra dev
+uv sync --locked --python 3.14 --extra dev
 ```
 
 Launch the desktop app from source:
@@ -28,39 +36,32 @@ Launch the desktop app from source:
 .\.venv\Scripts\python.exe -m ras_parallel_runner
 ```
 
-## Where to Edit & What to Test
+## Tests & Quality Checks
 
-| Area | Key files | Focused checks |
-| --- | --- | --- |
-| **Staged UI & Run setup** | `src/ras_parallel_runner/ui/main_window.py`, `workflow_shell.py`, `workflow_layout.py`, `welcome.py`, `resource_panel.py`, `settings_dialog.py`, `worker_strip.py`, `qa_dialog.py` | `tests/unit/test_ui_workflow.py`, `tests/unit/test_ui_main_window.py`, `tests/unit/test_ui_components.py` |
-| **Plan view, status labels & filters** | `src/ras_parallel_runner/ui/plan_view.py`, `plan_table_model.py`, `formatting.py` | `tests/unit/test_plan_table_filters.py`, `tests/unit/test_ui_components.py`, `tests/unit/test_qa_display.py` |
-| **Solver, scheduler & workspace** | `src/ras_parallel_runner/engine/scheduler.py`, `runner.py`, `workspace.py`, `project_loader.py`, `hdf_qa.py`, `manifest.py`, `progress_parser.py` | `tests/unit/test_batch_workflow.py`, `tests/unit/test_scheduler_queue.py`, `tests/unit/test_runner.py`, `tests/unit/test_workspace.py`, `tests/unit/test_hdf_qa.py` |
-| **Packaging & startup smoke** | `packaging/build_windows.ps1`, `packaging/ras_parallel_runner.spec`, `src/ras_parallel_runner/app.py` | `tests/unit/test_app_smoke.py`, `tests/unit/test_project_launch.py`, `.\packaging\build_windows.ps1 -SkipSync -SkipTests` |
-
-## Lint, Unit Tests & Self-Test (No HEC-RAS Required)
+All automated checks below run without a HEC-RAS installation:
 
 ```powershell
-# Lint (matches CI scope)
+# Lint (matches CI)
 .\.venv\Scripts\ruff.exe check src tests packaging
 
-# Offscreen unit & GUI tests (tests/conftest.py also defaults QT_QPA_PLATFORM=offscreen)
+# Offscreen unit & GUI tests (tests/conftest.py defaults QT_QPA_PLATFORM=offscreen)
 $env:QT_QPA_PLATFORM = "offscreen"
 .\.venv\Scripts\python.exe -m pytest -m "not integration"
-
-# Focused UI & plan-table tests (offscreen)
-.\.venv\Scripts\python.exe -m pytest tests/unit/test_ui_workflow.py tests/unit/test_ui_main_window.py tests/unit/test_ui_components.py tests/unit/test_plan_table_filters.py
-
-# Fake-solver end-to-end batch workflow simulation (Smart Skip, drain/cancel, retry, manifest/export)
-.\.venv\Scripts\python.exe -m pytest tests/unit/test_batch_workflow.py
 
 # Source self-test (offscreen)
 New-Item -ItemType Directory -Path build -Force | Out-Null
 .\.venv\Scripts\python.exe -m ras_parallel_runner --self-test build\self_test_source.json
 ```
 
-## Local Packaging & Frozen Self-Test
+Focused unit suites live under `tests/unit/` (for example, `test_ui_workflow.py`, `test_ui_main_window.py`, `test_plan_table_filters.py`, `test_batch_workflow.py`, `test_experiments.py`, and `test_remote.py`).
 
-`packaging/build_windows.ps1` auto-detects `uv` (including `$env:UV_EXE`, `PATH`, and `$env:LOCALAPPDATA\OpenCodeWorkspace\tools\uv.exe`), runs lint/tests/source `--self-test`, builds `dist\RasParallelRunner\RasParallelRunner.exe`, and runs the packaged `--self-test`:
+**CI never runs a real HEC-RAS solver.** `.github/workflows/ci.yml` runs Windows unit tests (`ruff`, offscreen `pytest -m "not integration"`, and source `--self-test`) on Python 3.12 and 3.14, plus a Windows frozen EXE smoke build on Python 3.14 (`.\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean`) for PRs/pushes to `main` and manual `workflow_dispatch`.
+
+For opt-in local tests against a real HEC-RAS installation (`tests/integration/test_parallel_real_ras.py` and `tests/integration/test_real_ras_windows_scenarios.py`), see [Windows validation](docs/windows-validation.md). Keep all local validation outputs under git-ignored `_scratch/`.
+
+## Packaging (Windows Portable Build)
+
+`packaging/build_windows.ps1` resolves `uv` via `$env:UV_EXE`, `PATH`, or standard user install locations, runs lint, unit tests, and source `--self-test`, builds `dist\RasParallelRunner\RasParallelRunner.exe`, and verifies the packaged `--self-test`:
 
 ```powershell
 # Full validation build (no ZIP)
@@ -73,54 +74,22 @@ New-Item -ItemType Directory -Path build -Force | Out-Null
 .\packaging\build_windows.ps1 -SkipSync -SkipTests
 ```
 
-## Opt-In Integration Tests (Local HEC-RAS Only)
+## Pull Requests
 
-See [Windows validation](docs/windows-validation.md) for the four-plan geometry,
-failure isolation, cancellation, affinity and throughput scenarios, and the clean-machine
-portable executable check. Record these results before promoting the release candidate.
+1. Branch from an up-to-date `main` (e.g., `feature/<topic>` or `fix/<topic>`).
+2. Keep changes focused and update tests and documentation alongside code changes.
+3. Run `ruff check src tests packaging` and offscreen `pytest -m "not integration"` locally before pushing.
+4. Open a pull request against `main` and wait for CI checks and review.
+5. Never commit local machine paths, usernames, proprietary models, credentials, or scratch/test outputs.
 
-**CI never runs a real HEC-RAS solver.** `.github/workflows/ci.yml` runs two Windows jobs:
-- **Unit tests (Python 3.12 and 3.14):** Ruff (`src tests packaging`), offscreen `pytest -m "not integration"`, and source `--self-test` run on pushes to `main`, `feature/**`, and `fix/**`, on pull requests to `main`, and on `workflow_dispatch`.
-- **Frozen EXE smoke (Python 3.14):** `.\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean` (PyInstaller build + packaged `--self-test`) runs on **pull requests to `main`**, **pushes to `main`**, and **`workflow_dispatch`** (skipped on `feature/**` and `fix/**` branch pushes).
+## Releases & Rollback (Maintainers)
 
-To run real-solver acceptance tests (`tests/integration/test_parallel_real_ras.py`) locally against your own HEC-RAS install (with accepted Terms & Conditions) and test project, point `RPR_TEST_ROOT` to a **fresh/empty folder under `_scratch/`** (gitignored; outputs are retained for review):
+`src/ras_parallel_runner/__init__.py` is the single source of truth for `__version__` (`pyproject.toml` reads it dynamically via Hatch).
 
-```powershell
-$env:RPR_PROJECT = "C:\Models\YourModel\YourModel.prj"            # read-only source .prj
-$env:RPR_RAS_EXE = "C:\Program Files (x86)\HEC\HEC-RAS\7.0\Ras.exe" # local Ras.exe (TCU accepted)
-$env:RPR_PLANS = "01,02"                                           # comma-separated plan numbers
-$env:RPR_RUN_INTEGRATION = "1"                                     # required opt-in flag
-$env:RPR_TEST_ROOT = "_scratch\integration_run_01"                 # fresh/empty folder under _scratch/
-# Optional: $env:RPR_MAX_RUNTIME_SECONDS = "600"
+Before tagging, merge the version bump (`src/ras_parallel_runner/__init__.py` and `CHANGELOG.md`) to `main` and verify `uv lock --check` passes. Push an annotated tag on `main` matching `__version__` using canonical PEP 440 format:
 
-.\.venv\Scripts\python.exe -m pytest -m integration
-```
-
-## Branch, PR, Release & Rollback Workflow
-
-### 1. Feature Branch -> Pull Request -> CI -> Merge
-
-```powershell
-$branch = "feature/my-change"
-
-git checkout main
-git pull --ff-only origin main
-git checkout -b $branch
-
-# Make edits, then run ruff and offscreen pytest before committing
-git add README.md
-git commit -m "Describe change"
-git push -u origin $branch
-gh pr create --base main --fill
-```
-
-Wait for `.github/workflows/ci.yml` on the PR (unit tests on Python 3.12 & 3.14 + frozen EXE smoke on Python 3.14) to pass and obtain review, then merge the PR into `main`.
-
-### 2. Tag on `main` -> Automated GitHub Release
-
-`src/ras_parallel_runner/__init__.py` is the single source of truth for `__version__` (`pyproject.toml` reads it dynamically via Hatch). When bumping the version, update `src/ras_parallel_runner/__init__.py` and `CHANGELOG.md`, and run `uv lock` (or `& $uv lock`) if dependencies change.
-
-Before tagging, confirm `src/ras_parallel_runner/__init__.py` and `CHANGELOG.md` match the target version, `uv lock --check` (or `& $uv lock --check`) passes, and the commits are merged on `main`. Then fast-forward `main` and push an annotated tag matching `__version__`:
+- Stable release: `vMAJOR.MINOR.PATCH` (e.g., `v1.0.0`)
+- Pre-release: `vMAJOR.MINOR.PATCH(a|b|rc)N` (e.g., `v1.0.0rc1`)
 
 ```powershell
 git checkout main
@@ -132,15 +101,7 @@ git tag -a $tag -m "Release $tag"
 git push origin $tag
 ```
 
-Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml`, which verifies the tag matches `src/ras_parallel_runner/__init__.py` and package metadata, confirms the commit is on `origin/main`, runs `.\packaging\build_windows.ps1 -Python 3.14 -ExpectedVersion $env:GITHUB_REF_NAME -CreateZip -Clean`, verifies the SHA-256 checksum, and publishes `RAS-Parallel-Runner-v<version>-win64.zip` and `.sha256` to GitHub Releases. Canonical PEP 440 pre-release tags (`vMAJOR.MINOR.PATCHaN`, `bN`, `rcN`, such as `v1.0.0rc1`) are published as GitHub pre-releases (`--prerelease --latest=false`) without replacing the latest stable release.
+Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml`, which verifies the tag format, `__version__`, package metadata, and `origin/main` ancestry, builds and checks `RAS-Parallel-Runner-v<version>-win64.zip` and its `.sha256` file, and publishes to GitHub Releases. Pre-release tags (`aN`, `bN`, `rcN`) publish with `--prerelease --latest=false` without replacing the latest stable release.
 
-### 3. Rollback
-
-- **End users:** Download and extract a previous working release ZIP from [GitHub Releases](https://github.com/HoganV/RAS-Runner/releases).
-- **Maintainers:** Open a revert PR against `main`, wait for CI to pass, merge, bump the patch version, and push a new annotated tag on `main`. Do not force-push `main` or overwrite published release assets.
-
-## Repository Hygiene
-
-- Never commit local machine paths, usernames, private models, credentials, or scratch/test outputs.
-- Keep local validation runs under `_scratch/` (ignored by `.gitignore`).
-- Keep `README.md` aligned with shipped behavior and leave unshipped proposals in [`ras-runner-plan.md`](ras-runner-plan.md).
+- **User rollback:** Download and extract a previous release ZIP from [GitHub Releases](https://github.com/HoganV/RAS-Runner/releases).
+- **Maintainer rollback:** Merge a revert PR into `main`, bump the patch version, and push a new annotated tag. Do not force-push `main` or overwrite published release assets.

@@ -19,7 +19,7 @@ _FLOW_SUFFIX_RE = re.compile(r"^\.([fuq])(\d+)$", re.IGNORECASE)
 
 
 def default_wsel_threshold(is_metric: bool) -> float:
-    """Return the roadmap section 3.8 default WSEL warning threshold for project units."""
+    """Return the default WSEL warning threshold for project units."""
     return DEFAULT_WSEL_ERROR_WARN_METRIC if is_metric else DEFAULT_WSEL_ERROR_WARN_US
 
 
