@@ -301,10 +301,9 @@ class MainWindow(QMainWindow):
         self.log_btn = self.table_page.log_btn
         self.open_dest_btn = self.table_page.open_dest_btn
         self.qa_details_btn = self.table_page.qa_details_btn
-        self.export_csv_btn = self.table_page.export_csv_btn
-        self.export_md_btn = self.table_page.export_md_btn
+        self.export_report_btn = self.table_page.export_report_btn
+        self.export_report_menu = self.table_page.export_report_menu
         self.retry_failed_btn = self.table_page.retry_failed_btn
-        self.retry_manifest_btn = self.table_page.retry_manifest_btn
 
         # Programmatic helper buttons matching More-menu shortcuts without toolbar clutter.
         self.select_stale_btn = QPushButton("Stale / Missing", self.table_page)
@@ -335,10 +334,7 @@ class MainWindow(QMainWindow):
         self.log_btn.clicked.connect(self.open_log_dialog)
         self.open_dest_btn.clicked.connect(self._open_results_dest_folder)
         self.qa_details_btn.clicked.connect(self._open_selected_qa_dialog)
-        self.export_csv_btn.clicked.connect(self._prompt_export_csv)
-        self.export_md_btn.clicked.connect(self._prompt_export_markdown)
         self.retry_failed_btn.clicked.connect(self._retry_failed_plans)
-        self.retry_manifest_btn.clicked.connect(self._browse_manifest_for_retry)
 
         self.plan_model.selection_changed.connect(self._on_selection_changed)
         self.plan_filter_edit.textChanged.connect(self._on_plan_filter_changed)
@@ -429,7 +425,7 @@ class MainWindow(QMainWindow):
 
         sf_layout.addStretch(1)
 
-        self.run_btn = QPushButton("Run Selected (0)", setup_footer)
+        self.run_btn = QPushButton("Run selected (0)", setup_footer)
         self.run_btn.setObjectName("primary")
         self.run_btn.setAccessibleName("Run selected HEC-RAS plans")
         self.run_btn.setIcon(icon("play", color="#ffffff", size=15))
@@ -529,6 +525,9 @@ class MainWindow(QMainWindow):
         self.act_export_md = QAction("Export Manifest as Markdown...", self)
         self.act_export_md.triggered.connect(self._prompt_export_markdown)
         menu.addAction(self.act_export_md)
+
+        self.export_report_menu.addAction(self.act_export_csv)
+        self.export_report_menu.addAction(self.act_export_md)
 
         menu.addSeparator()
 
@@ -967,6 +966,9 @@ class MainWindow(QMainWindow):
     def reload_project(self) -> None:
         if self._is_running:
             return
+        if self._loaded_prj_path is not None:
+            self.load_project_async(self._loaded_prj_path)
+            return
         raw = self.project_edit.text().strip()
         if not raw:
             return
@@ -1180,7 +1182,7 @@ class MainWindow(QMainWindow):
     def _on_selection_changed(self, selected: int, total: int) -> None:
         self.selection_count_label.setText(f"Selected: {selected} / {total}")
         self._plans_footer_hint.setVisible(selected == 0 and total > 0)
-        self.run_btn.setText(f"Run Selected ({selected})")
+        self.run_btn.setText(f"Run selected ({selected})")
         self.resource_panel.set_selection(self._ordered_selected_descriptors())
         self._update_controls_state()
 
@@ -1975,7 +1977,10 @@ class MainWindow(QMainWindow):
         self.ras_combo.setEnabled(idle)
         self.ras_browse_btn.setEnabled(idle)
         self.act_open.setEnabled(idle)
-        self.act_reload.setEnabled(idle and bool(self.project_edit.text().strip()))
+        can_reload = idle and (
+            self._loaded_prj_path is not None or bool(self.project_edit.text().strip())
+        )
+        self.act_reload.setEnabled(can_reload)
         self.act_engine_settings.setEnabled(idle)
         self.act_settings.setEnabled(idle)
         self.act_focus_plan_filter.setEnabled(self._stage == "plans")
@@ -1989,13 +1994,12 @@ class MainWindow(QMainWindow):
         ):
             btn.setEnabled(idle and has_plans)
 
-        self.plans_reload_btn.setEnabled(idle and bool(self.project_edit.text().strip()))
+        self.plans_reload_btn.setEnabled(can_reload)
         self.table_page.act_select_stale.setEnabled(idle and has_plans)
         self.table_page.act_select_failed.setEnabled(idle and has_plans)
         self.table_page.act_select_unsteady.setEnabled(idle and has_plans)
         self.table_page.act_select_steady.setEnabled(idle and has_plans)
         self.table_page.act_select_from_manifest.setEnabled(idle and has_project)
-        self.retry_manifest_btn.setEnabled(idle and has_project)
         self.act_retry_manifest.setEnabled(idle and has_project)
 
         self.setup_btn.setEnabled(self._can_enter_setup())
@@ -2047,8 +2051,7 @@ class MainWindow(QMainWindow):
         self.act_cancel.setEnabled(self._is_running and not self._cancel_requested)
 
         can_export = not self._is_running and has_manifest
-        self.export_csv_btn.setEnabled(can_export)
-        self.export_md_btn.setEnabled(can_export)
+        self.export_report_btn.setEnabled(can_export)
         self.act_export_csv.setEnabled(can_export)
         self.act_export_md.setEnabled(can_export)
 

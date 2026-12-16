@@ -370,10 +370,17 @@ def test_results_stage_exports_and_return_to_plans(qapp, tmp_path: Path) -> None
         assert win.plan_model.job_for_plan("02").state is PlanState.COMPLETED
         assert win.plan_model.job_for_plan("03").state is PlanState.COMPLETED_WITH_WARNINGS
 
-        assert win.export_csv_btn.isVisible()
-        assert win.export_csv_btn.isEnabled()
-        assert win.export_md_btn.isVisible()
-        assert win.export_md_btn.isEnabled()
+        assert win.export_report_btn.isVisible()
+        assert win.export_report_btn.isEnabled()
+        assert win.export_report_btn.text() == "Export report"
+        assert win.act_export_csv in win.export_report_menu.actions()
+        assert win.act_export_md in win.export_report_menu.actions()
+        assert win.act_export_csv.isEnabled()
+        assert win.act_export_md.isEnabled()
+        assert not hasattr(win, "retry_manifest_btn")
+        assert not hasattr(win.table_page, "retry_manifest_btn")
+        assert not hasattr(win, "export_csv_btn")
+        assert not hasattr(win, "export_md_btn")
 
         csv_out = tmp_path / "results_summary.csv"
         md_out = tmp_path / "results_summary.md"
@@ -517,6 +524,62 @@ def test_cancelled_project_switch_dialog_on_setup_preserves_project_and_run_stat
         assert win.plan_model.selected_plan_numbers() == ["01", "03"]
     finally:
         win.project_dialog.close()
+        win.close()
+
+
+def test_failed_switch_to_missing_project_recovers_via_plans_reload(
+    qapp, tmp_path: Path
+) -> None:
+    win, services, prj, _scratch = _setup_window(qapp, tmp_path, "ReloadRecoveryStudy")
+    missing_prj = tmp_path / "DoesNotExist" / "Missing.prj"
+    load_count = 0
+
+    def _count_load() -> None:
+        nonlocal load_count
+        load_count += 1
+
+    services.load_hooks[prj] = _count_load
+    try:
+        _load_project(qapp, win, prj)
+        assert win._stage == "plans"
+        assert win._loaded_prj_path == prj
+        assert win._project_path_dirty is False
+        assert win.setup_btn.isEnabled()
+        assert win.run_btn.isEnabled()
+        assert load_count == 1
+
+        # Attempt to switch to a missing project file -> dirty path, error notice, Run/Setup blocked
+        win.load_project_async(missing_prj)
+        qapp.processEvents()
+        assert win._stage == "plans"
+        assert win._loaded_prj_path == prj
+        assert win._project_path_dirty is True
+        assert win.project_edit.text() == str(missing_prj)
+        assert not win.setup_btn.isEnabled()
+        assert not win.run_btn.isEnabled()
+        assert win.table_page.warnings_notice.isVisible()
+        assert "does not exist" in win.warnings_label.text().lower()
+        assert win.plans_reload_btn.isVisible()
+        assert win.plans_reload_btn.isEnabled()
+        assert win.act_reload.isEnabled()
+
+        # Clicking Plans Reload recovers the loaded project instead of retrying the missing path
+        win.plans_reload_btn.click()
+        _wait_until(
+            qapp,
+            lambda: not win._is_loading and load_count == 2 and not win._project_path_dirty,
+        )
+        qapp.processEvents()
+
+        assert win._stage == "plans"
+        assert win._loaded_prj_path == prj
+        assert win._project_path_dirty is False
+        assert win.project_edit.text() == str(prj)
+        assert not win.table_page.warnings_notice.isVisible()
+        assert win.setup_btn.isEnabled()
+        assert win.run_btn.isEnabled()
+        assert win.plan_model.rowCount() == 4
+    finally:
         win.close()
 
 

@@ -324,7 +324,7 @@ def test_async_project_load_updates_units_warnings_selection_and_filtering(
         assert not win.warnings_banner.isHidden()
         assert "legacy steady solver" in win.warnings_label.text()
         assert win.selection_count_label.text() == "Selected: 3 / 4"
-        assert win.run_btn.text() == "Run Selected (3)"
+        assert win.run_btn.text() == "Run selected (3)"
         assert win.run_btn.isEnabled()
 
         # Filter to a non-matching term -> shows empty filter banner, Clear restores all rows
@@ -348,7 +348,7 @@ def test_async_project_load_updates_units_warnings_selection_and_filtering(
         )
         assert win.eventFilter(win.plan_table, space_event) is True
         assert win.selection_count_label.text() == "Selected: 2 / 4"
-        assert win.run_btn.text() == "Run Selected (2)"
+        assert win.run_btn.text() == "Run selected (2)"
     finally:
         win.close()
 
@@ -490,7 +490,7 @@ def test_empty_selection_invalid_dest_and_tcu_blocking_with_recheck(
 
         # Empty selection blocks run
         win.select_none_btn.click()
-        assert win.run_btn.text() == "Run Selected (0)"
+        assert win.run_btn.text() == "Run selected (0)"
         assert not win.run_btn.isEnabled()
         assert win.start_run() is False
         assert "Select at least one plan" in win.warnings_shown[-1][1]
@@ -679,8 +679,11 @@ def test_batch_config_generation_and_background_thread_worker_events(
         assert win.plan_model.job_for_plan("04").state is PlanState.FAILED
         assert win.batch_progress_bar.value() == 3
         assert win.batch_progress_bar.format() == "3 / 3 done (1 failed)"
-        assert win.export_csv_btn.isEnabled()
-        assert win.export_md_btn.isEnabled()
+        assert win.export_report_btn.isEnabled()
+        assert win.act_export_csv in win.export_report_menu.actions()
+        assert win.act_export_md in win.export_report_menu.actions()
+        assert win.act_export_csv.isEnabled()
+        assert win.act_export_md.isEnabled()
         assert "2 slots ready" in win.worker_strip.summary_label.text()
     finally:
         allow_finish.set()
@@ -838,15 +841,21 @@ def test_manifest_retry_and_csv_markdown_export(qapp, tmp_path: Path) -> None:
         win.resource_panel.scratch_edit.setText(str(scratch))
 
         # Before project load, retry and export are blocked
-        assert not win.retry_manifest_btn.isEnabled()
-        assert not win.export_csv_btn.isEnabled()
-        assert not win.export_md_btn.isEnabled()
+        assert not hasattr(win, "retry_manifest_btn")
+        assert not win.act_retry_manifest.isEnabled()
+        assert not win.table_page.act_select_from_manifest.isEnabled()
+        assert not win.export_report_btn.isEnabled()
+        assert win.act_export_csv in win.export_report_menu.actions()
+        assert win.act_export_md in win.export_report_menu.actions()
+        assert not win.act_export_csv.isEnabled()
+        assert not win.act_export_md.isEnabled()
         assert win.load_manifest_for_retry(manifest_path) is False
         assert win.export_manifest_csv(tmp_path / "out.csv") is False
 
         win.load_project_async(prj)
         _wait_until(qapp, lambda: not win._is_loading and win._snapshot is not None)
-        assert win.retry_manifest_btn.isEnabled()
+        assert win.act_retry_manifest.isEnabled()
+        assert win.table_page.act_select_from_manifest.isEnabled()
 
         # Missing manifest warns cleanly
         assert win.load_manifest_for_retry(tmp_path / "missing.json") is False
@@ -859,8 +868,9 @@ def test_manifest_retry_and_csv_markdown_export(qapp, tmp_path: Path) -> None:
         assert win.plan_model.selected_plan_numbers() == ["01", "04"]
         assert win.resource_panel.dest_edit.text() != str(tmp_path / "custom_old_dest")
         assert "Unmatched plan IDs: 99" in win.statusBar().currentMessage()
-        assert win.export_csv_btn.isEnabled()
-        assert win.export_md_btn.isEnabled()
+        assert win.export_report_btn.isEnabled()
+        assert win.act_export_csv.isEnabled()
+        assert win.act_export_md.isEnabled()
 
         # Successful CSV and Markdown exports
         csv_out = tmp_path / "summary.csv"
@@ -943,12 +953,15 @@ def test_loading_new_project_clears_prior_manifest_path(qapp, tmp_path: Path) ->
         win.load_project_async(prj_a)
         _wait_until(qapp, lambda: not win._is_loading and win._loaded_prj_path == prj_a)
         assert win.load_manifest_for_retry(manifest_a) is True
-        assert win.export_csv_btn.isEnabled()
+        assert win.export_report_btn.isEnabled()
+        assert win.act_export_csv.isEnabled()
+        assert win.act_export_md.isEnabled()
 
         win.load_project_async(prj_b)
         _wait_until(qapp, lambda: not win._is_loading and win._loaded_prj_path == prj_b)
-        assert not win.export_csv_btn.isEnabled()
-        assert not win.export_md_btn.isEnabled()
+        assert not win.export_report_btn.isEnabled()
+        assert not win.act_export_csv.isEnabled()
+        assert not win.act_export_md.isEnabled()
     finally:
         win.close()
 

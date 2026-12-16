@@ -341,23 +341,18 @@ class TableStagePage(QWidget):
 
         rc_actions.addStretch(1)
 
-        self.export_csv_btn = QPushButton("Export CSV", self.results_card)
-        self.export_csv_btn.setObjectName("secondary")
-        self.export_csv_btn.setIcon(icon("download", color=TOKENS.ink_secondary, size=15))
-        self.export_csv_btn.setIconSize(QSize(15, 15))
-        self.export_csv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.export_csv_btn.setEnabled(False)
-        self.export_csv_btn.setAccessibleName("Export CSV summary")
-        rc_actions.addWidget(self.export_csv_btn)
-
-        self.export_md_btn = QPushButton("Export Markdown", self.results_card)
-        self.export_md_btn.setObjectName("secondary")
-        self.export_md_btn.setIcon(icon("summary", color=TOKENS.ink_secondary, size=15))
-        self.export_md_btn.setIconSize(QSize(15, 15))
-        self.export_md_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.export_md_btn.setEnabled(False)
-        self.export_md_btn.setAccessibleName("Export Markdown QA report")
-        rc_actions.addWidget(self.export_md_btn)
+        self.export_report_btn = QPushButton("Export report", self.results_card)
+        self.export_report_btn.setObjectName("secondary")
+        self.export_report_btn.setIcon(icon("chevron-down", color=TOKENS.ink_secondary, size=14))
+        self.export_report_btn.setIconSize(QSize(14, 14))
+        self.export_report_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.export_report_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.export_report_btn.setEnabled(False)
+        self.export_report_btn.setAccessibleName("Export run report")
+        self.export_report_btn.setToolTip("Export QA report as CSV or Markdown")
+        self.export_report_menu = QMenu(self.export_report_btn)
+        self.export_report_btn.clicked.connect(self._popup_export_report_menu)
+        rc_actions.addWidget(self.export_report_btn)
 
         self.retry_failed_btn = QPushButton("Retry failed", self.results_card)
         self.retry_failed_btn.setObjectName("secondary")
@@ -370,15 +365,6 @@ class TableStagePage(QWidget):
             "Select only failed plans from this run and configure a fresh output folder"
         )
         rc_actions.addWidget(self.retry_failed_btn)
-
-        self.retry_manifest_btn = QPushButton("Retry manifest...", self.results_card)
-        self.retry_manifest_btn.setObjectName("quiet")
-        self.retry_manifest_btn.setIcon(icon("upload", color=TOKENS.muted, size=15))
-        self.retry_manifest_btn.setIconSize(QSize(15, 15))
-        self.retry_manifest_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.retry_manifest_btn.setEnabled(False)
-        self.retry_manifest_btn.setAccessibleName("Retry failed plans from manifest")
-        rc_actions.addWidget(self.retry_manifest_btn)
 
         rc_layout.addLayout(rc_actions)
         self.results_card.setVisible(False)
@@ -501,6 +487,12 @@ class TableStagePage(QWidget):
         self.plan_stack.addWidget(self.plan_table)
         self.plan_stack.setCurrentIndex(0)
         root.addWidget(self.plan_stack, 1)
+
+    def _popup_export_report_menu(self) -> None:
+        pos = self.export_report_btn.mapToGlobal(
+            QPoint(0, self.export_report_btn.height() + 4)
+        )
+        self.export_report_menu.exec(pos)
 
     def _popup_select_more_menu(self) -> None:
         pos = self.select_more_btn.mapToGlobal(QPoint(0, self.select_more_btn.height() + 4))
