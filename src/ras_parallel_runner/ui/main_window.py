@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import subprocess
+import sys
 import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import (
     QEvent,
@@ -39,6 +45,10 @@ from PySide6.QtWidgets import (
 )
 
 from ras_parallel_runner import __version__
+from ras_parallel_runner.engine.ras_discovery import (
+    ProjectVersionChoice,
+    choose_installation_for_project,
+)
 from ras_parallel_runner.models import (
     AffinityMode,
     BatchConfig,
@@ -122,6 +132,88 @@ def _plural(count: int, singular: str, plural: str | None = None) -> str:
     return f"{count} {word}"
 
 
+_DLL_DIR_LOCK = threading.Lock()
+
+
+@contextmanager
+def _reset_frozen_dll_search_path() -> Iterator[None]:
+    """Temporarily clear PyInstaller's inherited SetDllDirectoryW around GUI spawn."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        yield
+        return
+    with _DLL_DIR_LOCK:
+        k32 = None
+        previous_dir: str | None = None
+        reset_ok = False
+        try:
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetDllDirectoryW.argtypes = [wintypes.DWORD, wintypes.LPWSTR]
+            k32.GetDllDirectoryW.restype = wintypes.DWORD
+            k32.SetDllDirectoryW.argtypes = [wintypes.LPCWSTR]
+            k32.SetDllDirectoryW.restype = wintypes.BOOL
+
+            needed = int(k32.GetDllDirectoryW(0, None))
+            if needed > 0:
+                buf = ctypes.create_unicode_buffer(needed)
+                copied = int(k32.GetDllDirectoryW(needed, buf))
+                if copied > 0 and buf.value:
+                    previous_dir = buf.value
+
+            if previous_dir is not None:
+                reset_ok = bool(k32.SetDllDirectoryW(None))
+                if not reset_ok:
+                    logger.warning(
+                        "SetDllDirectoryW(None) failed before launching HEC-RAS (WinError %s)",
+                        ctypes.get_last_error(),
+                    )
+        except Exception:
+            logger.debug("Temporary SetDllDirectoryW reset unavailable", exc_info=True)
+        try:
+            yield
+        finally:
+            if reset_ok and k32 is not None and previous_dir is not None:
+                try:
+                    if not k32.SetDllDirectoryW(previous_dir):
+                        logger.warning(
+                            "SetDllDirectoryW restore failed after launching HEC-RAS (WinError %s)",
+                            ctypes.get_last_error(),
+                        )
+                except Exception:
+                    logger.debug("SetDllDirectoryW restore failed", exc_info=True)
+
+
+def _launch_hec_ras_project(
+    ras_exe: Path,
+    project_prj: Path,
+    *,
+    popen: Callable[..., Any] = subprocess.Popen,
+) -> Any:
+    """Launch HEC-RAS GUI non-blockingly for *project_prj* without triggering computation."""
+    exe_path = Path(ras_exe)
+    prj_path = Path(project_prj)
+    if not exe_path.is_file():
+        raise FileNotFoundError(f"HEC-RAS executable not found: {exe_path}")
+    if not prj_path.is_file():
+        raise FileNotFoundError(f"HEC-RAS project file not found: {prj_path}")
+    if prj_path.suffix.lower() != ".prj":
+        raise ValueError(f"Expected a .prj project file, got: {prj_path}")
+
+    cmd = [str(exe_path), str(prj_path)]
+    kwargs: dict[str, Any] = {
+        "cwd": str(prj_path.parent),
+        "shell": False,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if creationflags:
+            kwargs["creationflags"] = creationflags
+    with _reset_frozen_dll_search_path():
+        return popen(cmd, **kwargs)
+
+
 class _SortablePlanFilterProxyModel(PlanFilterProxyModel):
     """PlanFilterProxyModel with Python-aware SORT_ROLE comparison for tuple keys."""
 
@@ -183,7 +275,7 @@ class _SortablePlanFilterProxyModel(PlanFilterProxyModel):
 class _EngineEventBridge(QObject):
     """Thread-safe signal bridge marshaling background engine callbacks to the Qt main thread."""
 
-    project_loaded = Signal(int, object)
+    project_loaded = Signal(int, object, object)
     project_load_failed = Signal(int, str)
     scheduler_event = Signal(int, object)
     run_error = Signal(int, str)
@@ -208,6 +300,10 @@ class MainWindow(QMainWindow):
         self._installations: list[RasInstallationLike] = []
         self._tcu_accepted: bool = False
         self._tcu_message: str = "No HEC-RAS installation selected."
+        self._user_preferred_exe: Path | None = None
+        self._project_version_choice: ProjectVersionChoice[RasInstallationLike] | None = None
+        self._engine_choice_reason: str = ""
+        self._applying_auto_installation: bool = False
 
         self._snapshot: ProjectSnapshotLike | None = None
         self._loaded_prj_path: Path | None = None
@@ -353,6 +449,23 @@ class MainWindow(QMainWindow):
         self.batch_elapsed_label = self.table_page.elapsed_label
         self.log_btn = self.table_page.log_btn
         self.open_dest_btn = self.table_page.open_dest_btn
+        self.open_in_ras_btn = QPushButton("Open in HEC-RAS", self.table_page.run_header_controls)
+        self.open_in_ras_btn.setObjectName("secondary")
+        self.open_in_ras_btn.setIcon(icon("external", color=TOKENS.ink_secondary, size=15))
+        self.open_in_ras_btn.setIconSize(QSize(15, 15))
+        self.open_in_ras_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_in_ras_btn.setAccessibleName("Open finished project in HEC-RAS")
+        self.open_in_ras_btn.setToolTip(
+            "Open the finished project in HEC-RAS without starting a run"
+        )
+        self.open_in_ras_btn.setVisible(False)
+        run_header_layout = self.table_page.run_header_controls.layout()
+        if isinstance(run_header_layout, QHBoxLayout):
+            dest_idx = run_header_layout.indexOf(self.open_dest_btn)
+            if dest_idx >= 0:
+                run_header_layout.insertWidget(dest_idx + 1, self.open_in_ras_btn)
+            else:
+                run_header_layout.addWidget(self.open_in_ras_btn)
         self.qa_details_btn = self.table_page.qa_details_btn
         self.export_report_btn = self.table_page.export_report_btn
         self.export_report_menu = self.table_page.export_report_menu
@@ -386,6 +499,7 @@ class MainWindow(QMainWindow):
         self.clear_filter_btn.clicked.connect(self._clear_plan_filters)
         self.log_btn.clicked.connect(self.open_log_dialog)
         self.open_dest_btn.clicked.connect(self._open_results_dest_folder)
+        self.open_in_ras_btn.clicked.connect(self._open_results_in_hec_ras)
         self.qa_details_btn.clicked.connect(self._open_selected_qa_dialog)
         self.retry_failed_btn.clicked.connect(self._retry_failed_plans)
 
@@ -696,6 +810,7 @@ class MainWindow(QMainWindow):
         else:
             self.shell.body.setCurrentWidget(self.table_page)
             self.table_page.set_stage(stage)
+            self.open_in_ras_btn.setVisible(stage == "results")
             configure_plan_table(self.plan_table, stage)
             self._refresh_table_page_subtitle(stage)
 
@@ -855,7 +970,61 @@ class MainWindow(QMainWindow):
             return data
         return None
 
+    def _find_installation_by_exe(self, exe: Path | None) -> RasInstallationLike | None:
+        if exe is None:
+            return None
+        target = _safe_resolve(exe)
+        for inst in self._installations:
+            if _safe_resolve(inst.exe) == target:
+                return inst
+        return None
+
+    def _select_installation_programmatically(self, inst: RasInstallationLike) -> bool:
+        target = _safe_resolve(inst.exe)
+        for idx, existing in enumerate(self._installations):
+            if _safe_resolve(existing.exe) == target:
+                self._applying_auto_installation = True
+                try:
+                    self.ras_combo.blockSignals(True)
+                    self.ras_combo.setCurrentIndex(idx)
+                    self.ras_combo.blockSignals(False)
+                finally:
+                    self._applying_auto_installation = False
+                return True
+        return False
+
+    def _record_manual_installation_choice(self, inst: RasInstallationLike) -> None:
+        self._user_preferred_exe = _safe_resolve(inst.exe)
+        if self._loaded_prj_path is None:
+            self._engine_choice_reason = ""
+            return
+        saved_ver = (
+            self._project_version_choice.saved_version.version
+            if self._project_version_choice is not None
+            else None
+        )
+        if saved_ver is not None:
+            self._engine_choice_reason = (
+                f"Manually selected HEC-RAS {inst.version} "
+                f"(project saved with HEC-RAS {saved_ver})."
+            )
+        else:
+            self._engine_choice_reason = f"Manually selected HEC-RAS {inst.version}."
+
+    def _apply_project_version_choice(
+        self, choice: ProjectVersionChoice[RasInstallationLike]
+    ) -> None:
+        self._project_version_choice = choice
+        self._engine_choice_reason = choice.reason
+        if choice.installation is not None:
+            self._select_installation_programmatically(choice.installation)
+        self._refresh_tcu_status()
+
     def _on_installation_changed(self) -> None:
+        if not self._applying_auto_installation:
+            inst = self.selected_installation()
+            if inst is not None:
+                self._record_manual_installation_choice(inst)
         self._refresh_tcu_status()
         self._update_controls_state()
 
@@ -864,11 +1033,16 @@ class MainWindow(QMainWindow):
         if inst is None:
             self._tcu_accepted = False
             self._tcu_message = "No HEC-RAS installation selected."
+            detail = (
+                f"{self._tcu_message}\n{self._engine_choice_reason}"
+                if self._engine_choice_reason
+                else self._tcu_message
+            )
             self.tcu_badge.setText("No HEC-RAS")
-            self.tcu_badge.setToolTip(self._tcu_message)
+            self.tcu_badge.setToolTip(detail)
             self.tcu_badge.setStyleSheet("")
-            self.engine_dialog.tcu_detail_label.setText(self._tcu_message)
-            self.shell.set_engine("", False, self._tcu_message)
+            self.engine_dialog.tcu_detail_label.setText(detail)
+            self.shell.set_engine("", False, detail)
             return
 
         try:
@@ -893,12 +1067,20 @@ class MainWindow(QMainWindow):
                 f"border: 1px solid {TOKENS.danger_border}; border-radius: 6px; "
                 f"padding: 4px 10px; font-weight: 600; }}"
             )
-        self.tcu_badge.setToolTip(self._tcu_message)
-        self.engine_dialog.tcu_detail_label.setText(self._tcu_message)
+        tcu_detail = (
+            f"{self._tcu_message}\n{self._engine_choice_reason}"
+            if self._engine_choice_reason
+            else self._tcu_message
+        )
+        engine_tooltip = f"HEC-RAS {inst.version} ({inst.exe}) — {self._tcu_message}"
+        if self._engine_choice_reason:
+            engine_tooltip = f"{engine_tooltip}\n{self._engine_choice_reason}"
+        self.tcu_badge.setToolTip(tcu_detail)
+        self.engine_dialog.tcu_detail_label.setText(tcu_detail)
         self.shell.set_engine(
             inst.version,
             self._tcu_accepted,
-            f"HEC-RAS {inst.version} ({inst.exe}) — {self._tcu_message}",
+            engine_tooltip,
         )
 
     def _open_engine_dialog(self) -> None:
@@ -995,14 +1177,21 @@ class MainWindow(QMainWindow):
         inst_resolved = _safe_resolve(inst.exe)
         for idx, existing in enumerate(self._installations):
             if _safe_resolve(existing.exe) == inst_resolved:
+                self._record_manual_installation_choice(existing)
+                self.ras_combo.blockSignals(True)
                 self.ras_combo.setCurrentIndex(idx)
+                self.ras_combo.blockSignals(False)
                 self._refresh_tcu_status()
                 self._update_controls_state()
                 return True
 
         self._installations.append(inst)
         self._set_installations(self._installations)
+        self._record_manual_installation_choice(inst)
+        self.ras_combo.blockSignals(True)
         self.ras_combo.setCurrentIndex(len(self._installations) - 1)
+        self.ras_combo.blockSignals(False)
+        self._refresh_tcu_status()
         self._update_controls_state()
         return True
 
@@ -1103,12 +1292,14 @@ class MainWindow(QMainWindow):
         self._load_generation += 1
         generation = self._load_generation
         self._is_loading = True
-        self._project_path_dirty = (
+        is_different_project = (
             self._loaded_prj_path is None
             or _safe_resolve(project_prj) != _safe_resolve(self._loaded_prj_path)
         )
-        inst = self.selected_installation()
-        ras_exe = inst.exe if inst is not None else None
+        self._project_path_dirty = is_different_project
+        installations_snapshot = list(self._installations)
+        current_inst = self.selected_installation()
+        preferred_inst = self._find_installation_by_exe(self._user_preferred_exe)
 
         if self._stage == "welcome":
             self.welcome_page.set_loading(True)
@@ -1116,19 +1307,74 @@ class MainWindow(QMainWindow):
         self._update_controls_state()
 
         def _worker() -> None:
+            choice: ProjectVersionChoice[RasInstallationLike] | None = None
             try:
+                if is_different_project:
+                    try:
+                        choice = choose_installation_for_project(
+                            project_prj,
+                            installations_snapshot,
+                            preferred=preferred_inst,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to detect saved HEC-RAS version metadata for %s: %s",
+                            project_prj,
+                            exc,
+                        )
+                        from ras_parallel_runner.engine.ras_discovery import (
+                            ProjectSavedVersion,
+                        )
+
+                        fallback_inst = (
+                            preferred_inst if preferred_inst is not None else current_inst
+                        )
+                        if fallback_inst is not None:
+                            fallback_label = (
+                                "using preferred"
+                                if preferred_inst is not None
+                                else "keeping current"
+                            )
+                            reason = (
+                                f"Could not detect saved HEC-RAS version metadata ({exc}); "
+                                f"{fallback_label} HEC-RAS {fallback_inst.version}."
+                            )
+                        else:
+                            reason = (
+                                f"Could not detect saved HEC-RAS version metadata ({exc}); "
+                                "no HEC-RAS installation is available."
+                            )
+                        choice = ProjectVersionChoice(
+                            installation=fallback_inst,
+                            saved_version=ProjectSavedVersion(
+                                version=None, source="unavailable"
+                            ),
+                            matched=False,
+                            reason=reason,
+                        )
+                    chosen_inst = (
+                        choice.installation if choice.installation is not None else current_inst
+                    )
+                    ras_exe = chosen_inst.exe if chosen_inst is not None else None
+                else:
+                    ras_exe = current_inst.exe if current_inst is not None else None
                 snapshot = self._services.load_project(project_prj, ras_exe=ras_exe)
             except Exception as exc:
                 self._bridge.project_load_failed.emit(generation, str(exc))
                 return
-            self._bridge.project_loaded.emit(generation, snapshot)
+            self._bridge.project_loaded.emit(generation, snapshot, choice)
 
         thread = threading.Thread(
             target=_worker, name=f"ras-project-load-{generation}", daemon=True
         )
         thread.start()
 
-    def _on_project_loaded(self, generation: int, snapshot: ProjectSnapshotLike) -> None:
+    def _on_project_loaded(
+        self,
+        generation: int,
+        snapshot: ProjectSnapshotLike,
+        choice: ProjectVersionChoice[RasInstallationLike] | None = None,
+    ) -> None:
         if generation != self._load_generation:
             return
         prev_prj = self._loaded_prj_path
@@ -1136,8 +1382,7 @@ class MainWindow(QMainWindow):
         if self._remember_recent_projects and previous_units is not None:
             from ras_parallel_runner.ui.preferences import save_preferences
 
-            inst = self.selected_installation()
-            save_preferences(self.resource_panel, inst.exe if inst else None)
+            save_preferences(self.resource_panel, self._user_preferred_exe)
         self._is_loading = False
         self._snapshot = snapshot
         self._loaded_prj_path = snapshot.project_prj
@@ -1146,6 +1391,8 @@ class MainWindow(QMainWindow):
         if prev_prj is not None and _safe_resolve(prev_prj) != _safe_resolve(snapshot.project_prj):
             self._last_manifest_path = None
             self._last_batch_config = None
+        if choice is not None:
+            self._apply_project_version_choice(choice)
 
         self.welcome_page.set_loading(False)
         if self._remember_recent_projects:
@@ -1205,10 +1452,18 @@ class MainWindow(QMainWindow):
         )
         for warning in snapshot.warnings:
             self.log_console.append_info(f"Preflight warning: {warning}", level="WARNING")
+        if choice is not None and choice.reason:
+            choice_level = (
+                "WARNING"
+                if choice.saved_version.version is not None and not choice.matched
+                else "INFO"
+            )
+            self.log_console.append_info(choice.reason, level=choice_level)
 
-        self.statusBar().showMessage(
-            f"Loaded {snapshot.project_prj.name} ({_plural(len(snapshot.plans), 'plan')})"
-        )
+        status_msg = f"Loaded {snapshot.project_prj.name} ({_plural(len(snapshot.plans), 'plan')})"
+        if choice is not None and choice.reason:
+            status_msg = f"{status_msg} — {choice.reason}"
+        self.statusBar().showMessage(status_msg)
 
     def _on_project_load_failed(self, generation: int, error_msg: str) -> None:
         if generation != self._load_generation:
@@ -2042,6 +2297,92 @@ class MainWindow(QMainWindow):
                 f"The output folder does not exist yet:\n{dest}",
             )
 
+    def _resolve_open_in_ras_target(self) -> tuple[Path | None, Path | None, str]:
+        """Resolve ``(ras_exe, project_prj, reason)`` for the Results 'Open in HEC-RAS' button."""
+        if self._is_running or self._is_loading:
+            return (None, None, "Wait for the current operation to finish.")
+        if self._stage != "results":
+            return (
+                None,
+                None,
+                "Open in HEC-RAS is available on the Results page after a local run completes.",
+            )
+        cfg = self._last_batch_config
+        if cfg is None:
+            return (None, None, "No completed local run is available to open in HEC-RAS.")
+        if cfg.remote_profile is not None or cfg.remote_backend is not None:
+            return (None, None, "Open in HEC-RAS is only available for local runs.")
+        if not self._batch_finished_received or self._batch_had_error:
+            return (None, None, "The last batch run did not finish cleanly.")
+        if not self._batch_plan_numbers:
+            return (None, None, "Run results are no longer current for the loaded project.")
+        if (
+            self._loaded_prj_path is None
+            or self._project_path_dirty
+            or self._reload_required
+            or _safe_resolve(self._loaded_prj_path) != _safe_resolve(cfg.project_prj)
+        ):
+            return (None, None, "The loaded project has changed since the last run.")
+
+        jobs = [
+            job
+            for num in self._batch_plan_numbers
+            if (job := self.plan_model.job_for_plan(num)) is not None
+        ]
+        if len(jobs) != len(self._batch_plan_numbers):
+            return (None, None, "Run results are no longer current for the loaded project.")
+        if not all(is_terminal_state(job.state) for job in jobs):
+            return (None, None, "Wait for all plans in the batch to finish.")
+        if all(job.state is PlanState.CANCELLED for job in jobs):
+            return (None, None, "The last batch run was cancelled before producing results.")
+        if cfg.output_mode is OutputMode.IN_PLACE and not cfg.in_place_confirmed:
+            return (None, None, "In-place output was not confirmed for the last run.")
+
+        project_prj = Path(cfg.project_prj)
+        all_smart_skipped = all(job.state is PlanState.SKIPPED for job in jobs)
+        if all_smart_skipped or cfg.output_mode is OutputMode.IN_PLACE:
+            target_prj = project_prj
+        elif cfg.output_mode is OutputMode.WORKING_COPY:
+            if cfg.dest_folder is None:
+                return (None, None, "No destination folder was recorded for the last run.")
+            target_prj = Path(cfg.dest_folder) / project_prj.name
+        else:
+            return (None, None, f"Unsupported output mode: {cfg.output_mode}")
+
+        ras_exe = Path(cfg.ras_exe) if cfg.ras_exe is not None else None
+        if ras_exe is None or not ras_exe.is_file():
+            return (None, None, f"HEC-RAS executable not found:\n{ras_exe}")
+        if not target_prj.is_file():
+            return (None, None, f"Project file not found:\n{target_prj}")
+        if target_prj.suffix.lower() != ".prj":
+            return (None, None, f"Target is not a HEC-RAS project file:\n{target_prj}")
+        return (ras_exe, target_prj, "")
+
+    def _open_results_in_hec_ras(self) -> None:
+        ras_exe, target_prj, reason = self._resolve_open_in_ras_target()
+        if ras_exe is None or target_prj is None:
+            self._update_controls_state()
+            self._show_warning(
+                "HEC-RAS Unavailable",
+                reason or "Unable to open the finished project in HEC-RAS.",
+            )
+            return
+        try:
+            _launch_hec_ras_project(ras_exe, target_prj)
+        except Exception as exc:
+            self.log_console.append_info(
+                f"Failed to launch HEC-RAS ({ras_exe} {target_prj}): {exc}",
+                level="ERROR",
+            )
+            self.statusBar().showMessage(f"Failed to open in HEC-RAS: {exc}")
+            self._show_warning(
+                "Could Not Open in HEC-RAS",
+                f"Failed to launch HEC-RAS:\n{exc}",
+            )
+            return
+        self.log_console.append_info(f"Opened project in HEC-RAS: {target_prj}")
+        self.statusBar().showMessage(f"Opening {target_prj.name} in HEC-RAS...")
+
     def _retry_failed_plans(self) -> None:
         if self._is_running or self._is_loading or self._snapshot is None:
             return
@@ -2288,6 +2629,15 @@ class MainWindow(QMainWindow):
         )
         self.open_dest_btn.setEnabled(dest_exists)
 
+        ras_exe, target_prj, ras_reason = self._resolve_open_in_ras_target()
+        can_open_ras = ras_exe is not None and target_prj is not None
+        self.open_in_ras_btn.setEnabled(can_open_ras)
+        self.open_in_ras_btn.setToolTip(
+            f"Open {target_prj.name} in HEC-RAS (no computation)"
+            if can_open_ras and target_prj is not None
+            else ras_reason.replace("\n", " ")
+        )
+
         has_retryable_failures = any(
             (job := self.plan_model.job_for_plan(num)) is not None
             and job.state is PlanState.FAILED
@@ -2356,8 +2706,7 @@ class MainWindow(QMainWindow):
         if self._remember_recent_projects:
             from ras_parallel_runner.ui.preferences import save_preferences
 
-            inst = self.selected_installation()
-            save_preferences(self.resource_panel, inst.exe if inst else None)
+            save_preferences(self.resource_panel, self._user_preferred_exe)
         if self.log_dialog.isVisible():
             self.log_dialog.close()
         event.accept()
