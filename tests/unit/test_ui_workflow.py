@@ -275,7 +275,7 @@ def test_results_keep_run_thresholds_after_settings_change(
         settings.max_wsel_error_warn = 0.5
         win.resource_panel.thresholds_changed.emit(2.0, 0.5)
         text = win.plan_proxy.index(0, PlanTableModel.COL_QA).data()
-        assert "Vol 1.20%" in text and "WSEL -0.25 ft" in text
+        assert "Vol 1.20%" in text and "WSEL -0.2500 ft" in text
         monkeypatch.setattr(QDialog, "exec", lambda self: 0)
         dialog = win.open_qa_dialog(win.plan_model.job_for_plan("02"))
         labels = [label.text() for label in dialog.findChildren(QLabel)]

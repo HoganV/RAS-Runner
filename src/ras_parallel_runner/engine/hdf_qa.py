@@ -16,7 +16,7 @@ from ras_commander.hdf import HdfResultsPlan
 from ras_commander.results import ResultsParser
 
 from ras_parallel_runner.models import BatchConfig, PlanQaMetrics, PlanState
-from ras_parallel_runner.models.plan import metric_needs_review
+from ras_parallel_runner.models.plan import format_wsel_number, metric_needs_review
 
 logger = logging.getLogger(__name__)
 
@@ -530,8 +530,7 @@ def _build_summary_message(
     if volume_error_pct is not None:
         parts.append(f"Vol Err: {_format_pct(volume_error_pct)}")
     if max_wsel_error is not None:
-        wsel_value = 0.0 if max_wsel_error == 0.0 else max_wsel_error
-        parts.append(f"Max WSEL Err: {wsel_value:.6g}")
+        parts.append(f"Max WSEL Err: {format_wsel_number(max_wsel_error)}")
     return " | ".join(parts)
 
 

@@ -14,14 +14,47 @@ from ras_parallel_runner.models import (
     PlanQaMetrics,
     PlanState,
 )
+from ras_parallel_runner.ui.formatting import format_wsel
 from ras_parallel_runner.ui.preferences import restore_unit_threshold, save_preferences
 from ras_parallel_runner.ui.qa_dialog import PlanQaDialog
 from ras_parallel_runner.ui.resource_panel import ResourcePanel
 from ras_parallel_runner.ui.settings_dialog import AdvancedRunSettings, AdvancedSettingsDialog
 
-pytestmark = pytest.mark.gui
+
+@pytest.mark.parametrize(
+    ("value", "is_metric", "expected"),
+    [
+        (None, False, "--"),
+        (float("nan"), True, "--"),
+        (float("inf"), False, "--"),
+        (float("-inf"), True, "--"),
+        (0.0, False, "0.0000 ft"),
+        (-0.0, True, "0.0000 m"),
+        (0.00999765, False, "0.00999765 ft"),
+        (-0.00999765, True, "-0.00999765 m"),
+        (0.00999, False, "0.00999 ft"),
+        (0.1234, False, "0.1234 ft"),
+        (0.1234, True, "0.1234 m"),
+        (0.055, True, "0.0550 m"),
+        (0.0001, False, "0.0001 ft"),
+        (0.000123456, True, "0.000123456 m"),
+        (1e-5, False, "1e-05 ft"),
+        (-2.5e-6, True, "-2.5e-06 m"),
+        (1.234567, False, "1.23457 ft"),
+        (12.34567, True, "12.3457 m"),
+    ],
+)
+def test_format_wsel_precision_and_edge_cases(
+    value: float | None, is_metric: bool, expected: str
+) -> None:
+    formatted = format_wsel(value, is_metric)
+    assert formatted == expected
+    if value is not None and value == value and value != 0.0 and expected != "--":
+        assert not formatted.startswith("0.0000 ")
+        assert not formatted.startswith("-0.0000 ")
 
 
+@pytest.mark.gui
 @pytest.mark.parametrize(
     ("is_metric", "expected_min", "expected_step", "sample_value"),
     [
@@ -64,6 +97,7 @@ def test_wsel_spin_precision_range_step_and_roundtrip(
         reopened.close()
 
 
+@pytest.mark.gui
 def test_us_zero_wsel_threshold_roundtrip(qapp) -> None:
     dlg = AdvancedSettingsDialog(
         AdvancedRunSettings(max_wsel_error_warn=0.0, wsel_customized=True),
@@ -76,6 +110,7 @@ def test_us_zero_wsel_threshold_roundtrip(qapp) -> None:
         dlg.close()
 
 
+@pytest.mark.gui
 def test_non_round_wsel_threshold_preserved_in_panel_preferences_and_qa_dialog(
     qapp, tmp_path: Path
 ) -> None:

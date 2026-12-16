@@ -189,7 +189,7 @@ def test_plan_table_model_event_to_grid_updates_and_qa_units(qapp, tmp_path: Pat
     assert model.data(model.index(1, PlanTableModel.COL_ELAPSED)) == "02:05"
     qa_cell = str(model.data(model.index(1, PlanTableModel.COL_QA)))
     assert "Vol 1.42%" in qa_cell
-    assert "0.055 m" in qa_cell
+    assert "0.0550 m" in qa_cell
     assert "3 warn" in qa_cell
 
     # Skipped and failed transitions

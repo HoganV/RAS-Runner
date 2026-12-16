@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ras_parallel_runner.models import ExistingResultStatus, PlanDescriptor, PlanJob, PlanState
-from ras_parallel_runner.models.plan import metric_needs_review
+from ras_parallel_runner.models.plan import format_wsel_number, metric_needs_review
 
 DEFAULT_VOL_ERROR_PCT_WARN = 1.0
 DEFAULT_WSEL_ERROR_WARN_US = 0.10
@@ -81,11 +81,11 @@ def flow_component_tag(desc: PlanDescriptor) -> str:
 
 
 def format_wsel(value: float | None, is_metric: bool) -> str:
-    """Format a WSEL error value with native units."""
-    if value is None or not math.isfinite(value):
+    """Format a WSEL error value with native units and at least 4 fractional places."""
+    text = format_wsel_number(value)
+    if text == "--":
         return "--"
-    unit = wsel_unit_label(is_metric)
-    return f"{value:.3f} {unit}" if is_metric else f"{value:.2f} {unit}"
+    return f"{text} {wsel_unit_label(is_metric)}"
 
 
 def format_volume_error(value: float | None) -> str:

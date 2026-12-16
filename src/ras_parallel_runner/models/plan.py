@@ -36,6 +36,23 @@ def metric_needs_review(value: float | None, limit: float) -> bool:
     return value is not None and (not math.isfinite(value) or abs(value) > limit)
 
 
+def format_wsel_number(value: float | None) -> str:
+    """Format a numeric WSEL error value with at least 4 fractional places."""
+    if value is None or not math.isfinite(value):
+        return "--"
+    if value == 0.0:
+        return "0.0000"
+    if abs(value) >= 10.0:
+        return f"{value:.4f}"
+    text = f"{value:.6g}"
+    if "e" in text or "E" in text:
+        return text
+    whole, _dot, frac = text.partition(".")
+    if len(frac) < 4:
+        return f"{whole}.{frac.ljust(4, '0')}"
+    return text
+
+
 @dataclass
 class PlanQaMetrics:
     """Post-run HDF verification and hydraulic QA metrics for a plan."""

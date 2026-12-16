@@ -22,6 +22,7 @@ import psutil
 
 from ras_parallel_runner.engine import hardware
 from ras_parallel_runner.models import BatchConfig, OutputMode, PlanJob, PlanState
+from ras_parallel_runner.models.plan import format_wsel_number
 
 logger = logging.getLogger(__name__)
 
@@ -586,11 +587,7 @@ def _md_volume_error_pct(value: Any) -> str:
 
 
 def _md_wsel(value: Any) -> str:
-    parsed = _finite_float_or_none(value)
-    if parsed is None:
-        return "--"
-    cleaned = 0.0 if parsed == 0.0 else parsed
-    return f"{cleaned:.6g}"
+    return format_wsel_number(_finite_float_or_none(value))
 
 
 def export_markdown(manifest_path: Path, output_path: Path) -> None:
