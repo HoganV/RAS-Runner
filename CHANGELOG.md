@@ -4,6 +4,10 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+### Added
+
+- Switch between the plans shown in the table from **QA & Compute Details** while keeping the current tab open.
+
 ### Fixed
 
 - Log worker and plan filters now list choices in ascending alphanumeric order, with **All** first.

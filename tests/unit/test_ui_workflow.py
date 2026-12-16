@@ -7,10 +7,13 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QModelIndex, Qt, QTimer
+from PySide6.QtCore import QModelIndex, Qt, QThreadPool, QTimer
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QInputDialog, QLabel, QPushButton
 
+from ras_parallel_runner.engine.hdf_qa import _Runtime
+from ras_parallel_runner.engine.qa_details import QaDetails
 from ras_parallel_runner.engine.ras_discovery import RasInstallation
 from ras_parallel_runner.models import (
     AffinityMode,
@@ -283,6 +286,145 @@ def test_results_keep_run_thresholds_after_settings_change(
         assert "Limit ≤ 1.00%" in labels
         assert "Limit ≤ 0.1 ft" in labels
     finally:
+        win.close()
+
+
+def test_qa_plan_switch_uses_visible_table_order_and_updates_summary(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    win, _, prj, _ = _setup_window(qapp, tmp_path, "QaSummary")
+    monkeypatch.setattr(QDialog, "exec", QDialog.show)
+    opened_folders = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", opened_folders.append)
+    try:
+        _load_project(qapp, win, prj)
+        model = win.plan_model
+        output, failed = tmp_path / "output", tmp_path / "failed"
+        output.mkdir()
+        failed.mkdir()
+        diagnostic_hdf = failed / "QaSummary.p03.hdf"
+        diagnostic_hdf.touch()
+        model.set_thresholds(is_metric=False, max_vol_warn=1.0, max_wsel_warn=0.1)
+        model.prepare_for_run(["02"])
+        model.apply_finished_event(PlanFinishedEvent(
+            "02", PlanState.COMPLETED, PlanQaMetrics(
+                completion_verified=True, volume_error_pct=0.25,
+                output_hdf=output / "QaSummary.p02.hdf", compute_messages_tail=["Design log"],
+            ),
+        ))
+        model.set_thresholds(is_metric=False, max_vol_warn=2.0, max_wsel_warn=0.5)
+        model.prepare_for_run(["03"])
+        model.apply_finished_event(PlanFinishedEvent(
+            "03", PlanState.FAILED, PlanQaMetrics(
+                volume_error_pct=3.5, retained_worker_dir=failed,
+                output_hdf=diagnostic_hdf, compute_messages_tail=["Extreme log"],
+            ),
+        ))
+        win.plan_table.sortByColumn(PlanTableModel.COL_PLAN, Qt.SortOrder.DescendingOrder)
+        win.plan_filter_edit.setText("yr")
+        job = model.job_for_plan("02")
+        assert job is not None
+        dialog = win.open_qa_dialog(job)
+        combo = dialog.plan_combo
+        assert combo.count() == 3
+        assert all(tag in combo.itemText(i) for i, tag in enumerate(("p03", "p02", "p01")))
+        assert combo.currentIndex() == 1
+        assert "p02" in dialog.windowTitle()
+        assert dialog.messages_edit.toPlainText() == "Design log"
+        labels = {label.text() for label in dialog.findChildren(QLabel)}
+        assert {"Completed cleanly", "0.25%", "Limit ≤ 1.00%", "Limit ≤ 0.1 ft"} <= labels
+
+        dialog.tabs.setCurrentIndex(1)
+        dialog.resize(900, 700)
+        combo.setCurrentIndex(0)
+        qapp.processEvents()
+        assert dialog.isVisible()
+        assert combo.isVisible()
+        assert dialog.size().toTuple() == (900, 700)
+        assert dialog.tabs.tabText(dialog.tabs.currentIndex()) == "Full Details"
+        assert "p03" in dialog.windowTitle()
+        dialog.tabs.setCurrentIndex(0)
+        assert dialog.messages_edit.toPlainText() == "Extreme log"
+        labels = {label.text() for label in dialog.findChildren(QLabel) if label.isVisible()}
+        assert {
+            "Failed", "3.50%", "Limit ≤ 2.00%", "Limit ≤ 0.5 ft",
+            f"Diagnostic HDF: {diagnostic_hdf.name}",
+        } <= labels
+        folder_button = next(
+            button for button in dialog.findChildren(QPushButton)
+            if button.isVisible() and button.text() == "Open Folder"
+        )
+        folder_button.click()
+        assert [Path(url.toLocalFile()) for url in opened_folders] == [failed]
+        dialog.close()
+    finally:
+        win.close()
+
+
+def test_qa_plan_switch_discards_late_and_previously_loaded_details(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    win, _, prj, _ = _setup_window(qapp, tmp_path, "QaDetails")
+    started = threading.Event()
+    release = threading.Event()
+    loads = []
+
+    def load_details(hdf_path, *, plan_number, **_kwargs):
+        loads.append(plan_number)
+        if plan_number == "01":
+            started.set()
+            assert release.wait(5)
+        # Simulate a read that returns a result even after cancellation is requested.
+        return QaDetails(
+            f"Full log for p{plan_number}", hdf_path,
+            (("Error Percent", plan_number),), (), _Runtime(), (),
+        )
+
+    monkeypatch.setattr("ras_parallel_runner.ui.qa_dialog.load_qa_details", load_details)
+    monkeypatch.setattr(QDialog, "exec", lambda self: 0)
+    try:
+        _load_project(qapp, win, prj)
+        for number in ("01", "02"):
+            hdf = tmp_path / f"QaDetails.p{number}.hdf"
+            hdf.touch()
+            win.plan_model.apply_finished_event(PlanFinishedEvent(
+                number, PlanState.COMPLETED, PlanQaMetrics(output_hdf=hdf),
+            ))
+        job = win.plan_model.job_for_plan("01")
+        assert job is not None
+        dialog = win.open_qa_dialog(job)
+        combo = dialog.plan_combo
+        first = combo.currentIndex()
+        second = next(i for i in range(combo.count()) if "p02" in combo.itemText(i))
+        dialog.tabs.setCurrentIndex(1)
+        assert not loads
+        dialog.load_details_btn.click()
+        _wait_until(qapp, started.is_set)
+        combo.setCurrentIndex(second)
+        assert dialog.load_details_btn.isEnabled()
+        assert not dialog.cancel_details_btn.isEnabled()
+        ready_text = dialog.details_status.text()
+        release.set()
+        assert QThreadPool.globalInstance().waitForDone(5000)
+        qapp.processEvents()
+        assert dialog.details_status.text() == ready_text
+        assert dialog.full_messages_edit.toPlainText() == ""
+        assert loads == ["01"]
+
+        dialog.load_details_btn.click()
+        _wait_until(qapp, lambda: dialog.full_messages_edit.toPlainText() == "Full log for p02")
+        assert "QaDetails.p02.hdf" in dialog.log_source.text()
+        assert dialog.volume_table.item(0, 1).text() == "02"
+        combo.setCurrentIndex(first)
+        assert dialog.full_messages_edit.toPlainText() == ""
+        assert "QaDetails.p02.hdf" not in dialog.log_source.text()
+        assert dialog.volume_table.item(0, 1).text() == "Not loaded"
+        assert not dialog.copy_full_log_btn.isEnabled()
+        assert dialog.load_details_btn.text() == "Load Details"
+        assert loads == ["01", "02"]
+        dialog.close()
+    finally:
+        release.set()
         win.close()
 
 

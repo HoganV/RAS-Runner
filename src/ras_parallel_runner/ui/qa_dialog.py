@@ -1,7 +1,8 @@
-"""Detailed hydraulic QA and failure inspector dialog for a single HEC-RAS plan."""
+"""Detailed hydraulic QA and failure inspector for HEC-RAS plans."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from concurrent.futures import CancelledError
 from html import escape
 from pathlib import Path
@@ -11,6 +12,7 @@ from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QUrl, Sig
 from PySide6.QtGui import QDesktopServices, QFontMetrics, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QFrame,
     QGridLayout,
@@ -260,24 +262,102 @@ class PlanQaDialog(QDialog):
         max_vol_warn: float,
         max_wsel_warn: float,
         parent: QWidget | None = None,
+        visible_plans: Sequence[tuple[PlanJob, float, float]] = (),
     ) -> None:
         super().__init__(parent)
-        self._job = job
-        self._qa = job.qa
         self._is_metric = is_metric
         self._details_cancel: Event | None = None
-        self._full_log = ""
-        self._log_page = 0
-        desc = job.descriptor
-        qa = job.qa
-        t = TOKENS
+        self._plan_content: QWidget | None = None
+        self._plans = {entry[0].plan_number: entry for entry in visible_plans}
+        if job.plan_number not in self._plans:
+            # Direct callers can open a plan outside the table's current filter.
+            self._plans.clear()
+        self._plans[job.plan_number] = (job, max_vol_warn, max_wsel_warn)
 
-        self.setWindowTitle(f"Plan {desc.plan_tag} — QA & Compute Details")
         self.resize(780, 660)
         self.setMinimumSize(620, 520)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 16, 20, 16)
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(20, 16, 20, 16)
+        self._layout.setSpacing(10)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 2, 0, 0)
+
+        plan_label = QLabel("Plan", self)
+        self.plan_combo = QComboBox(self)
+        self.plan_combo.setAccessibleName("Plan")
+        self.plan_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.plan_combo.setMinimumContentsLength(16)
+        self.plan_combo.setMaximumWidth(420)
+        self.plan_combo.view().setTextElideMode(Qt.TextElideMode.ElideRight)
+        plan_label.setBuddy(self.plan_combo)
+        for plan, _, _ in self._plans.values():
+            desc = plan.descriptor
+            title = f"{desc.plan_tag} — {desc.plan_title or 'Untitled plan'}"
+            self.plan_combo.addItem(title, plan.plan_number)
+            self.plan_combo.setItemData(
+                self.plan_combo.count() - 1, f"<p>{escape(title)}</p>", Qt.ItemDataRole.ToolTipRole
+            )
+        self.plan_combo.setCurrentIndex(self.plan_combo.findData(job.plan_number))
+        self.plan_combo.setEnabled(len(self._plans) > 1)
+        self.plan_combo.currentIndexChanged.connect(self._show_selected_plan)
+        footer.addWidget(plan_label)
+        footer.addWidget(self.plan_combo, 1)
+        footer.addStretch(1)
+
+        close_btn = QPushButton("Close", self)
+        close_btn.setObjectName("secondary")
+        close_btn.setDefault(True)
+        close_btn.clicked.connect(self.accept)
+        footer.addWidget(close_btn)
+        self._layout.addLayout(footer)
+        self._show_selected_plan(self.plan_combo.currentIndex())
+
+    @Slot(int)
+    def _show_selected_plan(self, index: int) -> None:
+        if index < 0:
+            return
+        job, max_vol_warn, max_wsel_warn = self._plans[self.plan_combo.itemData(index)]
+        tab_index = details_index = 0
+        old_content = self._plan_content
+        if old_content is not None:
+            self._stop_details_load()
+            tab_index = self.tabs.currentIndex()
+            details_index = self._detail_views.currentIndex()
+            # Block old actions until Qt can dispose of the previous widget tree.
+            for widget in old_content.findChildren(QWidget):
+                widget.blockSignals(True)
+            self._layout.removeWidget(old_content)
+            old_content.hide()
+            old_content.setParent(None)
+            old_content.deleteLater()
+
+        self._job = job
+        self._qa = job.qa
+        self._full_log = ""
+        self._log_page = 0
+        self.setWindowTitle(f"Plan {job.descriptor.plan_tag} — QA & Compute Details")
+        self.plan_combo.setToolTip(self.plan_combo.itemData(index, Qt.ItemDataRole.ToolTipRole))
+
+        content = self._plan_content = QWidget(self)
+        self._build_plan_content(content, max_vol_warn, max_wsel_warn)
+        self.tabs.setCurrentIndex(tab_index)
+        self._detail_views.setCurrentIndex(details_index)
+        self._layout.insertWidget(0, content, 1)
+
+    def _build_plan_content(
+        self, content: QWidget, max_vol_warn: float, max_wsel_warn: float
+    ) -> None:
+        job = self._job
+        desc = job.descriptor
+        qa = self._qa
+        is_metric = self._is_metric
+        t = TOKENS
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
         # Header row: plan title + compact metadata + status pill
@@ -290,16 +370,16 @@ class PlanQaDialog(QDialog):
         title_col.setContentsMargins(0, 0, 0, 0)
         title_col.setSpacing(2)
 
-        self.title_label = QLabel(f"{desc.plan_tag} — {desc.plan_title or 'Untitled plan'}", self)
-        self.title_label.setObjectName("sectionTitle")
-        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.title_label.setWordWrap(True)
-        title_col.addWidget(self.title_label)
+        title_label = self.title_label = QLabel(self.plan_combo.currentText(), content)
+        title_label.setObjectName("sectionTitle")
+        title_label.setTextFormat(Qt.TextFormat.PlainText)
+        title_label.setWordWrap(True)
+        title_col.addWidget(title_label)
 
         # Reserve wrapped title space for Summary, where the content can scroll.
-        compact_title = _MiddleElidingLabel(self.title_label.text(), self)
+        compact_title = _MiddleElidingLabel(title_label.text(), content)
         compact_title.setObjectName("sectionTitle")
-        compact_title.setToolTip(f"<p>{escape(self.title_label.text())}</p>")
+        compact_title.setToolTip(f"<p>{escape(title_label.text())}</p>")
         compact_title.hide()
         title_col.addWidget(compact_title)
 
@@ -313,7 +393,7 @@ class PlanQaDialog(QDialog):
         meta_parts = [f"{geom_tag} / {flow_tag}", desc.flow_type_label, cores_lbl]
         if desc.short_id:
             meta_parts.insert(0, desc.short_id)
-        self.meta_label = QLabel(" · ".join(meta_parts), self)
+        self.meta_label = QLabel(" · ".join(meta_parts), content)
         self.meta_label.setObjectName("muted")
         self.meta_label.setTextFormat(Qt.TextFormat.PlainText)
         self.meta_label.setWordWrap(True)
@@ -321,7 +401,7 @@ class PlanQaDialog(QDialog):
 
         header_row.addLayout(title_col, 1)
 
-        pill = QFrame(self)
+        pill = QFrame(content)
         pill.setObjectName("qaStatusPill")
         pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         pill.setStyleSheet(
@@ -349,7 +429,7 @@ class PlanQaDialog(QDialog):
 
         layout.addLayout(header_row)
 
-        self.tabs = QTabWidget(self)
+        self.tabs = QTabWidget(content)
         summary_scroll = QScrollArea(self.tabs)
         summary_scroll.setWidgetResizable(True)
         summary_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -364,8 +444,8 @@ class PlanQaDialog(QDialog):
         layout.addWidget(self.tabs, 1)
 
         def update_heading(index: int) -> None:
-            is_summary = self.tabs.widget(index) is summary_scroll
-            self.title_label.setVisible(is_summary)
+            is_summary = index == 0
+            title_label.setVisible(is_summary)
             compact_title.setVisible(not is_summary)
 
         self.tabs.currentChanged.connect(update_heading)
@@ -464,7 +544,7 @@ class PlanQaDialog(QDialog):
             ),
         ]
         for col, (label, value, hint, color) in enumerate(qa_items):
-            cell = self._build_metric_cell(label, value, hint, color)
+            cell = self._build_metric_cell(metrics_card, label, value, hint, color)
             if label == "MAX WSEL ERROR":
                 self._wsel_metric_cell = cell
                 self.cell_max_wsel_label = QLabel("", cell)
@@ -525,10 +605,11 @@ class PlanQaDialog(QDialog):
         hdf_role, hdf_path = _resolve_hdf_display(job)
         self._hdf_path = hdf_path
         files_layout.addWidget(
-            self._build_path_row(hdf_role, hdf_path, "Open Folder", is_file_hint=True)
+            self._build_path_row(files_card, hdf_role, hdf_path, "Open Folder", is_file_hint=True)
         )
         files_layout.addWidget(
             self._build_path_row(
+                files_card,
                 "Retained Worker",
                 qa.retained_worker_dir,
                 "Open Workspace",
@@ -592,18 +673,6 @@ class PlanQaDialog(QDialog):
         summary_layout.addWidget(self.messages_edit, 1)
         self._build_details_tab()
 
-        # Footer action row
-        footer = QHBoxLayout()
-        footer.setContentsMargins(0, 2, 0, 0)
-        footer.addStretch(1)
-
-        close_btn = QPushButton("Close", self)
-        close_btn.setObjectName("secondary")
-        close_btn.setDefault(True)
-        close_btn.clicked.connect(self.accept)
-        footer.addWidget(close_btn)
-        layout.addLayout(footer)
-
     def _build_details_tab(self) -> None:
         page = QWidget(self.tabs)
         self.tabs.addTab(page, "Full Details")
@@ -648,7 +717,7 @@ class PlanQaDialog(QDialog):
         status_scroll.setWidget(self.details_status)
         layout.addWidget(status_scroll)
 
-        detail_views = QTabWidget(page)
+        detail_views = self._detail_views = QTabWidget(page)
         layout.addWidget(detail_views, 1)
         log_page = QWidget(detail_views)
         detail_views.addTab(log_page, "Compute Log")
@@ -761,6 +830,12 @@ class PlanQaDialog(QDialog):
         self._cancel_details()
         super().done(result)
 
+    def _stop_details_load(self) -> None:
+        if (cancel := self._details_cancel) is not None:
+            cancel.set()
+            self.destroyed.disconnect(cancel.set)
+            self._details_cancel = None
+
     @Slot(object, object, str)
     def _details_loaded(self, cancel: Event, details: QaDetails | None, error: str) -> None:
         if cancel is not self._details_cancel:
@@ -834,12 +909,13 @@ class PlanQaDialog(QDialog):
 
     def _build_metric_cell(
         self,
+        parent: QWidget,
         eyebrow: str,
         value: str,
         hint: str,
         value_color: str,
     ) -> QWidget:
-        cell = QWidget(self)
+        cell = QWidget(parent)
         vbox = QVBoxLayout(cell)
         vbox.setContentsMargins(0, 0, 0, 0)
         vbox.setSpacing(2)
@@ -864,6 +940,7 @@ class PlanQaDialog(QDialog):
 
     def _build_path_row(
         self,
+        parent: QWidget,
         role_label: str,
         path: Path | None,
         button_label: str,
@@ -871,7 +948,7 @@ class PlanQaDialog(QDialog):
         is_file_hint: bool,
     ) -> QWidget:
         t = TOKENS
-        row_widget = QWidget(self)
+        row_widget = QWidget(parent)
         row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(10)

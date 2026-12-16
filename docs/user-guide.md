@@ -168,9 +168,14 @@ retire when their current jobs finish. **Stop after current** drains active
 plans. **Cancel all now** terminates local worker trees. An already-started
 publication finishes. Closing the window during execution requires a choice.
 
-Double-click a result, open **Full Details**, and click **Load Details** for
-compute messages, runtime breakdown and available hydraulic diagnostics. QA
-displays the plan-level WSEL error with extra decimal places, and when available
+Double-click a plan to open **QA & Compute Details**. Use the **Plan** selector
+at the bottom to switch between the plans shown in the table, in table order,
+without closing the dialog or changing tabs. In **Full Details**, click
+**Load Details** for the selected plan's compute messages, runtime breakdown
+and available hydraulic diagnostics. Switching plans leaves these details
+unloaded until you request them.
+
+QA displays the plan-level WSEL error with extra decimal places, and when available
 **Runtime & Diagnostics** shows a separately labeled 2D cell max WSEL error with
 its 2D flow area, cell ID and timestamp (HEC-RAS plan summary can report zero
 while a 2D cell max error is nonzero). This separate cell diagnostic is

@@ -1648,6 +1648,14 @@ class MainWindow(QMainWindow):
 
     def open_qa_dialog(self, job: PlanJob) -> PlanQaDialog:
         """Open the modal QA & failure details dialog for a plan."""
+        visible_plans: list[tuple[PlanJob, float, float]] = []
+        for row in range(self.plan_proxy.rowCount()):
+            source = self.plan_proxy.mapToSource(self.plan_proxy.index(row, 0))
+            visible_job = self.plan_model.job_at(source.row())
+            if visible_job is not None:
+                visible_plans.append(
+                    (visible_job, *self.plan_model.qa_thresholds_for(visible_job.plan_number))
+                )
         max_vol, max_wsel = self.plan_model.qa_thresholds_for(job.plan_number)
         is_metric = self._snapshot.is_metric if self._snapshot is not None else False
         dialog = PlanQaDialog(
@@ -1656,6 +1664,7 @@ class MainWindow(QMainWindow):
             max_vol_warn=max_vol,
             max_wsel_warn=max_wsel,
             parent=self,
+            visible_plans=visible_plans,
         )
         dialog.exec()
         return dialog
