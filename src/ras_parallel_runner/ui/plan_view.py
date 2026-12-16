@@ -54,6 +54,7 @@ from PySide6.QtWidgets import (
 )
 
 from ras_parallel_runner.models import ExistingResultStatus, PlanJob, PlanState
+from ras_parallel_runner.ui.engine_adapter import PAUSE_STAGES, PAUSED_STAGE, RESUMING_STAGE
 from ras_parallel_runner.ui.formatting import (
     format_duration,
     is_active_state,
@@ -746,6 +747,10 @@ class _PlanCellDelegate(QStyledItemDelegate):
         if job is not None:
             fg, dot_color, hollow, halo_color, weight = _state_visuals(job.state)
             main_label = state_display_label(job.state)
+            if job.state is PlanState.RUNNING and job.stage in {PAUSED_STAGE, RESUMING_STAGE}:
+                main_label = job.stage
+                if job.stage == PAUSED_STAGE:
+                    fg, dot_color, halo_color = _WARN_FG, _WARN_DOT, None
             worker_suffix = (
                 f" · W{job.worker_id}"
                 if job.worker_id is not None and is_active_state(job.state)
@@ -959,7 +964,11 @@ class _ProgressDelegate(QStyledItemDelegate):
                     cell = QRect(x, table.rowViewportPosition(row), width, table.rowHeight(row))
                     y = cell.bottom() + 1
                     payload = index.data(PROGRESS_DATA_ROLE)
-                    if isinstance(payload, dict) and payload.get("percent") is None:
+                    if (
+                        isinstance(payload, dict)
+                        and payload.get("percent") is None
+                        and payload.get("stage") not in PAUSE_STAGES
+                    ):
                         state = _coerce_plan_state(payload.get("state"))
                         if state is not None and is_active_state(state):
                             dirty += cell.intersected(bounds)
@@ -1003,7 +1012,19 @@ class _ProgressDelegate(QStyledItemDelegate):
             else ""
         )
 
-        if state is not None and is_active_state(state) and percent is None:
+        if state is PlanState.RUNNING and stage_text in PAUSE_STAGES:
+            clamped = max(0.0, min(100.0, float(percent or 0.0)))
+            self._paint_bar_layout(
+                painter,
+                option.rect,
+                left_text=stage_text,
+                right_text="" if percent is None else f"{int(round(clamped))}%",
+                left_color=_WARN_FG,
+                left_font=self._font_medium,
+                fill_fraction=clamped / 100.0,
+                fill_color=_WARN_DOT,
+            )
+        elif state is not None and is_active_state(state) and percent is None:
             label = stage_text or f"{state_display_label(state)}..."
             if state == PlanState.PREPROCESSING and stage_text in {"", "GeomPre"}:
                 label = "Geometry Preprocessor"

@@ -19,6 +19,10 @@ from ras_parallel_runner.engine import (
 )
 from ras_parallel_runner.models import BatchConfig, PlanDescriptor
 
+PAUSED_STAGE = "Paused"
+RESUMING_STAGE = "Resuming"
+PAUSE_STAGES = frozenset({PAUSED_STAGE, RESUMING_STAGE, "Pause unconfirmed", "Resume unconfirmed"})
+
 
 @runtime_checkable
 class ProjectSnapshotLike(Protocol):
@@ -45,6 +49,8 @@ class HardwareInfoLike(Protocol):
 @runtime_checkable
 class SchedulerLike(Protocol):
     def run(self) -> None: ...
+    def pause_all(self) -> bool: ...
+    def resume_all(self) -> bool: ...
     def stop_after_current(self) -> None: ...
     def cancel_all(self) -> None: ...
     def cancel_plan(self, plan_number: str) -> bool: ...

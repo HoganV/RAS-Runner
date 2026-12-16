@@ -250,6 +250,7 @@ class BatchScheduler:
 
         self._stop_event = threading.Event()
         self._cancel_event = threading.Event()
+        self._pause_event = threading.Event()
         self._stop_logged = False
         self._cancel_logged = False
         self._started = False
@@ -326,7 +327,33 @@ class BatchScheduler:
             if self._stop_event.is_set() or not 1 <= limit < self._worker_limit:
                 return False
             self._worker_limit = limit
+            self._lock.notify_all()
         self._log("INFO", f"Worker limit reduced to {limit}. Active plans will finish.")
+        return True
+
+    def pause_all(self) -> bool:
+        """Request a local batch pause; return whether the request changed."""
+        return self._set_pause_requested(True)
+
+    def resume_all(self) -> bool:
+        """Clear a local batch pause request; return whether the request changed."""
+        return self._set_pause_requested(False)
+
+    def _set_pause_requested(self, paused: bool) -> bool:
+        with self._lock:
+            if (
+                self._config.remote_profile is not None
+                or self._stop_event.is_set()
+                or self._batch_finished_emitted
+                or self._pause_event.is_set() == paused
+            ):
+                return False
+            if paused:
+                self._pause_event.set()
+            else:
+                self._pause_event.clear()
+            self._lock.notify_all()
+        self._log("INFO", "Batch pause requested." if paused else "Batch resume requested.")
         return True
 
     def stop_after_current(self) -> None:
@@ -334,6 +361,8 @@ class BatchScheduler:
         with self._lock:
             self._stop_event.set()
             self._preprocess_cancel.set()
+            self._pause_event.clear()
+            self._lock.notify_all()
             should_log = not self._stop_logged
             self._stop_logged = True
         if should_log:
@@ -350,6 +379,8 @@ class BatchScheduler:
             self._preprocess_cancel.set()
             for cancel_ev in self._active_cancels.values():
                 cancel_ev.set()
+            self._pause_event.clear()
+            self._lock.notify_all()
             should_log = not self._cancel_logged
             self._cancel_logged = True
         if should_log:
@@ -362,6 +393,7 @@ class BatchScheduler:
             active_event = self._active_cancels.get(plan_number)
             if active_event is not None:
                 active_event.set()
+                self._lock.notify_all()
             else:
                 for idx, job in enumerate(self._queue):
                     if job.plan_number == plan_number:
@@ -373,6 +405,7 @@ class BatchScheduler:
                             self._preprocess_cancel.set()
                         if job is self._geometry_display_job:
                             self._transfer_geometry_display(job)
+                        self._lock.notify_all()
                         break
 
         if active_event is not None:
@@ -756,9 +789,13 @@ class BatchScheduler:
         for label, group in groups.items():
             numbers = {p.plan_number for p in group}
             with self._lock:
+                while True:
+                    members = [job for job in self._queue if job.plan_number in numbers]
+                    if len(members) < 2 or not self._pause_event.is_set():
+                        break
+                    self._lock.wait()
                 if self._stop_event.is_set():
                     break
-                members = [job for job in self._queue if job.plan_number in numbers]
                 if len(members) < 2:
                     continue
                 self._preprocessing = {job.plan_number for job in members}
@@ -873,6 +910,12 @@ class BatchScheduler:
         retired = False
         while True:
             with self._lock:
+                self._lock.wait_for(
+                    lambda: self._pool_size > self._worker_limit
+                    or self._stop_event.is_set()
+                    or not self._queue
+                    or not self._pause_event.is_set()
+                )
                 # Retire the *next idle* slot, regardless of its ID. A fast slot
                 # must not take more work while slower slots still exceed the cap.
                 if self._pool_size > self._worker_limit:
@@ -914,6 +957,8 @@ class BatchScheduler:
         plan_number = job.plan_number
 
         for attempt in range(self._max_retries + 1):
+            if attempt > 0:
+                self._wait_for_resume(plan_cancel)
             t0 = time.monotonic()
             if plan_cancel.is_set() or (attempt > 0 and self._stop_event.is_set()):
                 self._finalize_job(
@@ -1012,7 +1057,7 @@ class BatchScheduler:
             raise _AttemptFailure(f"Staging failed: {exc}", stage="Staging") from exc
         staged_box.append(staged_prj)
 
-        if plan_cancel.is_set():
+        if not self._wait_for_resume(plan_cancel):
             self._cancel_active_job(job, workspace, worker_id, t0, "Cancelled after staging")
             return
 
@@ -1029,6 +1074,13 @@ class BatchScheduler:
         )
         try:
             runner = self._get_runner()
+        except Exception as exc:
+            raise _AttemptFailure(f"Execution failed: {exc}", stage="Execution") from exc
+        # Status callbacks and runner creation can take time after the staging gate.
+        if not self._wait_for_resume(plan_cancel):
+            self._cancel_active_job(job, workspace, worker_id, t0, "Cancelled after staging")
+            return
+        try:
             runner.run(
                 effective_config,
                 plan,
@@ -1182,7 +1234,13 @@ class BatchScheduler:
         if self._config.remote_profile is not None:
             return _lazy("remote", "RemotePlanRunner")()
         factory = _lazy("runner", "PlanRunner")
-        return factory()
+        return factory(pause_event=self._pause_event)
+
+    def _wait_for_resume(self, plan_cancel: threading.Event) -> bool:
+        """Block assigned work at a pause boundary unless its own cancel is set."""
+        with self._lock:
+            self._lock.wait_for(lambda: plan_cancel.is_set() or not self._pause_event.is_set())
+            return not plan_cancel.is_set()
 
     def _make_runner_emitter(self, job: PlanJob) -> Callable[[object], None]:
         def _forward(event: object) -> None:
@@ -1426,6 +1484,7 @@ class BatchScheduler:
             if self._batch_finished_emitted:
                 return event
             self._batch_finished_emitted = True
+            self._pause_event.clear()
         self._safe_emit(event)
         return event
 

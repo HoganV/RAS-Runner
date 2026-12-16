@@ -146,6 +146,21 @@ solver.
 
 ## Monitor, inspect and retry
 
+**Pause all** holds the queue so no new plans start. For local Windows HEC-RAS
+7.0 runs, the Runner requests native **Pause** only when it can match the
+Computations dialog to a solver it owns. Monitor shows **Paused** for each
+worker only after its dialog confirms the pause. A pending request or an
+unsupported worker may still be running while the queue is held. In-flight
+shared geometry preprocessing, verification and publication may finish.
+
+**Resume all** releases the queue and requests native **Resume** for pauses
+initiated by the Runner. The controls in HEC-RAS itself still work manually;
+the Runner does not take ownership of manual pauses. Batch pause is disabled
+for remote runs. Confirmed pause time does not count toward a plan’s maximum
+runtime, but wall-clock elapsed time keeps running. **Stop after current**
+keeps the queue closed and resumes Runner-paused solvers so active plans can
+finish. **Cancel all now** remains available while paused.
+
 During geometry preprocessing, the batch bar, worker bars and active plan rows
 show a moving busy indicator when the preprocessor does not report a reliable
 percentage. Any preprocessing percentage applies only to that stage. The batch
@@ -153,7 +168,7 @@ count continues to track finished plans.
 
 Once hydraulic computation starts, live worker progress follows reported solver
 time steps from computed `.bco` records (never header metadata) or, when available
-(such as HEC-RAS 7.0 2D runs), readings from the PID-scoped, read-only native
+(such as HEC-RAS 7.0 2D runs), readings from the PID-scoped native
 HEC-RAS Computations dialog. Updates can pause between reported steps, and
 steady-flow progress is indeterminate. Each plan’s ETA is an estimate.
 

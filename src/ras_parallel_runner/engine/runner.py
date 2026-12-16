@@ -12,16 +12,21 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from multiprocessing.connection import wait
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import psutil
 
 from ras_parallel_runner.engine import hardware
 from ras_parallel_runner.engine._win_job import WindowsJobObject
-from ras_parallel_runner.engine._worker_proc import WorkerRequest, worker_main
+from ras_parallel_runner.engine._worker_proc import (
+    WorkerRequest,
+    _extract_trusted_launch_identity,
+    worker_main,
+)
 from ras_parallel_runner.engine.progress_parser import (
     _GENERIC_INITIAL_STAGES,
     DEFAULT_BCO_POLL_MAX_BYTES,
@@ -38,7 +43,12 @@ from ras_parallel_runner.models.events import (
 )
 from ras_parallel_runner.models.plan import PlanDescriptor
 
+if TYPE_CHECKING:
+    from ras_parallel_runner.engine._windows_pause import SolverPause
+
 _PROGRESS_INTERVAL_SECONDS = 0.5
+_PAUSE_POLL_INTERVAL_SECONDS = 0.2
+_PAUSE_CONFIRMATION_TIMEOUT_SECONDS = 4.0
 
 
 def _now_timestamp() -> str:
@@ -120,6 +130,128 @@ def _validate_staged_not_source(
             )
 
 
+class _PlanPause:
+    """Track one worker's native pause request, display state, and active clock."""
+
+    def __init__(
+        self,
+        event: threading.Event | None,
+        plan_tag: str,
+        emit_log: Callable[[str, str], None],
+    ) -> None:
+        self.stage: str | None = None
+        self._event = event
+        self._plan_tag = plan_tag
+        self._emit_log = emit_log
+        self._launcher: tuple[int, float] | None = None
+        self._controller: SolverPause | None = None
+        self._control_available = True
+        self._next_poll = 0.0
+        self._requested = False
+        self._unconfirmed_since: float | None = None
+        self._warned = False
+        self._last_confirmed_paused = False
+        self._pause_started: float | None = None
+        self._paused_seconds = 0.0
+
+    def start(self, now: float) -> None:
+        self._next_poll = now + _PAUSE_POLL_INTERVAL_SECONDS
+
+    def accept_launcher(self, msg: dict[str, Any], worker_pid: int | None) -> None:
+        if self._event is not None and self._launcher is None:
+            identity = _extract_trusted_launch_identity(msg)
+            if identity is not None and identity[0] != worker_pid:
+                self._launcher = identity
+
+    def limit_wait(self, wait_seconds: float, now: float) -> float:
+        if self._event is None:
+            return wait_seconds
+        return min(wait_seconds, max(0.0, self._next_poll - now))
+
+    def poll_due(self, now: float) -> bool:
+        return self._event is not None and now >= self._next_poll
+
+    @property
+    def clock_running(self) -> bool:
+        return self._pause_started is None
+
+    def active_now(self) -> float:
+        now = time.monotonic() if self._pause_started is None else self._pause_started
+        return now - self._paused_seconds
+
+    def _set_clock_paused(self, paused: bool, now: float) -> None:
+        if paused:
+            if self._pause_started is None:
+                self._pause_started = now
+        elif self._pause_started is not None:
+            self._paused_seconds += now - self._pause_started
+            self._pause_started = None
+
+    def finish(self) -> None:
+        self._event = None
+        self.stage = None
+        self._set_clock_paused(False, time.monotonic())
+
+    def _native_state(self, job: WindowsJobObject, requested: bool) -> bool | None:
+        if requested and self._launcher is not None and self._controller is None:
+            if self._control_available:
+                try:
+                    # Load native bindings only on the supervisor thread.
+                    from ras_parallel_runner.engine._windows_pause import SolverPause
+
+                    self._controller = SolverPause(*self._launcher, job.contains_pid)
+                except (ImportError, OSError):
+                    self._control_available = False
+        if self._controller is None:
+            return None if requested else False
+        try:
+            # Keep polling after the event clears to reconcile any late Pause click.
+            return self._controller.update(requested)
+        except OSError:
+            return None
+
+    def poll(self, job: WindowsJobObject, now: float) -> None:
+        if self._event is None:
+            return
+        self._next_poll = now + _PAUSE_POLL_INTERVAL_SECONDS
+        requested = self._event.is_set()
+        if requested != self._requested:
+            self._requested = requested
+            self._unconfirmed_since = None
+            self._warned = False
+            self.stage = None
+
+        confirmed = self._native_state(job, requested)
+        now = time.monotonic()
+        self._set_clock_paused(confirmed is True, now)
+        if confirmed is not None and confirmed != self._last_confirmed_paused:
+            self._last_confirmed_paused = confirmed
+            transition = "Paused" if confirmed else "Resumed"
+            self._emit_log("INFO", f"{self._plan_tag}: {transition} (native solver confirmed).")
+
+        if confirmed is requested:
+            self._unconfirmed_since = None
+            self.stage = "Paused" if requested else None
+            return
+
+        if requested and self.stage == "Paused":
+            self.stage = "Pause unconfirmed"
+        elif not requested and self.stage is None:
+            self.stage = "Resuming"
+        if self._unconfirmed_since is None:
+            self._unconfirmed_since = now
+        elif now - self._unconfirmed_since >= _PAUSE_CONFIRMATION_TIMEOUT_SECONDS:
+            self.stage = "Pause unconfirmed" if requested else "Resume unconfirmed"
+            if not self._warned:
+                self._warned = True
+                reason = (
+                    "trusted launcher identity unavailable"
+                    if self._launcher is None
+                    else "native solver control unavailable or did not acknowledge the request"
+                )
+                self._emit_log("WARNING", f"{self._plan_tag}: {self.stage}; {reason}.")
+
+
 class PlanRunner:
     """Executes a single HEC-RAS plan inside an isolated Windows worker process.
 
@@ -131,7 +263,8 @@ class PlanRunner:
     cancellation or timeout terminates *only* the owned process tree.
 
     Instances are safe to call concurrently from multiple scheduler threads or
-    instantiate fresh per plan call.
+    instantiate fresh per plan call. When supplied, ``pause_event`` is a shared
+    batch request; each supervisor independently confirms its own solver state.
     """
 
     def __init__(
@@ -143,6 +276,7 @@ class PlanRunner:
         poll_bco: bool = True,
         teardown_grace_seconds: float = 5.0,
         worker_target: Callable[..., None] | None = None,
+        pause_event: threading.Event | None = None,
     ) -> None:
         if poll_interval_seconds <= 0:
             raise ValueError("poll_interval_seconds must be > 0")
@@ -158,6 +292,7 @@ class PlanRunner:
         self._poll_bco = poll_bco
         self._teardown_grace = teardown_grace_seconds
         self._worker_target: Callable[..., None] = worker_target or worker_main
+        self._pause_event = pause_event
 
     def run(
         self,
@@ -240,10 +375,15 @@ class PlanRunner:
             staged_prj.parent / f"{staged_prj.stem}.bco{plan_number}" if self._poll_bco else None
         )
 
+        native_local_worker = sys.platform == "win32" and self._worker_target is worker_main
+        pause_event = self._pause_event if native_local_worker else None
+        pause = _PlanPause(pause_event, plan_tag, emit_log)
+
         parser = ProgressParser(
             is_steady=plan.is_steady,
             plan_file=staged_plan_file if staged_plan_file.is_file() else None,
             initial_stage="Preparing",
+            clock=pause.active_now,
         )
 
         last_progress_key: tuple[str, int | None, str] | None = None
@@ -270,8 +410,16 @@ class PlanRunner:
             # The parser's startup zero is a default, before any work can be measured.
             if percent == 0.0 and snap.stage in _GENERIC_INITIAL_STAGES:
                 percent = None
+            if pause.stage is not None:
+                snap = replace(snap, stage=pause.stage, eta_seconds=None)
             rounded_pct = None if percent is None else int(round(percent * 2.0))
-            key = (snap.stage, rounded_pct, snap.sim_time)
+            # Freeze the displayed snapshot while confirmed paused. Keep feeding the
+            # parser so any queued samples are ready to show when the solver resumes.
+            key = (
+                ("Paused", None, "")
+                if snap.stage == "Paused"
+                else (snap.stage, rounded_pct, snap.sim_time)
+            )
             if key == last_progress_key:
                 return
             now = time.monotonic()
@@ -313,7 +461,7 @@ class PlanRunner:
 
         ctx = multiprocessing.get_context("spawn")
         cancel_reader = cancel_writer = None
-        if sys.platform == "win32" and self._worker_target is worker_main:
+        if native_local_worker:
             cancel_reader, cancel_writer = ctx.Pipe(duplex=False)
         request = WorkerRequest(
             plan_number=plan_number,
@@ -324,7 +472,8 @@ class PlanRunner:
             num_cores=config.num_cores,
             clear_geompre=config.clear_geompre,
             force_geompre=config.force_geompre,
-            max_runtime_seconds=config.max_runtime_seconds,
+            # Only this supervised pause-enabled path uses active runtime.
+            max_runtime_seconds=None if pause_event is not None else config.max_runtime_seconds,
             disable_omp_affinity=config.disable_omp_affinity,
             worker_id=worker_id,
             cancel_reader=cancel_reader,
@@ -347,9 +496,13 @@ class PlanRunner:
 
             if kind == "stage":
                 stage_name = str(msg.get("stage", "")).strip()
+                if stage_name == "Verifying":
+                    pause.finish()
                 if stage_name:
                     snap = parser.set_stage(stage_name)
                     maybe_emit_progress(snap)
+            elif kind == "launcher":
+                pause.accept_launcher(msg, proc.pid)
             elif kind == "bco_msg":
                 line = str(msg.get("text", "")).strip()
                 if line:
@@ -368,8 +521,10 @@ class PlanRunner:
                 pass
             elif kind == "result":
                 worker_result = msg
+                pause.finish()
             elif kind == "exception":
                 worker_exception = msg
+                pause.finish()
 
         def drain_queue(*, initial_wait: float = 0.0) -> bool:
             """Drain one bounded burst, returning True if there may be more."""
@@ -461,6 +616,7 @@ class PlanRunner:
                 start_gate.set()
                 last_bco_poll = run_started_at
                 bco_catchup = False
+                pause.start(run_started_at)
 
                 while True:
                     # Drain IPC messages; block briefly on the first get so we stay
@@ -473,10 +629,10 @@ class PlanRunner:
                         if bco_catchup
                         else self._poll_interval
                     )
-                    if config.max_runtime_seconds is not None:
-                        remaining = config.max_runtime_seconds - (
-                            time.monotonic() - run_started_at
-                        )
+                    wait_seconds = pause.limit_wait(wait_seconds, time.monotonic())
+                    if config.max_runtime_seconds is not None and pause.clock_running:
+                        active_elapsed = pause.active_now() - run_started_at
+                        remaining = config.max_runtime_seconds - active_elapsed
                         wait_seconds = min(wait_seconds, max(0.0, remaining))
                     # Wait on the sentinel instead of reaping the group leader.
                     # If it has exited, the feeder has finished flushing the queue.
@@ -504,7 +660,7 @@ class PlanRunner:
                     # A late result in the same IPC burst cannot undo a timeout.
                     if (
                         config.max_runtime_seconds is not None
-                        and now - run_started_at >= config.max_runtime_seconds
+                        and pause.active_now() - run_started_at >= config.max_runtime_seconds
                     ):
                         terminate_owned_tree(job)
                         maybe_emit_progress(parser.snapshot, force=True)
@@ -516,6 +672,12 @@ class PlanRunner:
                         )
                         emit_log("ERROR", msg)
                         raise RuntimeError(msg)
+                    if (
+                        pause.poll_due(now)
+                        and not cancel.is_set()
+                        and not wait([proc.sentinel], timeout=0)
+                    ):
+                        pause.poll(job, now)
                     if staged_bco_file is not None and (
                         bco_catchup or now - last_bco_poll >= self._bco_poll_interval
                     ):
@@ -555,6 +717,8 @@ class PlanRunner:
 
                     if exited and not more:
                         break
+
+                pause.finish()
 
                 # Bounded wait for graceful worker exit so a hung teardown after
                 # sending a terminal message can never hang the scheduler.

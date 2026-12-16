@@ -747,6 +747,151 @@ def test_smart_skip_restats_audited_inputs_and_rejects_deleted_or_changed_inputs
 # ---------------------------------------------------------------------------
 
 
+def observe_pause_wait(
+    sched: BatchScheduler,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    thread_name: str = "ras-worker-01",
+) -> threading.Event:
+    """Signal when the chosen scheduler thread reaches a condition wait."""
+    waiting = threading.Event()
+    original_wait = sched._lock.wait
+
+    def wait(timeout: float | None = None) -> bool:
+        if threading.current_thread().name == thread_name:
+            waiting.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(sched._lock, "wait", wait)
+    return waiting
+
+
+@pytest.mark.parametrize("cancel_queued", [False, True])
+def test_pause_before_run_holds_queued_assignment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_queued: bool
+) -> None:
+    from ras_parallel_runner.engine import runner
+
+    plans = ["01"]
+    prj, exe, desc = make_project(tmp_path, plans)
+    events = EventCollector()
+    fake_runner = FakeRunner()
+    signals: list[threading.Event] = []
+
+    def local_runner(*, pause_event: threading.Event) -> FakeRunner:
+        signals.append(pause_event)
+        return fake_runner
+
+    monkeypatch.setattr(runner, "PlanRunner", local_runner)
+    sched = BatchScheduler(
+        make_config(prj, exe, plans),
+        desc,
+        events,
+        tcu_checker=ok_tcu,
+        workspace_factory=FakeWorkspace,
+        hdf_inspector=make_inspector(),
+        qa_classifier=classify_qa,
+        manifest_factory=FakeManifestWriter,
+    )
+    waiting = observe_pause_wait(sched, monkeypatch)
+    assert sched.pause_all()
+    assert not sched.pause_all()
+    thread = threading.Thread(target=sched.run, daemon=True)
+    thread.start()
+    try:
+        assert waiting.wait(5)
+        assert sched.jobs[0].state is PlanState.QUEUED
+        assert sched.jobs[0].worker_id is None
+        assert signals == []
+        if cancel_queued:
+            assert sched.cancel_plan("01")
+        else:
+            assert sched.resume_all()
+            assert not sched.resume_all()
+        thread.join(5)
+        assert not thread.is_alive()
+    finally:
+        if thread.is_alive():
+            sched.cancel_all()
+            thread.join(5)
+
+    assert signals == ([] if cancel_queued else [sched._pause_event])
+    state = PlanState.CANCELLED if cancel_queued else PlanState.COMPLETED
+    assert_all_finalized_once(events, events.events[-1], plans, state)
+    requests = [e.text for e in events.of_type(LogEvent) if "Batch " in e.text]
+    assert requests == (
+        ["Batch pause requested."]
+        if cancel_queued
+        else ["Batch pause requested.", "Batch resume requested."]
+    )
+    assert not sched.pause_all()
+    assert not sched.resume_all()
+
+
+@pytest.mark.parametrize("action", ["resume", "cancel_plan", "cancel_all", "stop"])
+def test_pause_during_staging_holds_launch_until_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    plans = ["01", "02"]
+    prj, exe, desc = make_project(tmp_path, plans)
+    call_log: list[tuple[str, str]] = []
+    runner = FakeRunner()
+
+    class PauseAfterStage(FakeWorkspace):
+        def stage(self, worker_id: int, plan: PlanDescriptor) -> Path:
+            staged_prj = super().stage(worker_id, plan)
+            if plan.plan_number == "01":
+                assert sched.pause_all()
+            return staged_prj
+
+    sched, events = make_scheduler(
+        make_config(prj, exe, plans, max_workers=1),
+        desc,
+        workspace_factory=lambda config: PauseAfterStage(config, call_log=call_log),
+        runner=runner,
+    )
+    waiting = observe_pause_wait(sched, monkeypatch)
+    thread = threading.Thread(target=sched.run, daemon=True)
+    thread.start()
+    try:
+        assert waiting.wait(5)
+        assert [job.state for job in sched.jobs] == [PlanState.STAGING, PlanState.QUEUED]
+        assert runner.started_order == []
+        if action == "cancel_plan":
+            assert sched.cancel_plan("01")
+            assert sched.cancel_plan("02")
+        elif action == "cancel_all":
+            sched.cancel_all()
+        elif action == "stop":
+            sched.stop_after_current()
+        else:
+            assert sched.resume_all()
+        thread.join(5)
+        assert not thread.is_alive()
+    finally:
+        if thread.is_alive():
+            sched.cancel_all()
+            thread.join(5)
+
+    expected_launches = {"resume": plans, "stop": ["01"]}
+    assert runner.started_order == expected_launches.get(action, [])
+    assert ("cleanup", "w1") in call_log
+    assert_all_finalized_once(events, events.events[-1], plans)
+    assert [job.state for job in sched.jobs] == [
+        PlanState.COMPLETED if number in runner.started_order else PlanState.CANCELLED
+        for number in plans
+    ]
+
+
+def test_remote_batch_rejects_pause_requests(tmp_path: Path) -> None:
+    prj, exe, desc = make_project(tmp_path, ["01"])
+    config = make_config(prj, exe, ["01"], remote_profile=tmp_path / "remote.toml")
+    sched, events = make_scheduler(config, desc)
+    assert not sched.pause_all()
+    assert not sched.resume_all()
+    assert events.events == []
+
+
 def test_stop_after_current_finishes_active_and_cancels_queued(tmp_path: Path) -> None:
     plans = ["01", "02", "03", "04"]
     prj, exe, desc = make_project(tmp_path, plans)
@@ -768,8 +913,12 @@ def test_stop_after_current_finishes_active_and_cancels_queued(tmp_path: Path) -
     t.start()
 
     two_running.wait()
+    assert sched.pause_all()
     sched.stop_after_current()
     assert sched.is_stopping and not sched.is_cancelled
+    assert not sched._pause_event.is_set()
+    assert not sched.pause_all()
+    assert not sched.resume_all()
     release.set()
     t.join(timeout=10.0)
 
@@ -805,7 +954,11 @@ def test_cancel_all_propagates_event_and_never_consolidates(tmp_path: Path) -> N
     t.start()
 
     two_running.wait()
+    assert sched.pause_all()
     sched.cancel_all()
+    assert not sched._pause_event.is_set()
+    assert not sched.pause_all()
+    assert not sched.resume_all()
     t.join(timeout=10.0)
 
     assert_all_finalized_once(events, box[0], plans, PlanState.CANCELLED)
@@ -842,6 +995,7 @@ def test_cancel_while_another_worker_is_publishing(tmp_path: Path) -> None:
     thread.start()
     try:
         assert waiting.wait(timeout=10)
+        assert sched.pause_all()
         assert not sched.cancel_plan("01")  # Already publishing.
         sched.cancel_all()
     finally:
@@ -986,6 +1140,51 @@ def test_cancellation_at_retry_handoff_prevents_second_attempt(
     assert accepted == ([] if stop else [True])
     assert runner.attempts == {"01": 1}
     assert result.summary["cancelled"] == 1
+
+
+def test_pause_allows_verification_but_holds_retry_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plans = ["01"]
+    prj, exe, desc = make_project(tmp_path, plans)
+    call_log: list[tuple[str, str]] = []
+    inspect = make_inspector(call_log=call_log)
+
+    def pause_first_run(*_args: Any) -> None:
+        if runner.attempts["01"] == 1:
+            assert sched.pause_all()
+
+    def inspector(path: Path, **kwargs: Any) -> PlanQaMetrics:
+        if runner.attempts["01"] == 1:
+            call_log.append(("inspect", "01"))
+            raise RuntimeError("Transient verification error")
+        return inspect(path, **kwargs)
+
+    runner = FakeRunner(on_run=pause_first_run)
+    sched, events = make_scheduler(
+        make_config(prj, exe, plans),
+        desc,
+        workspace_factory=lambda config: FakeWorkspace(config, call_log=call_log),
+        runner=runner,
+        hdf_inspector=inspector,
+        max_retries=1,
+    )
+    waiting = observe_pause_wait(sched, monkeypatch)
+    thread = threading.Thread(target=sched.run, daemon=True)
+    thread.start()
+    try:
+        assert waiting.wait(5)
+        assert call_log.count(("inspect", "01")) == 1
+        assert call_log.count(("stage", "01")) == 1
+        assert sched.resume_all()
+        thread.join(5)
+        assert not thread.is_alive()
+    finally:
+        if thread.is_alive():
+            sched.cancel_all()
+            thread.join(5)
+    assert runner.attempts == {"01": 2}
+    assert_all_finalized_once(events, events.events[-1], plans, PlanState.COMPLETED)
 
 
 def test_automatic_retry_and_retry_config_uses_fresh_destination(tmp_path: Path) -> None:
@@ -1145,6 +1344,7 @@ def test_live_priority_and_reduction_retire_the_first_idle_worker(tmp_path: Path
     thread.start()
     try:
         both_running.wait()
+        assert scheduler.pause_all()
         assert not scheduler.move_to_top("01")
         assert scheduler.move_to_top("05")
         assert scheduler.lower_worker_limit(1)
@@ -1155,6 +1355,7 @@ def test_live_priority_and_reduction_retire_the_first_idle_worker(tmp_path: Path
         assert retired.wait(5)
         assert len(runner.started_order) == 2
     finally:
+        scheduler.resume_all()
         for event in release.values():
             event.set()
         thread.join(timeout=5)
@@ -1234,6 +1435,45 @@ def test_phase_zero_cancellation_is_shared_only_until_last_member_leaves(
     assert runner.started_order == ["03"]
     assert result.summary["cancelled"] == 2
     assert len(events.of_type(PlanFinishedEvent)) == 3
+
+
+def test_pause_allows_current_shared_geometry_to_finish_and_holds_next_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ras_parallel_runner.engine import geom_dedup
+
+    plans = ["01", "02", "03", "04"]
+    prj, exe, desc = make_project(tmp_path, plans)
+    desc[1].geometry_number = "01"
+    desc[3].geometry_number = "03"
+    cfg = make_config(prj, exe, plans, dedup_geompre=True)
+    prepared: list[str] = []
+
+    def prepare(_cfg, plan, _path, _root, _emit, cancel):
+        if not prepared:
+            assert sched.pause_all()
+        assert not cancel.is_set()
+        prepared.append(plan.plan_number)
+
+    monkeypatch.setattr(geom_dedup, "prepare_geometry", prepare)
+    monkeypatch.setattr(geom_dedup, "seed_geometry", lambda config, *_args: config)
+    sched, events = make_scheduler(cfg, desc)
+    waiting = observe_pause_wait(sched, monkeypatch, thread_name="shared-geometry-test")
+    thread = threading.Thread(target=sched.run, name="shared-geometry-test", daemon=True)
+    thread.start()
+    try:
+        assert waiting.wait(5)
+        assert prepared == ["01"]
+        assert all(job.state is PlanState.QUEUED for job in sched.jobs)
+        assert sched.resume_all()
+        thread.join(5)
+        assert not thread.is_alive()
+    finally:
+        if thread.is_alive():
+            sched.cancel_all()
+            thread.join(5)
+    assert prepared == ["01", "03"]
+    assert_all_finalized_once(events, events.events[-1], plans, PlanState.COMPLETED)
 
 
 def test_queue_duration_falls_back_to_simulation_windows(tmp_path: Path) -> None:
