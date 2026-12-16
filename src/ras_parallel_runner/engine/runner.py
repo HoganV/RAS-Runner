@@ -54,7 +54,7 @@ def _isolated_worker(target: Callable[..., None], *args: Any) -> None:
 
 def _format_worker_status(plan_tag: str, snap: ProgressSnapshot) -> str:
     if snap.percent is not None and snap.stage == "Unsteady Flow Simulation":
-        return f"{plan_tag}: {snap.stage} ({int(snap.percent)}%)"
+        return f"{plan_tag}: {snap.stage} ({round(snap.percent)}%)"
     return f"{plan_tag}: {snap.stage}"
 
 

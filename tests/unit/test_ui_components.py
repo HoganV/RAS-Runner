@@ -327,6 +327,19 @@ def test_worker_strip_events_and_card_selection_toggle(qapp) -> None:
         assert card1.progress_bar.value() == 46
         assert card1.status_label.text() == "Unsteady (46%)"
 
+        # Redundant plan tag prefix is stripped visually and elision keeps trailing "(N%)"
+        strip.apply_worker_event(
+            WorkerStatusEvent(
+                worker_id=1,
+                plan_number="02",
+                status_text="p02: Unsteady Flow Simulation (46%)",
+            )
+        )
+        assert card1.status_label.text() == "Unsteady Flow Simulation (46%)"
+        elided = card1.status_label.elided_text(100)
+        assert elided.endswith(" (46%)")
+        assert elided != card1.status_label.text()
+
         # Left-clicking a card selects and then deselects it
         QTest.mouseClick(card1, Qt.MouseButton.LeftButton)
         assert selected_events[-1] == 1

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 from PySide6.QtCore import QSize, Qt, Signal
@@ -21,6 +22,8 @@ from ras_parallel_runner.models import PlanProgressEvent, WorkerStatusEvent
 from ras_parallel_runner.ui.design import TOKENS
 from ras_parallel_runner.ui.formatting import format_duration
 
+_TRAILING_PERCENT_SUFFIX_RE = re.compile(r"\s+\(\d{1,3}%\)$")
+
 
 class _ElidingLabel(QLabel):
     """Single-line label that elides visually without mutating ``text()``."""
@@ -34,13 +37,34 @@ class _ElidingLabel(QLabel):
         hint = super().minimumSizeHint()
         return QSize(0, hint.height())
 
+    def elided_text(self, width: int | None = None) -> str:
+        avail = self.contentsRect().width() if width is None else width
+        text = self.text()
+        if avail <= 0 or not text:
+            return ""
+        metrics = QFontMetrics(self.font())
+        if metrics.horizontalAdvance(text) <= avail:
+            return text
+        match = _TRAILING_PERCENT_SUFFIX_RE.search(text)
+        if match is not None:
+            suffix = match.group(0)
+            prefix = text[: match.start()]
+            suffix_width = metrics.horizontalAdvance(suffix)
+            if prefix and avail > suffix_width:
+                elided_prefix = metrics.elidedText(
+                    prefix,
+                    Qt.TextElideMode.ElideRight,
+                    avail - suffix_width,
+                )
+                return f"{elided_prefix}{suffix}"
+        return metrics.elidedText(text, Qt.TextElideMode.ElideRight, avail)
+
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: ARG002
         painter = QPainter(self)
         rect = self.contentsRect()
         if rect.width() <= 0 or rect.height() <= 0:
             return
-        metrics = QFontMetrics(self.font())
-        elided = metrics.elidedText(self.text(), Qt.TextElideMode.ElideRight, rect.width())
+        elided = self.elided_text(rect.width())
         painter.setPen(self.palette().color(self.foregroundRole()))
         painter.setFont(self.font())
         painter.drawText(rect, int(self.alignment()) | Qt.TextFlag.TextSingleLine, elided)
@@ -134,7 +158,7 @@ class WorkerCard(QFrame):
         else:
             tag = f"p{plan_number}" if not plan_number.startswith("p") else plan_number
             self.title_label.setText(f"W{self.worker_id}: {tag}")
-            self.status_label.setText(self._status_text)
+            self.status_label.setText(self._status_text.removeprefix(f"{tag}: "))
             self._apply_style(active=True)
 
         self._update_tooltips()

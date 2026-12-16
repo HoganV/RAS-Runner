@@ -1503,3 +1503,12 @@ def test_plan_runner_throttles_progress_bursts_and_flushes_latest(
     assert any(
         isinstance(ev, LogEvent) and ev.text == "WARNING: keep notable diagnostics" for ev in events
     )
+
+
+def test_format_worker_status_rounds_percent() -> None:
+    snap = SimpleNamespace(stage="Unsteady Flow Simulation", percent=45.6)
+    assert runner_module._format_worker_status("p01", snap) == (
+        "p01: Unsteady Flow Simulation (46%)"
+    )
+    snap_other = SimpleNamespace(stage="Geometry Preprocessor", percent=50.0)
+    assert runner_module._format_worker_status("p01", snap_other) == "p01: Geometry Preprocessor"
