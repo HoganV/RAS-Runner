@@ -91,6 +91,7 @@ class PlanDescriptor:
     hdf_file: Path | None = None
     input_files: tuple[Path, ...] = ()
     input_dirs: tuple[Path, ...] = ()
+    stale_reason: str = field(default="", init=False, compare=False)
 
     @property
     def flow_type_label(self) -> str:

@@ -101,10 +101,21 @@ solver.
 
 ## Inputs, preprocessing and results
 
+- **Existing Results** checks the `.p##.hdf` beside the project you opened.
+  **No results** means the file is missing. **Incomplete** means the runner
+  could not verify completion. A verified result is **Current** unless an
+  audited input is newer, missing or unverifiable. In that case, hover over
+  **Outdated** to see why. A **Working copy** has its own results; open its
+  `.prj` to check them.
+- RAS Mapper can save result layers or view settings after a run. When a
+  `.rasmap` with terrain layers is newer than the result, the runner checks
+  the terrain filenames and layer names saved in the result's geometry and
+  2D flow areas. A matching registration lets the result stay current. A
+  changed or unverifiable link keeps it **Outdated**, even if the replacement
+  terrain file is older.
 - **Smart Skip** rechecks existing source HDF completion and audited inputs.
   The terrain check includes HEC Terrain tiles, relative VRT raster sources,
-  and companion files such as world files and masks. Changes to a `.rasmap`
-  with terrain layers can also mark results outdated. Resolve missing or unsafe
+  and companion files such as world files and masks. Resolve missing or unsafe
   terrain references before launching, including nested VRT sources.
   Skipped records refer to the source HDF. Clear or force preprocessing bypasses
   Smart Skip. Reload the project after editing its file references.

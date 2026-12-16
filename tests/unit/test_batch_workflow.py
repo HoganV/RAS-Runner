@@ -375,6 +375,79 @@ def test_remote_dispatch_requires_local_completion_before_publication(
     assert _hash_directory_tree(prj.parent) == before
 
 
+def test_smart_skip_checks_terrain_links_after_mapper_saves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Saving result layers is harmless; rebinding a terrain to an older file isn't."""
+    _, _, loader, _, runner, scheduler = _import_engine_components()
+    prj, exe = _create_synthetic_project(tmp_path, ["01", "02"])
+    terrain = prj.parent / "Terrain"
+    for filename in ("Base.hdf", "East.hdf", "West.hdf"):
+        with h5py.File(terrain / filename, "w") as handle:
+            handle.create_group("Terrain")
+
+    mapper = prj.with_suffix(".rasmap")
+
+    def save_mapper(east: str, west: str) -> None:
+        mapper.write_text(
+            '<RASMapper><Terrains><Layer Name="Base" Filename="./Terrain/Base.hdf"/>'
+            f'<Layer Name="East" Filename="./Terrain/{east}"/>'
+            f'<Layer Name="West" Filename="./Terrain/{west}"/></Terrains>'
+            '<Results><Layer Filename="./SyntheticModel.p01.hdf"/></Results></RASMapper>'
+        )
+
+    for number in ("01", "02"):
+        hdf = prj.with_suffix(f".p{number}.hdf")
+        _write_synthetic_plan_hdf(
+            hdf, project_stem=prj.stem, plan_number=number, plan_title="Existing",
+        )
+        with h5py.File(hdf, "a") as handle:
+            geometry = handle.create_group("Geometry")
+            geometry.attrs["Terrain Layername"] = b"Base"
+            geometry.attrs["Terrain Filename"] = rb".\Terrain\Base.hdf"
+            if number == "02":
+                area = geometry.create_group("2D Flow Areas/Floodplain")
+                area.attrs["Terrain Layername"] = b"East"
+                area.attrs["Terrain Filename"] = rb".\Terrain\East.hdf"
+
+    # Mapper registers the results after the last HDF was written.
+    save_mapper("East.hdf", "West.hdf")
+    newer = hdf.stat().st_mtime + 10
+    os.utime(mapper, (newer, newer))
+    plans = loader.load_project(prj).plans
+    assert len(plans) == 2
+    assert all(p.existing_status is ExistingResultStatus.COMPLETE for p in plans)
+
+    # The set of files and their mtimes stay the same. Only p02's 2D area
+    # refers to a layer that is now mapped to a different terrain.
+    save_mapper("West.hdf", "East.hdf")
+    os.utime(mapper, (newer + 10, newer + 10))
+    reloaded = loader.load_project(prj).plans
+    assert reloaded[0].existing_status is ExistingResultStatus.COMPLETE
+    assert reloaded[1].existing_status is ExistingResultStatus.STALE
+    assert "SyntheticModel.rasmap" in reloaded[1].stale_reason
+
+    executed = []
+
+    def compute(self, config, plan, staged_prj, worker_id, emit, cancel):
+        executed.append(plan.plan_number)
+        _write_synthetic_plan_hdf(
+            staged_prj.with_suffix(f".p{plan.plan_number}.hdf"),
+            project_stem=prj.stem, plan_number=plan.plan_number, plan_title="Updated",
+        )
+
+    monkeypatch.setattr(runner.PlanRunner, "run", compute)
+    cfg = BatchConfig(
+        prj, exe, "6.6", ["01", "02"], max_workers=1, num_cores=1, smart_skip=True,
+        dest_folder=tmp_path / "out", scratch_root=tmp_path / "scratch",
+    )
+    result = scheduler.BatchScheduler(
+        cfg, plans, emit=lambda _: None, tcu_checker=lambda *_: (True, "test"),
+    ).run()
+    assert result.summary["skipped"] == 1
+    assert executed == ["02"]
+
+
 @pytest.mark.parametrize("external", [False, True])
 def test_smart_skip_rechecks_terrain_assets_and_stages_changed_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, external: bool,

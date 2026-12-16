@@ -2451,6 +2451,7 @@ class MainWindow(QMainWindow):
                     ):
                         job.descriptor.hdf_file = job.qa.output_hdf
                         job.descriptor.existing_status = ExistingResultStatus.COMPLETE
+                        job.descriptor.stale_reason = ""
                         job.descriptor.prior_runtime_seconds = job.qa.wall_seconds
             self._set_stage("results")
         else:

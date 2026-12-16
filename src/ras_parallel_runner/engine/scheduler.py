@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from ras_parallel_runner.engine._workspace_fs import safe_rmtree, stale_input_reason
+from ras_parallel_runner.engine._workspace_fs import MapperTerrain, safe_rmtree, stale_input_reason
 from ras_parallel_runner.engine.progress_parser import parse_plan_simulation_window
 from ras_parallel_runner.models import (
     AffinityMode,
@@ -127,7 +127,11 @@ def _existing_hdf(project_prj: Path, plan: PlanDescriptor) -> Path:
 
 
 def _existing_hdf_is_current(
-    project_prj: Path, plan: PlanDescriptor, hdf_path: Path
+    project_prj: Path,
+    plan: PlanDescriptor,
+    hdf_path: Path,
+    *,
+    mapper: MapperTerrain | None = None,
 ) -> tuple[bool, str]:
     """Return ``(is_current, reason)`` comparing audited (or fallback) inputs to ``hdf_path``."""
     if plan.input_files:
@@ -140,7 +144,7 @@ def _existing_hdf_is_current(
             prefix = "f" if plan.is_steady else "u"
             inputs.append(project_prj.with_name(f"{project_prj.stem}.{prefix}{plan.flow_number}"))
 
-    reason = stale_input_reason(hdf_path, inputs, plan.input_dirs)
+    reason = stale_input_reason(hdf_path, inputs, plan.input_dirs, mapper=mapper)
     return reason is None, reason or ""
 
 
@@ -714,7 +718,9 @@ class BatchScheduler:
 
         project_prj = Path(self._config.project_prj)
         hdf_path = _existing_hdf(project_prj, plan)
-        is_current, reason = _existing_hdf_is_current(project_prj, plan, hdf_path)
+        is_current, reason = _existing_hdf_is_current(
+            project_prj, plan, hdf_path, mapper=getattr(self._workspace, "mapper_terrain", None)
+        )
         if not is_current:
             self._log(
                 "INFO",

@@ -39,6 +39,7 @@ from ras_parallel_runner.engine._copyback import (
     relative_reference,
 )
 from ras_parallel_runner.engine._workspace_fs import (
+    MapperTerrain,
     _replace_temp_file,
     _unlink_temp_file,
     atomic_copy_file,
@@ -727,6 +728,7 @@ class WorkspaceManager:
         self._import_external = self._external_inputs if config.import_external_inputs else None
         self._references = ModelReferences(self._source_dir, self._project_stem)
         self.terrain_inputs: frozenset[Path] = frozenset()
+        self.mapper_terrain: MapperTerrain | None = None
 
         self._destination: Path | None = None
         self._run_dir: Path | None = None
@@ -1727,7 +1729,9 @@ class WorkspaceManager:
         # Validate nested HDF/VRT references even on a forced run. An apparently
         # local terrain can still point outside the worker after copying.
         try:
-            self.terrain_inputs = project_loader.current_terrain_inputs(self._source_prj)
+            self.terrain_inputs, self.mapper_terrain = project_loader._current_terrain_inventory(
+                self._source_prj
+            )
         except (OSError, ValueError) as exc:
             raise WorkspaceSafetyError(f"Terrain preflight failed: {exc}") from exc
 

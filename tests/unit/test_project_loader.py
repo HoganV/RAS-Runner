@@ -10,6 +10,7 @@ import types
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 
+import h5py
 import pytest
 from ras_commander import ras as global_ras
 
@@ -422,6 +423,50 @@ def test_load_project_stale_detection_covers_all_relevant_inputs(
 
     snap_stale = load_project(prj)
     assert snap_stale.plans[0].existing_status is ExistingResultStatus.STALE
+    assert touched.name in snap_stale.plans[0].stale_reason
+
+
+def test_newer_mapper_does_not_mask_changed_inputs(tmp_path: Path) -> None:
+    prj = _write_synthetic_project(tmp_path / "Mapper")
+    hdf = prj.with_suffix(".p01.hdf")
+    with h5py.File(hdf, "w") as handle:
+        handle.create_dataset("Results/Summary/Compute Messages (text)", data=b"Complete Process\n")
+        area = handle.create_group("Geometry/2D Flow Areas/Basin")
+        area.attrs["Terrain Filename"] = rb".\Terrain\Terrain.hdf"
+
+    newer = hdf.stat().st_mtime + 10
+    mapper = prj.with_suffix(".rasmap")
+    _set_mtime(mapper, newer)
+    plan = load_project(prj).plans[0]
+    assert plan.existing_status is ExistingResultStatus.COMPLETE
+    assert not plan.stale_reason
+
+    original = mapper.read_bytes()
+    mapper.write_text("<RASMapper><Terrains/></RASMapper>")
+    _set_mtime(mapper, newer)
+    assert load_project(prj).plans[0].existing_status is ExistingResultStatus.STALE
+
+    mapper.write_bytes(original)
+    _set_mtime(mapper, newer)
+    _set_mtime(prj.parent / "Terrain" / "Terrain.hdf", newer)
+    plan = load_project(prj).plans[0]
+    assert plan.existing_status is ExistingResultStatus.STALE
+    assert plan.stale_reason == "Terrain.hdf is newer than DemoModel.p01.hdf"
+
+
+def test_newer_mapper_without_saved_terrain_requires_empty_registrations(tmp_path: Path) -> None:
+    prj = _write_synthetic_project(tmp_path / "EmptyTerrain")
+    hdf = prj.with_suffix(".p01.hdf")
+    with h5py.File(hdf, "w") as handle:
+        handle.create_group("Geometry")
+        handle.create_dataset("Results/Summary/Compute Messages (text)", data=b"Complete Process\n")
+    mapper = prj.with_suffix(".rasmap")
+    _set_mtime(mapper, hdf.stat().st_mtime + 10)
+    assert load_project(prj).plans[0].existing_status is ExistingResultStatus.STALE
+
+    mapper.write_text("<RASMapper><Terrains/><Results/></RASMapper>")
+    _set_mtime(mapper, hdf.stat().st_mtime + 10)
+    assert load_project(prj).plans[0].existing_status is ExistingResultStatus.COMPLETE
 
 
 @pytest.mark.parametrize("source", ["missing.tif", "Terrain.vrt", "../../escape.tif"])
