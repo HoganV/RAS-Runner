@@ -24,6 +24,7 @@ from ras_parallel_runner.engine.hdf_qa import (
     _read_runtime,
     _Runtime,
 )
+from ras_parallel_runner.models.plan import format_wsel_number
 
 _UNSTEADY_SUMMARY = "Results/Unsteady/Summary"
 _SUMMARY_2D_PATH = (
@@ -135,8 +136,9 @@ def _format_timestamp(value: object) -> str | None:
 
 
 def _format_cell_max_wsel_value(value: float, unit: str) -> str:
-    cleaned = 0.0 if value == 0.0 else value
-    number = f"{cleaned:.6g}"
+    number = format_wsel_number(value)
+    if number == "--":
+        return "--"
     return f"{number} {unit}" if unit else number
 
 

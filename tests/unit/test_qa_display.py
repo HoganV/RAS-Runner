@@ -558,3 +558,46 @@ def test_details_cancel_or_close_while_worker_is_busy(
         assert QThreadPool.globalInstance().waitForDone(5000)
         if action == "cancel":
             dlg.close()
+
+
+@pytest.mark.gui
+@pytest.mark.parametrize(
+    ("value", "is_metric", "expected"),
+    [
+        (0.0, False, "0.0000 ft"),
+        (-0.0, True, "0.0000 m"),
+        (0.00999765, False, "0.00999765 ft"),
+        (-0.055, True, "-0.0550 m"),
+        (1e-5, False, "1e-05 ft"),
+    ],
+)
+def test_wsel_precision_consistent_across_qa_cell_tooltip_and_dialog(
+    qapp, value: float, is_metric: bool, expected: str
+) -> None:
+    desc = PlanDescriptor(plan_number="01", plan_title="WSEL Precision")
+    qa = PlanQaMetrics(completion_verified=True, volume_error_pct=0.0, max_wsel_error=value)
+    job = PlanJob(descriptor=desc, state=PlanState.COMPLETED_WITH_WARNINGS, qa=qa)
+
+    # Table cell formatting when value exceeds threshold
+    if value != 0.0:
+        cell = format_qa_cell(job, is_metric=is_metric, max_vol_warn=1.0, max_wsel_warn=0.0)
+        assert cell == f"WSEL {expected}"
+
+    # Table tooltip formatting
+    model = PlanTableModel()
+    model.set_plans([desc], is_metric=is_metric, max_vol_warn=1.0, max_wsel_warn=0.0)
+    model_job = model.job_for_plan("01")
+    assert model_job is not None
+    model_job.state = PlanState.COMPLETED_WITH_WARNINGS
+    model_job.qa = qa
+    tooltip = model.data(
+        model.index(0, PlanTableModel.COL_QA), Qt.ItemDataRole.ToolTipRole
+    )
+    assert f"Max WSEL Err {expected}" in tooltip
+
+    # QA dialog metric card formatting
+    dlg = PlanQaDialog(job, is_metric=is_metric, max_vol_warn=1.0, max_wsel_warn=0.0)
+    try:
+        assert expected in _all_label_texts(dlg)
+    finally:
+        dlg.close()

@@ -13,12 +13,19 @@ import pytest
 from PySide6.QtTest import QTest
 
 from ras_parallel_runner.engine import qa_details as qa_details_mod
+from ras_parallel_runner.engine.hdf_qa import classify_qa, inspect_hdf
 from ras_parallel_runner.engine.qa_details import (
     _CELL_MAX_WSEL_ERROR_KEY,
     _CELL_MAX_WSEL_ERROR_LOCATION_KEY,
     load_qa_details,
 )
-from ras_parallel_runner.models import PlanDescriptor, PlanJob, PlanQaMetrics, PlanState
+from ras_parallel_runner.models import (
+    BatchConfig,
+    PlanDescriptor,
+    PlanJob,
+    PlanQaMetrics,
+    PlanState,
+)
 from ras_parallel_runner.ui.qa_dialog import PlanQaDialog
 
 _SUMMARY_2D_BASE = (
@@ -421,3 +428,73 @@ def test_qa_dialog_keeps_2d_cell_max_hidden_for_1d_and_respects_metric_units(
         assert dlg_m.cell_max_wsel_label.text() == "2D cell max: 0.00543211 m"
     finally:
         dlg_m.close()
+
+
+@pytest.mark.gui
+def test_2d_cell_max_preserves_plan_wsel_and_qa_classification_with_4_decimal_formatting(
+    qapp, tmp_path: Path
+) -> None:
+    hdf = tmp_path / "NoQaChange.p01.hdf"
+    with _create_base_hdf(hdf, plan_max_wsel_error=0.0) as handle:
+        _write_2d_areas(
+            handle,
+            [
+                (
+                    "Basin 2D",
+                    2,
+                    np.array([[0.0, 0.5, 99.0], [0.0, 0.5, 1.0]], dtype="f8"),
+                    "ft",
+                    ("ft", "days"),
+                ),
+            ],
+        )
+
+    config = BatchConfig(
+        project_prj=tmp_path / "NoQaChange.prj",
+        ras_exe=tmp_path / "Ras.exe",
+        ras_version="6.6",
+        selected_plans=["01"],
+        max_workers=1,
+        num_cores=1,
+        max_vol_error_pct_warn=1.0,
+        max_wsel_error_warn=0.1,
+    )
+    metrics = inspect_hdf(hdf, max_vol_error_pct_warn=1.0, max_wsel_error_warn=0.1)
+    assert metrics.max_wsel_error == 0.0
+    assert classify_qa(metrics, config) is PlanState.COMPLETED
+
+    metrics.output_hdf = hdf
+    job = PlanJob(
+        descriptor=PlanDescriptor(plan_number="01", hdf_file=hdf),
+        state=PlanState.COMPLETED,
+        qa=metrics,
+    )
+    dlg = PlanQaDialog(job, is_metric=False, max_vol_warn=1.0, max_wsel_warn=0.1)
+    try:
+        dlg.load_details_btn.click()
+        _wait_for(dlg.load_details_btn.isEnabled)
+        label_cls = type(dlg.cell_max_wsel_label)
+        assert any(
+            lbl.text() == "0.0000 ft" for lbl in dlg._wsel_metric_cell.findChildren(label_cls)
+        )
+        assert dlg.cell_max_wsel_label.text() == "2D cell max: 0.5000 ft"
+        runtime = {
+            dlg.runtime_table.item(i, 0).text(): dlg.runtime_table.item(i, 1).text()
+            for i in range(dlg.runtime_table.rowCount())
+        }
+        assert runtime["Maximum WSEL Error"] == "0.0"
+        assert runtime[_CELL_MAX_WSEL_ERROR_KEY] == "0.5000 ft"
+        assert runtime[_CELL_MAX_WSEL_ERROR_LOCATION_KEY] == (
+            "Basin 2D · cell 1 · 2024-01-01 12:00:00"
+        )
+    finally:
+        dlg.close()
+
+    hdf_zero = tmp_path / "ZeroCellMax.p01.hdf"
+    with _create_base_hdf(hdf_zero, plan_max_wsel_error=0.0) as handle:
+        _write_2d_areas(
+            handle,
+            [("ZeroMesh", 2, np.array([[0.0, -0.0], [0.0, 0.25]], dtype="f8"), "m", ("m", "days"))],
+        )
+    zero_diag = dict(_load(hdf_zero).diagnostics)
+    assert zero_diag[_CELL_MAX_WSEL_ERROR_KEY] == "0.0000 m"
