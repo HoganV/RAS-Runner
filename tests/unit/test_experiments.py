@@ -18,6 +18,7 @@ from ras_parallel_runner.engine.experiments import (
     QueueEntry,
     SweepRange,
     SweepTemplate,
+    _write_json,
 )
 from ras_parallel_runner.engine.hardware import HardwareInfo
 from ras_parallel_runner.engine.manifest import retry_plans
@@ -300,6 +301,21 @@ def test_ambiguous_sweep_plan_fields_block_all_solver_calls(setup, extra, messag
     assert [row.state for row in report.trials] == ["failed", "not_run"]
     assert message in report.trials[0].notes[-1]
     assert not services.batches
+
+
+def test_write_json_formats_values_and_preserves_existing_file_on_nan(tmp_path):
+    target = tmp_path / "experiment.json"
+    sample_path = tmp_path / "model.prj"
+    _write_json(target, {"path": sample_path, "count": 2})
+
+    raw = target.read_text(encoding="utf-8")
+    assert raw == json.dumps({"path": str(sample_path), "count": 2}, indent=2) + "\n"
+
+    with pytest.raises(ValueError, match="Out of range float"):
+        _write_json(target, {"bad": float("nan")})
+
+    assert target.read_text(encoding="utf-8") == raw
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_template_validation_and_integer_distribution(tmp_path):

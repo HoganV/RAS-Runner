@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Literal
 
 from ras_commander import RasPrj
 
+from ras_parallel_runner.engine import manifest
 from ras_parallel_runner.engine._workspace_fs import (
     is_link_or_junction,
     is_same_or_subpath,
@@ -294,17 +295,8 @@ def _checked_path(path: Path) -> Path:
 
 
 def _write_json(path: Path, document: dict) -> None:
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, prefix=".experiment-", delete=False
-    ) as stream:
-        temporary = Path(stream.name)
-        try:
-            json.dump(document, stream, indent=2, default=str, allow_nan=False)
-            stream.write("\n")
-            stream.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+    content = json.dumps(document, indent=2, default=str, allow_nan=False) + "\n"
+    manifest._atomic_write_text(path, content)
 
 
 def _copy_tree(
