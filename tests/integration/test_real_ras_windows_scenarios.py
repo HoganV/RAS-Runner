@@ -29,6 +29,7 @@ from ras_parallel_runner.models import (
 from .test_parallel_real_ras import (
     REPO_ROOT,
     IntegrationParams,
+    _assert_scratch_empty,
     _diff_tree_snapshots,
     _extract_manifest_records,
     _hash_directory_tree,
@@ -206,7 +207,9 @@ def _verify_completed(result: BatchResult, snapshot: ProjectSnapshot, expected: 
 def test_phase0_shared_geometry(scenario_params: IntegrationParams) -> None:
     params = scenario_params
     project = _copy_project(params, params.test_root / "phase0")
-    for suffix in (".g01.hdf", ".c01", ".x01"):
+    # Remove only disposable preprocessed tables/run-geom files; keep .g01.hdf because
+    # it may store authored land-cover associations. Missing .c01 triggers Phase-0 preprocessing.
+    for suffix in (".c01", ".x01"):
         project.with_suffix(suffix).unlink(missing_ok=True)
     snapshot = _load_sample(params, project)
     assert {
@@ -214,11 +217,35 @@ def test_phase0_shared_geometry(scenario_params: IntegrationParams) -> None:
     } == {"01"}, "All four selected plans must share geometry g01."
     result = _run_batch(params, snapshot, params.selected_plans, dedup=True)
     _verify_completed(result, snapshot, params.selected_plans)
+    _assert_scratch_empty(snapshot.project_dir.parent / "scratch")
     cached = [event.text for event in result.logs if "Cached shared geometry g01" in event.text]
     assert len(cached) == 1, f"Expected one successful Phase-0 cache build; see {result.manifest}"
     assert not any("without geometry cache" in event.text for event in result.logs), (
         f"A plan had to fall back to independent geometry processing; see {result.manifest}"
     )
+
+    import h5py
+
+    from ras_parallel_runner.engine.hdf_qa import _read_compute_messages
+
+    # Guard against silent native re-preprocessing on seeded plans via version-agnostic
+    # preprocessor rows only; do not rely on the unrelated "Completing Geometry, Flow and Plan"
+    # row, which still appears when shared geometry is reused.
+    for number in params.selected_plans:
+        hdf = result.plans[number].metrics.output_hdf
+        assert hdf is not None
+        with h5py.File(hdf, "r") as handle:
+            messages = _read_compute_messages(handle)
+        assert messages.strip(), f"Empty HDF compute messages for p{number}: {hdf}"
+        reprocessed = [
+            line.strip()
+            for line in messages.splitlines()
+            if any(
+                marker in line.casefold()
+                for marker in ("geometric preprocessor", "preprocessing geometry")
+            )
+        ]
+        assert not reprocessed, f"Seeded plan p{number} ran geometry preprocessing: {reprocessed}"
 
 
 def test_one_broken_flow_retains_worker(scenario_params: IntegrationParams) -> None:
@@ -253,6 +280,12 @@ def test_one_broken_flow_retains_worker(scenario_params: IntegrationParams) -> N
     assert retained and retained.is_dir() and retained.resolve().is_relative_to(params.test_root)
     assert retained.parent.name == "_failed_workers"
     assert (retained / flow.name).read_bytes() == invalid_flow
+    scratch = (project.parent.parent / "scratch").resolve()
+    retained_res = retained.resolve()
+    assert retained_res.is_relative_to(scratch)
+    assert [p.resolve() for p in scratch.iterdir()] == [retained_res.parent.parent]
+    assert [p.resolve() for p in retained_res.parent.parent.iterdir()] == [retained_res.parent]
+    assert [p.resolve() for p in retained_res.parent.iterdir()] == [retained_res]
     error_tail = failed.metrics.compute_messages_tail or [
         event.text
         for event in result.logs
@@ -329,6 +362,7 @@ def test_mid_run_cancellation(scenario_params: IntegrationParams) -> None:
     assert all(plan.state is PlanState.CANCELLED for plan in result.plans.values())
     assert all(plan.metrics.output_hdf is None for plan in result.plans.values())
     assert not list((run_dir / "output").glob(f"{snapshot.project_prj.stem}.p*.hdf"))
+    _assert_scratch_empty(run_dir / "scratch")
 
 
 def _observe_affinity(scheduler: BatchScheduler, done: threading.Event) -> None:
@@ -383,6 +417,7 @@ def test_throughput_benchmark(scenario_params: IntegrationParams, pinned: bool) 
             observe=_observe_affinity if pinned else None,
         )
         _verify_completed(result, snapshot, params.selected_plans)
+        _assert_scratch_empty(snapshot.project_dir.parent / "scratch")
         baseline_seconds = result.seconds if baseline_seconds is None else baseline_seconds
         report.append(
             {

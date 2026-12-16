@@ -13,6 +13,9 @@ Required environment variables when ``RPR_RUN_INTEGRATION=1``:
 Optional environment variables:
     - ``RPR_MAX_RUNTIME_SECONDS``: Positive per-plan timeout in seconds
       (default: ``600``).
+    - ``RPR_REQUIRE_LIVE_PROGRESS``: Set to ``1`` on long unsteady samples to
+      require multiple distinct progressing ``0 < p < 99`` simulation updates
+      before verification.
 
 Results under ``RPR_TEST_ROOT`` are intentionally retained for post-run review.
 """
@@ -26,6 +29,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +42,7 @@ from ras_parallel_runner.models import (
     OutputMode,
     PlanFinishedEvent,
     PlanJob,
+    PlanProgressEvent,
     PlanQaMetrics,
     PlanState,
     PlanStateEvent,
@@ -350,6 +355,54 @@ def _extract_manifest_records(manifest_data: dict[str, Any]) -> list[dict[str, A
     return [item for item in raw if isinstance(item, dict)]
 
 
+def _assert_scratch_empty(scratch_root: Path) -> None:
+    """Assert a dedicated scratch root contains no leftover run directories."""
+    leftovers = sorted(p.name for p in scratch_root.iterdir()) if scratch_root.exists() else []
+    assert not leftovers, f"Dedicated scratch root not empty ({scratch_root}): {leftovers}"
+
+
+def _collect_live_progress(
+    events: list[object], selected_plans: list[str]
+) -> dict[str, dict[str, Any]]:
+    """Summarize PlanProgressEvent updates observed while RUNNING before VERIFYING."""
+    active: dict[str, PlanState | None] = dict.fromkeys(selected_plans)
+    verified: set[str] = set()
+    rows: dict[str, list[PlanProgressEvent]] = {p: [] for p in selected_plans}
+    inter: dict[str, list[float]] = {p: [] for p in selected_plans}
+    for ev in events:
+        if isinstance(ev, PlanStateEvent) and ev.plan_number in active:
+            active[ev.plan_number] = ev.state
+            if ev.state is PlanState.VERIFYING:
+                verified.add(ev.plan_number)
+        elif isinstance(ev, PlanProgressEvent) and ev.plan_number in rows:
+            rows[ev.plan_number].append(ev)
+            if (
+                active[ev.plan_number] is PlanState.RUNNING
+                and ev.plan_number not in verified
+                and ev.stage == "Unsteady Flow Simulation"
+                and ev.percent is not None
+                and 0.0 < ev.percent < 99.0
+            ):
+                inter[ev.plan_number].append(round(ev.percent, 2))
+    out: dict[str, dict[str, Any]] = {}
+    for p in selected_plans:
+        evs, pcts = rows[p], inter[p]
+        head = evs[:: max(1, len(evs) // 10)][:10]
+        sampled = head + ([evs[-1]] if evs and evs[-1] not in head else [])
+        distinct = list(dict.fromkeys(pcts))
+        out[p] = {
+            "events": len(evs),
+            "stages": list(dict.fromkeys(e.stage for e in evs)),
+            "intermediate_sim_percents": distinct[:20],
+            "intermediate_sim_distinct": len(distinct),
+            "progressing": len(distinct) >= 2 and any(b > a for a, b in pairwise(pcts)),
+            "samples": [
+                {"stage": e.stage, "percent": e.percent, "sim_time": e.sim_time} for e in sampled
+            ],
+        }
+    return out
+
+
 @pytest.mark.integration
 def test_parallel_real_ras_acceptance() -> None:
     """Execute an explicit opt-in parallel batch against real HEC-RAS and verify QA/immutability."""
@@ -422,6 +475,9 @@ def test_parallel_real_ras_acceptance() -> None:
 
     try:
         batch_event = batch_scheduler.run()
+        progress_summary = _collect_live_progress(events, params.selected_plans)
+        progress_path = params.test_root / "live_progress.json"
+        progress_path.write_text(json.dumps(progress_summary, indent=2) + "\n", encoding="utf-8")
 
         # 1. Verify source project directory is strictly immutable.
         source_hashes_after = _hash_directory_tree(source_dir)
@@ -530,6 +586,22 @@ def test_parallel_real_ras_acceptance() -> None:
             )
             assert qa_metrics.error_count == 0, (
                 f"Fresh hdf_qa.inspect_hdf reported {qa_metrics.error_count} errors for p{plan_num}"
+            )
+
+        # 6. Verify dedicated scratch root was emptied on clean success.
+        _assert_scratch_empty(scratch_root)
+
+        # 7. Opt-in live intermediate simulation progress check (long unsteady samples only).
+        if os.environ.get("RPR_REQUIRE_LIVE_PROGRESS") == "1":
+            unsteady = [
+                p.plan_number
+                for p in snapshot.plans
+                if p.plan_number in set(params.selected_plans) and not p.is_steady
+            ]
+            assert unsteady, "RPR_REQUIRE_LIVE_PROGRESS=1 requires at least one unsteady plan."
+            assert any(progress_summary[p]["progressing"] for p in unsteady), (
+                f"Expected >=2 distinct progressing 0<p<99 simulation updates before VERIFYING "
+                f"for at least one unsteady plan; see {progress_path}"
             )
     except AssertionError as exc:
         diagnostics = _format_failure_diagnostics(
