@@ -132,7 +132,7 @@ git tag -a $tag -m "Release $tag"
 git push origin $tag
 ```
 
-Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml`, which verifies the tag matches `src/ras_parallel_runner/__init__.py` and package metadata, confirms the commit is on `origin/main`, runs `.\packaging\build_windows.ps1 -Python 3.14 -ExpectedVersion $env:GITHUB_REF_NAME -CreateZip -Clean`, verifies the SHA-256 checksum, and publishes `RAS-Parallel-Runner-v<version>-win64.zip` and `.sha256` to GitHub Releases.
+Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml`, which verifies the tag matches `src/ras_parallel_runner/__init__.py` and package metadata, confirms the commit is on `origin/main`, runs `.\packaging\build_windows.ps1 -Python 3.14 -ExpectedVersion $env:GITHUB_REF_NAME -CreateZip -Clean`, verifies the SHA-256 checksum, and publishes `RAS-Parallel-Runner-v<version>-win64.zip` and `.sha256` to GitHub Releases. Canonical PEP 440 pre-release tags (`vMAJOR.MINOR.PATCHaN`, `bN`, `rcN`, such as `v1.0.0rc1`) are published as GitHub pre-releases (`--prerelease --latest=false`) without replacing the latest stable release.
 
 ### 3. Rollback
 
