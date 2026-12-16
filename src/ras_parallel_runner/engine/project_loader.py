@@ -9,6 +9,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
@@ -17,7 +18,7 @@ from typing import Any
 import pandas as pd
 from ras_commander import RasPlan, RasPrj, init_ras_project
 
-from ras_parallel_runner.engine._workspace_fs import stale_input_reason
+from ras_parallel_runner.engine._workspace_fs import safe_rmtree, stale_input_reason
 from ras_parallel_runner.engine.external_inputs import terrain_dependencies
 from ras_parallel_runner.models.plan import (
     ExistingResultStatus,
@@ -41,6 +42,8 @@ _CLOUD_DIR_TOKENS = (
 _CLOUD_ENV_VARS = ("OneDrive", "OneDriveCommercial", "OneDriveConsumer")
 _VALID_FLOW_PREFIXES = frozenset({"u", "f", "q"})
 _PLACEHOLDER_REF_VALUES = frozenset({"none", "null"})
+_STAGED_PRJ_OPEN_RETRIES = 12
+_STAGED_PRJ_OPEN_RETRY_DELAY = 0.05
 
 
 @dataclass
@@ -147,6 +150,27 @@ def _stage_project_text_files(project_prj: Path, stage_dir: Path) -> Path:
             shutil.copyfile(entry, stage_dir / name)
 
     return staged_prj
+
+
+def _wait_for_staged_prj_readable(
+    staged_prj: Path,
+    *,
+    retries: int = _STAGED_PRJ_OPEN_RETRIES,
+    retry_delay: float = _STAGED_PRJ_OPEN_RETRY_DELAY,
+) -> None:
+    """Wait briefly for a transient read lock on the newly staged ``.prj`` header."""
+    attempts = max(1, retries)
+    delay = max(0.0, retry_delay)
+    for attempt in range(attempts):
+        try:
+            with staged_prj.open("rb") as fh:
+                fh.read(1)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            if delay > 0:
+                time.sleep(delay * (attempt + 1))
 
 
 @dataclass
@@ -879,8 +903,8 @@ def load_project(
 
     # Stage only small text files into a temporary directory so init_ras_project
     # can NEVER create backups, logs, or modified files inside the source folder.
-    with tempfile.TemporaryDirectory(prefix="ras_pr_load_") as tmp_dir_str:
-        stage_dir = Path(tmp_dir_str)
+    stage_dir = Path(tempfile.mkdtemp(prefix="ras_pr_load_"))
+    try:
         staged_prj = _stage_project_text_files(prj_path, stage_dir)
 
         ras_version_arg: str | None = (
@@ -890,6 +914,7 @@ def load_project(
         )
 
         prj_obj = RasPrj()
+        _wait_for_staged_prj_readable(staged_prj)
         init_ras_project(
             staged_prj,
             ras_version=ras_version_arg,
@@ -1006,6 +1031,13 @@ def load_project(
                     input_dirs=tuple(dict.fromkeys(input_dirs)),
                 )
             )
+    finally:
+        try:
+            safe_rmtree(stage_dir)
+        except OSError as exc:
+            warning = f"Could not remove temporary staging directory {stage_dir}: {exc}"
+            logger.warning("%s", warning)
+            audit.warnings.append(warning)
 
     return ProjectSnapshot(
         project_prj=prj_path,

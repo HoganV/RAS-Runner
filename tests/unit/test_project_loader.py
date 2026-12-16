@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
+import tempfile
 import types
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
@@ -832,3 +834,75 @@ def test_load_project_populates_audited_input_files_and_preserves_flow_declarati
     assert {"DemoModel.p03", "DemoModel.g01", "DemoModel.q01", "Terrain.hdf"}.issubset(p03_names)
     assert "DemoModel.u01" not in p03_names
     assert by_num["03"].existing_status is ExistingResultStatus.COMPLETE
+
+
+@pytest.mark.parametrize("init_fails", [False, True])
+def test_load_project_cleanup_oserror_preserves_outcome_and_warns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    init_fails: bool,
+) -> None:
+    prj = _write_synthetic_project(tmp_path / "CleanupStudy")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    def _failing_safe_rmtree(root: Path, **kwargs: object) -> None:
+        raise PermissionError(13, "Sharing violation", str(root / prj.name))
+
+    monkeypatch.setattr(project_loader, "safe_rmtree", _failing_safe_rmtree)
+    if init_fails:
+        monkeypatch.setattr(
+            project_loader,
+            "init_ras_project",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("original loader failure")),
+        )
+
+    with caplog.at_level(logging.WARNING, logger=project_loader.logger.name):
+        if init_fails:
+            with pytest.raises(RuntimeError, match="original loader failure"):
+                load_project(prj)
+        else:
+            snap = load_project(prj)
+
+    (stage_dir,) = tmp_path.glob("ras_pr_load_*")
+    assert any(str(stage_dir) in rec.getMessage() for rec in caplog.records)
+    if not init_fails:
+        assert len(snap.plans) == 2
+        assert any(str(stage_dir) in w for w in snap.warnings)
+
+
+def test_wait_for_staged_prj_readable_retries_transient_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prj = _write_synthetic_project(tmp_path / "LockedHeader")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    sleeps: list[float] = []
+    monkeypatch.setattr(project_loader.time, "sleep", sleeps.append)
+
+    project_loader._wait_for_staged_prj_readable(prj)
+    assert sleeps == []
+
+    real_open = Path.open
+    remaining = [2]
+
+    def _locking_open(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if self.parent.name.startswith("ras_pr_load_") and self.name == prj.name and remaining[0]:
+            remaining[0] -= 1
+            raise PermissionError(13, "Deny-read lock", str(self))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _locking_open)
+    assert len(load_project(prj).plans) == 2
+    assert len(sleeps) == 2
+
+    sleeps.clear()
+    remaining[0] = project_loader._STAGED_PRJ_OPEN_RETRIES
+    monkeypatch.setattr(
+        project_loader,
+        "init_ras_project",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("init must not run")),
+    )
+    with pytest.raises(PermissionError, match="Deny-read lock"):
+        load_project(prj)
+    assert len(sleeps) == project_loader._STAGED_PRJ_OPEN_RETRIES - 1
