@@ -4,6 +4,10 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+### Fixed
+
+- Log worker and plan filters now list choices in ascending alphanumeric order, with **All** first.
+
 ## [1.0.0rc2] - 2026-12-16
 
 ### Fixed

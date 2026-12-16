@@ -454,6 +454,48 @@ def test_log_console_filtering_ring_buffer_and_export(qapp, tmp_path: Path) -> N
         console.close()
 
 
+def test_log_console_orders_filter_choices_and_keeps_selection(qapp) -> None:
+    console = LogConsole()
+    try:
+        # Worker and plan shortcuts can select IDs before their first messages.
+        console.set_worker_filter(10)
+        console.set_plan_filter("A10")
+        assert console.worker_combo.currentData() == 10
+        assert console.plan_combo.currentData() == "A10"
+
+        events = [
+            (10, "A10", "Started"),
+            (8, "p10", "Queued"),
+            (2, "A10", "Preparing"),
+            (10, "A2", "Reading"),
+            (1, "02", "Checking"),
+            (2, "p01", "Waiting"),
+            (10, "A10", "Finished"),
+        ]
+        for worker, plan, text in events:
+            console.append_info(text, worker_id=worker, plan_number=plan)
+
+        workers = console.worker_combo
+        plans = console.plan_combo
+        assert workers.itemText(0) == "All Workers"
+        assert plans.itemText(0) == "All Plans"
+        assert [workers.itemData(i) for i in range(workers.count())] == [None, 1, 2, 8, 10]
+        expected_plans = [None, "p01", "02", "p10", "A2", "A10"]
+        assert [plans.itemData(i) for i in range(plans.count())] == expected_plans
+        assert workers.currentData() == 10
+        assert plans.currentData() == "A10"
+        assert console.visible_count == 2
+        lines = console.text_edit.toPlainText().splitlines()
+        assert [line.rsplit(" ", 1)[-1] for line in lines] == ["Started", "Finished"]
+
+        workers.setCurrentIndex(0)
+        plans.setCurrentIndex(0)
+        lines = console.text_edit.toPlainText().splitlines()
+        assert [line.rsplit(" ", 1)[-1] for line in lines] == [text for _, _, text in events]
+    finally:
+        console.close()
+
+
 def test_tcu_qa_and_settings_dialogs_contracts(qapp, tmp_path: Path) -> None:
     ras_exe = tmp_path / "Ras.exe"
     ras_exe.write_bytes(b"stub")
