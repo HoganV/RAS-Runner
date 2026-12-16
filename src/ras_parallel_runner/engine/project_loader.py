@@ -42,8 +42,8 @@ _CLOUD_DIR_TOKENS = (
 _CLOUD_ENV_VARS = ("OneDrive", "OneDriveCommercial", "OneDriveConsumer")
 _VALID_FLOW_PREFIXES = frozenset({"u", "f", "q"})
 _PLACEHOLDER_REF_VALUES = frozenset({"none", "null"})
-_STAGED_PRJ_OPEN_RETRIES = 12
-_STAGED_PRJ_OPEN_RETRY_DELAY = 0.05
+_STAGED_FILES_OPEN_ATTEMPTS = 19
+_STAGED_FILES_OPEN_RETRY_DELAY = 0.05
 
 
 @dataclass
@@ -152,25 +152,27 @@ def _stage_project_text_files(project_prj: Path, stage_dir: Path) -> Path:
     return staged_prj
 
 
-def _wait_for_staged_prj_readable(
-    staged_prj: Path,
-    *,
-    retries: int = _STAGED_PRJ_OPEN_RETRIES,
-    retry_delay: float = _STAGED_PRJ_OPEN_RETRY_DELAY,
-) -> None:
-    """Wait briefly for a transient read lock on the newly staged ``.prj`` header."""
-    attempts = max(1, retries)
-    delay = max(0.0, retry_delay)
-    for attempt in range(attempts):
-        try:
-            with staged_prj.open("rb") as fh:
-                fh.read(1)
+def _wait_for_staged_files_readable(stage_dir: Path) -> None:
+    """Check staged text files with one retry budget for transient read locks."""
+    with os.scandir(stage_dir) as entries:
+        pending = [Path(entry.path) for entry in entries if entry.is_file(follow_symlinks=False)]
+
+    for attempt in range(1, _STAGED_FILES_OPEN_ATTEMPTS + 1):
+        still_locked: list[Path] = []
+        for path in pending:
+            try:
+                with path.open("rb") as fh:
+                    fh.read(1)
+            except PermissionError as exc:
+                if attempt == _STAGED_FILES_OPEN_ATTEMPTS:
+                    if exc.filename:
+                        raise
+                    raise PermissionError(exc.errno, exc.strerror or str(exc), str(path)) from exc
+                still_locked.append(path)
+        if not still_locked:
             return
-        except PermissionError:
-            if attempt + 1 >= attempts:
-                raise
-            if delay > 0:
-                time.sleep(delay * (attempt + 1))
+        pending = still_locked
+        time.sleep(_STAGED_FILES_OPEN_RETRY_DELAY * attempt)
 
 
 @dataclass
@@ -914,7 +916,7 @@ def load_project(
         )
 
         prj_obj = RasPrj()
-        _wait_for_staged_prj_readable(staged_prj)
+        _wait_for_staged_files_readable(stage_dir)
         init_ras_project(
             staged_prj,
             ras_version=ras_version_arg,
