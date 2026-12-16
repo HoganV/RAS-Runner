@@ -209,6 +209,11 @@ def _draw_play(p: QPainter, _c: QColor) -> None:
     p.drawPath(_poly([(7.2, 5.2), (18.8, 12.0), (7.2, 18.8)], closed=True))
 
 
+def _draw_pause(p: QPainter, _c: QColor) -> None:
+    for x in (8.0, 16.0):
+        p.drawLine(QPointF(x, 5.8), QPointF(x, 18.2))
+
+
 def _draw_stop(p: QPainter, _c: QColor) -> None:
     p.drawRoundedRect(QRectF(5.8, 5.8, 12.4, 12.4), 2.2, 2.2)
 
@@ -380,6 +385,7 @@ _REGISTRY: dict[str, _DrawFn] = {
     "log": _draw_log,
     "menu": _draw_menu,
     "more": _draw_more,
+    "pause": _draw_pause,
     "play": _draw_play,
     "plus": _draw_plus,
     "refresh": _draw_refresh,

@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from ras_parallel_runner.models import PlanProgressEvent, WorkerStatusEvent
 from ras_parallel_runner.ui.design import TOKENS
+from ras_parallel_runner.ui.engine_adapter import PAUSE_STAGES, PAUSED_STAGE
 from ras_parallel_runner.ui.formatting import format_duration
 
 _TRAILING_PERCENT_SUFFIX_RE = re.compile(r"\s+\((\d{1,3})%\)$")
@@ -49,6 +50,8 @@ class _ElidingLabel(QLabel):
         if match is not None:
             suffix = match.group(0)
             prefix = text[: match.start()]
+            if prefix in PAUSE_STAGES:
+                return metrics.elidedText(prefix, Qt.TextElideMode.ElideRight, avail)
             suffix_width = metrics.horizontalAdvance(suffix)
             if prefix and avail > suffix_width:
                 elided_prefix = metrics.elidedText(
@@ -79,6 +82,8 @@ class WorkerCard(QFrame):
         super().__init__(parent)
         self.worker_id = worker_id
         self._plan_number: str | None = None
+        self._stage = "Idle"
+        self._percent: int | None = None
         self._started_at: datetime | None = None
         self._selected: bool = False
 
@@ -150,6 +155,7 @@ class WorkerCard(QFrame):
         active_changed = active != (self._plan_number is not None)
         if plan_changed:
             self._plan_number = plan_number
+            self._percent = None
             self._started_at = datetime.now() if active else None
             self.elapsed_label.setText(format_duration(0.0) if active else "--:--")
         if active_changed:
@@ -157,7 +163,8 @@ class WorkerCard(QFrame):
 
         if plan_number is None:
             self.title_label.setText(f"W{self.worker_id}")
-            self.status_label.setText(status_text or "Idle")
+            self._stage = status_text or "Idle"
+            self.status_label.setText(self._stage)
             self._set_bar_value(0)
             self._update_tooltips()
             return
@@ -168,15 +175,24 @@ class WorkerCard(QFrame):
         suffix = _TRAILING_PERCENT_SUFFIX_RE.search(stage)
         if suffix:
             self.set_progress(stage[: suffix.start()], float(suffix[1]))
-        elif plan_changed or stage != _TRAILING_PERCENT_SUFFIX_RE.sub("", self.status_label.text()):
+        elif plan_changed or stage != self._stage:
             self.set_progress(stage, None)
 
+    @property
+    def paused(self) -> bool:
+        return self._plan_number is not None and self._stage == PAUSED_STAGE
+
     def set_progress(self, stage: str, percent: float | None) -> None:
-        value = None if percent is None else max(0, min(100, round(percent)))
-        stage = stage or _TRAILING_PERCENT_SUFFIX_RE.sub("", self.status_label.text())
-        suffix = "" if value is None else f" ({value}%)"
-        self.status_label.setText(f"{stage}{suffix}")
-        self._set_bar_value(value)
+        was_paused = self.paused
+        self._stage = stage or self._stage
+        pause_status = self._stage in PAUSE_STAGES
+        if not pause_status or percent is not None:
+            self._percent = None if percent is None else max(0, min(100, round(percent)))
+        suffix = "" if self._percent is None else f" ({self._percent}%)"
+        self.status_label.setText(f"{self._stage}{suffix}")
+        self._set_bar_value((self._percent or 0) if pause_status else self._percent)
+        if was_paused != self.paused:
+            self._apply_style(active=self._plan_number is not None)
         self._update_tooltips()
 
     def _set_bar_value(self, value: int | None) -> None:
@@ -216,7 +232,7 @@ class WorkerCard(QFrame):
         self.status_label.setToolTip(stage_text)
         self.title_label.setToolTip(header)
         self.progress_bar.setAccessibleDescription(stage_text)
-        state_desc = "filtered" if self._selected else ("active" if self._plan_number else "idle")
+        state_desc = "filtered" if self._selected else ("assigned" if self._plan_number else "idle")
         self.setAccessibleDescription(f"{header}, {stage_text}, {state_desc}")
 
     def _apply_style(self, *, active: bool) -> None:
@@ -257,6 +273,10 @@ class WorkerCard(QFrame):
             elapsed_fg = t.subtle
             track_bg = "#E8EEF3"
             chunk_bg = "#9FB4C4"
+
+        if self.paused:
+            status_fg = t.notice_fg
+            chunk_bg = "#D9820B"
 
         self.setStyleSheet(
             f"QFrame#workerCard {{"
@@ -436,6 +456,9 @@ class WorkerStrip(QWidget):
         active = sum(1 for card in self._cards.values() if card._plan_number is not None)
         slot_word = "slot" if total == 1 else "slots"
         base = f"{total} {slot_word} ready" if active == 0 else f"{active} / {total} active"
+        paused = sum(card.paused for card in self._cards.values())
+        if paused:
+            base += f" · {paused} paused"
         if self._selected_worker is not None:
             self.summary_label.setText(f"{base} · Filtering W{self._selected_worker}")
         else:

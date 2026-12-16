@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QStatusBar,
     QTableView,
@@ -67,6 +68,7 @@ from ras_parallel_runner.models import (
 )
 from ras_parallel_runner.ui.design import TOKENS, apply_design
 from ras_parallel_runner.ui.engine_adapter import (
+    PAUSED_STAGE,
     EngineServices,
     HardwareInfoLike,
     ProjectSnapshotLike,
@@ -107,6 +109,12 @@ from ras_parallel_runner.ui.workflow_shell import WorkflowShell
 logger = logging.getLogger(__name__)
 
 _GEOMETRY_STAGE = "Geometry Preprocessor"
+_PAUSE_TOOLTIP = (
+    "Pause all holds the queue and requests native pause on supported local "
+    "computations. Pre- and post-processing may finish. The maximum runtime "
+    "excludes confirmed pause time. Resume all releases the queue and requests "
+    "that paused computations resume."
+)
 
 _STAGE_TO_FOOTER_INDEX: dict[str, int] = {
     "plans": 0,
@@ -326,6 +334,7 @@ class MainWindow(QMainWindow):
 
         self._run_generation: int = 0
         self._is_running: bool = False
+        self._queue_held: bool = False
         self._stop_requested: bool = False
         self._cancel_requested: bool = False
         self._pending_close: bool = False
@@ -626,9 +635,11 @@ class MainWindow(QMainWindow):
 
         self._monitor_footer_status = QLabel("Batch running...", monitor_footer)
         self._monitor_footer_status.setObjectName("muted")
-        mf_layout.addWidget(self._monitor_footer_status)
-
-        mf_layout.addStretch(1)
+        self._monitor_footer_status.setWordWrap(True)
+        status_size_policy = self._monitor_footer_status.sizePolicy()
+        status_size_policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
+        self._monitor_footer_status.setSizePolicy(status_size_policy)
+        mf_layout.addWidget(self._monitor_footer_status, 1)
 
         self.lower_workers_btn = QPushButton("Reduce workers…", monitor_footer)
         self.lower_workers_btn.setObjectName("secondary")
@@ -636,11 +647,19 @@ class MainWindow(QMainWindow):
         self.lower_workers_btn.clicked.connect(self._reduce_workers)
         mf_layout.addWidget(self.lower_workers_btn)
 
+        self.pause_btn = QPushButton("Pause all", monitor_footer)
+        self.pause_btn.setObjectName("secondary")
+        self.pause_btn.setIconSize(QSize(15, 15))
+        self.pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pause_btn.clicked.connect(self._toggle_pause)
+        mf_layout.addWidget(self.pause_btn)
+
         self.stop_btn = QPushButton("Stop after current", monitor_footer)
         self.stop_btn.setObjectName("secondary")
         self.stop_btn.setAccessibleName("Stop batch after currently running plans finish")
         self.stop_btn.setToolTip(
-            "Let active workers finish their current plans, then stop without starting more."
+            "Release active pauses and let workers finish their current plans without "
+            "starting more."
         )
         self.stop_btn.setIcon(icon("stop", color=TOKENS.muted, size=15))
         self.stop_btn.setIconSize(QSize(15, 15))
@@ -798,6 +817,10 @@ class MainWindow(QMainWindow):
         prev_stage = self._stage
         self._stage = stage
         self.shell.set_stage(stage)
+        self.shell.footer.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred if stage == "monitor" else QSizePolicy.Policy.Fixed,
+        )
         if stage == "setup":
             self._budget_timer.start()
         else:
@@ -1738,7 +1761,6 @@ class MainWindow(QMainWindow):
         )
         if accepted and scheduler is self._active_scheduler and scheduler.lower_worker_limit(limit):
             self._live_workers = limit
-            self._monitor_footer_status.setText(f"Worker limit: {limit} after active plans finish")
             self._refresh_table_page_subtitle("monitor")
             self._update_controls_state()
 
@@ -2040,6 +2062,7 @@ class MainWindow(QMainWindow):
         self._live_workers = config.max_workers
         self._last_manifest_path = None
         self._is_running = True
+        self._queue_held = False
         self._stop_requested = False
         self._cancel_requested = False
         self._batch_started_at = datetime.now()
@@ -2058,10 +2081,6 @@ class MainWindow(QMainWindow):
 
         self._update_batch_progress_bar()
         self.batch_elapsed_label.setText("Elapsed: 00:00")
-        self._monitor_footer_status.setText(
-            f"Running {_plural(len(selected_numbers), 'plan')} "
-            f"across {_plural(config.max_workers, 'worker')}"
-        )
 
         self.log_console.append_info(
             f"Starting batch: {_plural(len(selected_numbers), 'plan')}, "
@@ -2091,10 +2110,77 @@ class MainWindow(QMainWindow):
         self._run_thread.start()
         return True
 
+    def _toggle_pause(self) -> None:
+        scheduler = self._active_scheduler
+        if scheduler is None or not self.pause_btn.isEnabled():
+            return
+        try:
+            accepted = scheduler.resume_all() if self._queue_held else scheduler.pause_all()
+        except Exception as exc:
+            self.log_console.append_info(f"Pause/resume request error: {exc}", level="ERROR")
+            return
+        if accepted:
+            self._queue_held = not self._queue_held
+            self._update_pause_control()
+            self._update_monitor_footer()
+
+    def _update_pause_control(self) -> None:
+        config = self._last_batch_config
+        scheduler = self._active_scheduler
+        is_remote = config is not None and config.remote_profile is not None
+        self.pause_btn.setEnabled(
+            self._show_live_progress()
+            and not self._stop_requested
+            and config is not None
+            and not is_remote
+            and callable(getattr(scheduler, "pause_all", None))
+            and callable(getattr(scheduler, "resume_all", None))
+        )
+        tooltip = "Pause all is unavailable for remote runs." if is_remote else _PAUSE_TOOLTIP
+        if self.pause_btn.toolTip() != tooltip:
+            self.pause_btn.setToolTip(tooltip)
+            self.pause_btn.setAccessibleDescription(tooltip)
+        text = "Resume all" if self._queue_held else "Pause all"
+        if self.pause_btn.accessibleName() != text:
+            self.pause_btn.setText(text)
+            self.pause_btn.setAccessibleName(text)
+            self.pause_btn.setIcon(icon("play" if self._queue_held else "pause", size=15))
+
+    def _update_monitor_footer(self) -> None:
+        config = self._last_batch_config
+        if self._batch_had_error:
+            text = "Batch failed"
+        elif self._batch_finished_received:
+            text = "Batch finished"
+        elif self._cancel_requested:
+            text = "Cancelling all active plans..."
+        elif self._stop_requested:
+            text = "Stopping after active plans finish..."
+        elif self._queue_held:
+            running = confirmed = 0
+            for number in self._batch_plan_numbers:
+                job = self.plan_model.job_for_plan(number)
+                if job is not None and job.state is PlanState.RUNNING:
+                    running += 1
+                    confirmed += job.stage == PAUSED_STAGE
+            text = f"Queue held · {confirmed} confirmed paused · {running - confirmed} unconfirmed"
+        elif not self._is_running or config is None:
+            text = ""
+        elif self._live_workers < config.max_workers:
+            text = f"Worker limit: {self._live_workers} after active plans finish"
+        else:
+            text = (
+                f"Running {_plural(self._batch_total_plans, 'plan')} "
+                f"across {_plural(self._live_workers, 'worker')}"
+            )
+        if self._monitor_footer_status.text() != text:
+            self._monitor_footer_status.setText(text)
+
     def stop_after_current(self) -> None:
         if not self._is_running or self._stop_requested or self._active_scheduler is None:
             return
         self._stop_requested = True
+        self._queue_held = False
         try:
             self._active_scheduler.stop_after_current()
         except Exception as exc:
@@ -2103,7 +2189,6 @@ class MainWindow(QMainWindow):
             "Graceful stop requested: active workers will finish; queued plans will not start.",
             level="WARNING",
         )
-        self._monitor_footer_status.setText("Stopping after active plans finish...")
         self.statusBar().showMessage("Stopping after current active plans finish...")
         self._update_controls_state()
 
@@ -2112,6 +2197,7 @@ class MainWindow(QMainWindow):
             return
         self._cancel_requested = True
         self._stop_requested = True
+        self._queue_held = False
         self.worker_strip.reset_all()
         self._update_batch_progress_bar()
         try:
@@ -2121,7 +2207,6 @@ class MainWindow(QMainWindow):
         self.log_console.append_info(
             "Immediate cancellation requested for all active workers.", level="WARNING"
         )
-        self._monitor_footer_status.setText("Cancelling all active plans...")
         self.statusBar().showMessage("Cancelling all active plans...")
         self._update_controls_state()
 
@@ -2171,6 +2256,8 @@ class MainWindow(QMainWindow):
                 )
             ):
                 self._update_batch_progress_bar()
+            elif self._queue_held and previous_stage != job.stage:
+                self._update_monitor_footer()
             return
 
         if isinstance(event, PlanFinishedEvent):
@@ -2191,6 +2278,7 @@ class MainWindow(QMainWindow):
 
         if isinstance(event, BatchFinishedEvent):
             self._batch_finished_received = True
+            self._queue_held = False
             self.worker_strip.reset_all()
             if event.manifest_path is not None:
                 self._last_manifest_path = event.manifest_path
@@ -2240,6 +2328,7 @@ class MainWindow(QMainWindow):
         meta = f"{geometry} · {text}" if geometry else text
         self.table_page.monitor_progress_meta.setText(meta)
         self.batch_progress_bar.setAccessibleDescription(meta)
+        self._update_monitor_footer()
 
     def _batch_geometry_context(self) -> str:
         tags: dict[str, None] = {}
@@ -2284,6 +2373,7 @@ class MainWindow(QMainWindow):
         if run_gen != self._run_generation:
             return
         self._batch_had_error = True
+        self._queue_held = False
         self.worker_strip.reset_all()
         fallback_state = PlanState.CANCELLED if self._cancel_requested else PlanState.FAILED
         updated = self.plan_model.mark_unfinished_plans(
@@ -2292,6 +2382,7 @@ class MainWindow(QMainWindow):
         for plan_num in updated:
             self._record_terminal_plan(plan_num, fallback_state)
         self._update_batch_progress_bar()
+        self._update_pause_control()
         self.log_console.append_info(f"Batch scheduler error: {error_msg}", level="ERROR")
         self.statusBar().showMessage(f"Batch failed: {error_msg}")
 
@@ -2303,6 +2394,7 @@ class MainWindow(QMainWindow):
         was_cancelled = self._cancel_requested
         was_stopped = self._stop_requested
         self._is_running = False
+        self._queue_held = False
         self._stop_requested = False
         self._cancel_requested = False
         self._active_scheduler = None
@@ -2778,6 +2870,8 @@ class MainWindow(QMainWindow):
             self.setup_page.set_validation_message("")
 
         self.stop_btn.setEnabled(self._is_running and not self._stop_requested)
+        self._update_pause_control()
+        self._update_monitor_footer()
         self.lower_workers_btn.setEnabled(
             self._is_running and not self._stop_requested and self._live_workers > 1
         )

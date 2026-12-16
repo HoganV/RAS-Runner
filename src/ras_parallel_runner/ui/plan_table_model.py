@@ -33,6 +33,7 @@ from ras_parallel_runner.models import (
     PlanState,
     PlanStateEvent,
 )
+from ras_parallel_runner.ui.engine_adapter import PAUSE_STAGES, PAUSED_STAGE, RESUMING_STAGE
 from ras_parallel_runner.ui.formatting import (
     DEFAULT_VOL_ERROR_PCT_WARN,
     default_wsel_threshold,
@@ -503,14 +504,17 @@ class PlanTableModel(QAbstractTableModel):
         if job.started_at is None:
             job.started_at = datetime.now()
         job.worker_id = event.worker_id
-        job.progress_percent = event.percent
+        pause_status = job.state is PlanState.RUNNING and event.stage in PAUSE_STAGES
+        if not pause_status or event.percent is not None:
+            job.progress_percent = event.percent
         if job.state is PlanState.PREPROCESSING:
             job.stage = event.stage or job.stage
             job.status_message = job.stage
         else:
             job.stage = event.stage
-            job.sim_time = event.sim_time
-            job.eta_seconds = event.eta_seconds
+            if not pause_status or event.sim_time:
+                job.sim_time = event.sim_time
+            job.eta_seconds = None if pause_status else event.eta_seconds
         self._emit_row_changed(row, first_col=self.COL_STATUS, last_col=self.COL_ELAPSED)
 
     def apply_finished_event(self, event: PlanFinishedEvent) -> None:
@@ -551,6 +555,8 @@ class PlanTableModel(QAbstractTableModel):
             job.progress_percent = job.eta_seconds = None
         elif worker_id is not None and job.state is not PlanState.CANCELLED:
             job.worker_id = worker_id
+        if state is not PlanState.RUNNING and job.stage in PAUSE_STAGES:
+            job.stage = state_display_label(state)
         job.state = state
 
     def tick_elapsed(self) -> None:
@@ -578,7 +584,11 @@ class PlanTableModel(QAbstractTableModel):
         if col == self.COL_EXISTING:
             return existing_status_label(desc.existing_status)
         if col == self.COL_STATUS:
-            label = state_display_label(job.state)
+            label = (
+                job.stage
+                if job.state is PlanState.RUNNING and job.stage in {PAUSED_STAGE, RESUMING_STAGE}
+                else state_display_label(job.state)
+            )
             if job.worker_id is not None and is_active_state(job.state):
                 return f"{label} (W{job.worker_id})"
             return label
@@ -618,7 +628,7 @@ class PlanTableModel(QAbstractTableModel):
             parts.append(job.stage)
         if job.progress_percent is not None:
             parts.append(f"{int(round(job.progress_percent))}%")
-        elif is_active_state(job.state):
+        elif is_active_state(job.state) and job.stage not in PAUSE_STAGES:
             parts.append("Running...")
         if job.eta_seconds is not None and job.eta_seconds > 0:
             parts.append(f"ETA {format_duration(job.eta_seconds)}")
@@ -659,7 +669,9 @@ class PlanTableModel(QAbstractTableModel):
             lines.append(f"Prior runtime: {format_duration(desc.prior_runtime_seconds)}")
         if job.sim_time:
             lines.append(f"Simulation time: {job.sim_time}")
-        if job.status_message:
+        if job.state is PlanState.RUNNING and job.stage in PAUSE_STAGES:
+            lines.append(f"Detail: {job.stage}")
+        elif job.status_message:
             lines.append(f"Detail: {job.status_message}")
         if job.qa.volume_error_pct is not None or job.qa.max_wsel_error is not None:
             lines.append(
@@ -854,7 +866,7 @@ class ProgressBarDelegate(QStyledItemDelegate):
                 bar_text = display_text
             elif stage and fm.horizontalAdvance(f"{stage} {pct_text}") <= avail_width:
                 bar_text = f"{stage} {pct_text}"
-            elif state is PlanState.PREPROCESSING:
+            elif state is PlanState.PREPROCESSING or stage in PAUSE_STAGES:
                 bar_text = fm.elidedText(display_text, Qt.TextElideMode.ElideRight, avail_width)
             else:
                 bar_text = pct_text
@@ -863,7 +875,7 @@ class ProgressBarDelegate(QStyledItemDelegate):
             bar_text = fm.elidedText(display_text, Qt.TextElideMode.ElideRight, avail_width)
         bar_option.text = bar_text
 
-        if is_active_state(state) and percent is None:
+        if is_active_state(state) and percent is None and stage not in PAUSE_STAGES:
             bar_option.minimum = 0
             bar_option.maximum = 0
             bar_option.progress = 0
