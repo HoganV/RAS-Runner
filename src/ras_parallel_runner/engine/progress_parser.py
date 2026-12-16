@@ -841,6 +841,11 @@ class ProgressParser:
         if self._sim_datetime is not None and parsed_dt < self._sim_datetime:
             return None
 
+        if not self._sim_time_in_window and not self._complete_process_seen:
+            # The first in-window clock supersedes any provisional percentage and ETA.
+            self._percent = 0.0
+            self._eta_seconds = None
+
         self._sim_datetime = parsed_dt
         self._sim_time = formatted_sim_time
         self._sim_time_in_window = True
@@ -857,6 +862,15 @@ class ProgressParser:
 
         match = _EXPLICIT_PERCENT_RE.search(line)
         if not match:
+            return None
+
+        # The native dialog may carry over preprocessing progress without a clock.
+        if (
+            low[: match.start()].rstrip() == "unsteady flow simulation"
+            and match.end() == len(line)
+            and self.sim_window is not None
+            and self.sim_window.total_seconds > 0
+        ):
             return None
 
         try:

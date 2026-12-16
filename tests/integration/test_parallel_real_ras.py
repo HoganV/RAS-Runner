@@ -15,7 +15,7 @@ Optional environment variables:
       (default: ``600``).
     - ``RPR_REQUIRE_LIVE_PROGRESS``: Set to ``1`` on long unsteady samples to
       require multiple distinct progressing ``0 < p < 99`` simulation updates
-      before verification.
+      before verification and validate progress against available simulation clocks.
 
 Results under ``RPR_TEST_ROOT`` are intentionally retained for post-run review.
 """
@@ -363,12 +363,12 @@ def _assert_scratch_empty(scratch_root: Path) -> None:
 
 def _collect_live_progress(
     events: list[object], selected_plans: list[str]
-) -> dict[str, dict[str, Any]]:
-    """Summarize PlanProgressEvent updates observed while RUNNING before VERIFYING."""
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[PlanProgressEvent]]]:
+    """Summarize progress and retain every unsteady RUNNING update before VERIFYING."""
     active: dict[str, PlanState | None] = dict.fromkeys(selected_plans)
     verified: set[str] = set()
     rows: dict[str, list[PlanProgressEvent]] = {p: [] for p in selected_plans}
-    inter: dict[str, list[float]] = {p: [] for p in selected_plans}
+    running_unsteady: dict[str, list[PlanProgressEvent]] = {p: [] for p in selected_plans}
     for ev in events:
         if isinstance(ev, PlanStateEvent) and ev.plan_number in active:
             active[ev.plan_number] = ev.state
@@ -380,13 +380,16 @@ def _collect_live_progress(
                 active[ev.plan_number] is PlanState.RUNNING
                 and ev.plan_number not in verified
                 and ev.stage == "Unsteady Flow Simulation"
-                and ev.percent is not None
-                and 0.0 < ev.percent < 99.0
             ):
-                inter[ev.plan_number].append(round(ev.percent, 2))
+                running_unsteady[ev.plan_number].append(ev)
     out: dict[str, dict[str, Any]] = {}
     for p in selected_plans:
-        evs, pcts = rows[p], inter[p]
+        evs = rows[p]
+        pcts = [
+            round(ev.percent, 2)
+            for ev in running_unsteady[p]
+            if ev.percent is not None and 0.0 < ev.percent < 99.0
+        ]
         head = evs[:: max(1, len(evs) // 10)][:10]
         sampled = head + ([evs[-1]] if evs and evs[-1] not in head else [])
         distinct = list(dict.fromkeys(pcts))
@@ -400,7 +403,40 @@ def _collect_live_progress(
                 {"stage": e.stage, "percent": e.percent, "sim_time": e.sim_time} for e in sampled
             ],
         }
-    return out
+    return out, running_unsteady
+
+
+def _assert_live_clock_progress(events: list[PlanProgressEvent], plan_file: Path) -> None:
+    """Check each available in-window clock against the emitted simulation percent."""
+    from ras_parallel_runner.engine import progress_parser
+
+    window = progress_parser.parse_plan_simulation_window(plan_file)
+    if window is None:
+        return
+
+    previous_time = window.start
+    for ev in events:
+        parts = ev.sim_time.split()
+        if len(parts) != 2:
+            continue
+        sim_time = progress_parser.parse_hecras_datetime(*parts)
+        if sim_time is None or not window.start <= sim_time <= window.end:
+            continue
+        assert sim_time >= previous_time, (
+            f"Plan p{ev.plan_number} simulation clock went backwards: "
+            f"{previous_time} -> {ev.sim_time!r}"
+        )
+        previous_time = sim_time
+        if ev.percent is None:
+            continue
+        elapsed = (sim_time - window.start).total_seconds()
+        expected = min(99.0, 100.0 * elapsed / window.total_seconds)
+        # The emitted timestamp and percentage should agree to 0.01 percentage points.
+        assert math.isclose(ev.percent, expected, rel_tol=0.0, abs_tol=0.01), (
+            f"Plan p{ev.plan_number} simulation progress mismatch at {ev.sim_time!r}: "
+            f"displayed {ev.percent:.4f}%, expected {expected:.4f}% "
+            f"(plan window {window.start} to {window.end}, capped at 99%)"
+        )
 
 
 @pytest.mark.integration
@@ -475,7 +511,7 @@ def test_parallel_real_ras_acceptance() -> None:
 
     try:
         batch_event = batch_scheduler.run()
-        progress_summary = _collect_live_progress(events, params.selected_plans)
+        progress_summary, running_unsteady = _collect_live_progress(events, params.selected_plans)
         progress_path = params.test_root / "live_progress.json"
         progress_path.write_text(json.dumps(progress_summary, indent=2) + "\n", encoding="utf-8")
 
@@ -594,12 +630,15 @@ def test_parallel_real_ras_acceptance() -> None:
         # 7. Opt-in live intermediate simulation progress check (long unsteady samples only).
         if os.environ.get("RPR_REQUIRE_LIVE_PROGRESS") == "1":
             unsteady = [
-                p.plan_number
+                p
                 for p in snapshot.plans
-                if p.plan_number in set(params.selected_plans) and not p.is_steady
+                if p.plan_number in params.selected_plans and not p.is_steady
             ]
             assert unsteady, "RPR_REQUIRE_LIVE_PROGRESS=1 requires at least one unsteady plan."
-            assert any(progress_summary[p]["progressing"] for p in unsteady), (
+            for plan in unsteady:
+                if plan.plan_file is not None:
+                    _assert_live_clock_progress(running_unsteady[plan.plan_number], plan.plan_file)
+            assert any(progress_summary[p.plan_number]["progressing"] for p in unsteady), (
                 f"Expected >=2 distinct progressing 0<p<99 simulation updates before VERIFYING "
                 f"for at least one unsteady plan; see {progress_path}"
             )

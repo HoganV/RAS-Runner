@@ -626,6 +626,11 @@ def test_windows_2d_native_status_line_prefers_in_window_timestamp_else_explicit
         sim_window=None,
         initial_stage="Running HEC-RAS",
     )
+    snap_untimed = no_window_parser.feed_line("Unsteady Flow Simulation 60.0%")
+    assert snap_untimed.stage == "Unsteady Flow Simulation"
+    assert snap_untimed.sim_time == ""
+    assert snap_untimed.percent == pytest.approx(60.0)
+
     snap_none = no_window_parser.feed_line(native_line)
     assert snap_none.stage == "Unsteady Flow Simulation"
     assert snap_none.sim_time == "11FEB2099 02:57:00"
@@ -646,6 +651,75 @@ def test_windows_2d_native_status_line_prefers_in_window_timestamp_else_explicit
     snap_mixed = mixed_parser.feed_line(native_line)
     assert snap_mixed.sim_time == "02JAN1900 12:00:00"
     assert snap_mixed.percent == pytest.approx(50.0)
+
+
+def test_untimed_native_percent_does_not_pin_interleaved_simulation_progress(
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock()
+    window = SimulationWindow(start=datetime(1900, 1, 2), end=datetime(1900, 1, 3))
+    parser = ProgressParser(sim_window=window, clock=clock)
+    bco_file = tmp_path / "Model.bco03"
+
+    parser.feed_line("Geometry Preprocessor 80%")
+    snap = parser.feed_line("Unsteady Flow Simulation 60.0%")
+    assert snap.stage == "Unsteady Flow Simulation"
+    assert snap.percent == 0.0
+    assert snap.sim_time == ""
+    clock.advance(2.0)
+    assert parser.feed_line("Unsteady Flow Simulation 60.0%") == snap
+
+    bco_file.write_text(
+        "COMPUTED STAGES AND DISCHARGES AT T = 3.2222 HOURS - 1/ 2/1900 AT TIME 3:13:20\n",
+        encoding="utf-8",
+    )
+    _, first_step = parser.poll_bco_file(bco_file, notable_only=True)
+    assert first_step.sim_time == "02JAN1900 03:13:20"
+    assert first_step.percent == pytest.approx(11_600 / 86_400 * 100)
+
+    later_step = parser.feed_line("Unsteady Flow Simulation 02JAN1900 04:30:00 18.8%")
+    assert later_step.sim_time == "02JAN1900 04:30:00"
+    assert later_step.percent == pytest.approx(4.5 / 24 * 100)
+
+    with bco_file.open("a", encoding="utf-8") as handle:
+        handle.write(
+            "COMPUTED STAGES AND DISCHARGES AT T = 4.0000 HOURS - 1/ 2/1900 AT TIME 4:00:00\n"
+        )
+    _, late_bco = parser.poll_bco_file(bco_file, notable_only=True)
+    assert late_bco == later_step
+    assert parser.feed_line("Unsteady Flow Simulation 02JAN1900 04:15:00 95.0%") == later_step
+
+
+@pytest.mark.parametrize(
+    "provisional_line",
+    ["80% complete", "Unsteady Flow Simulation 01JAN2024 12:00:00 80.0%"],
+)
+def test_first_in_window_clock_replaces_provisional_percent_and_eta(
+    provisional_line: str,
+) -> None:
+    clock = _FakeClock()
+    window = SimulationWindow(start=datetime(2024, 1, 2), end=datetime(2024, 1, 3))
+    parser = ProgressParser(
+        sim_window=window, clock=clock, initial_stage="Unsteady Flow Simulation"
+    )
+
+    clock.advance(4.0)
+    snap = parser.feed_line(provisional_line)
+    assert snap.percent == pytest.approx(80.0)
+    assert snap.eta_seconds == pytest.approx(1.0)
+    assert snap.sim_time == ""
+
+    clock.advance(1.0)
+    snap = parser.feed_line("Unsteady Flow Simulation 02JAN2024 00:30:00 2.1%")
+    assert snap.percent == pytest.approx(0.5 / 24 * 100)
+    assert snap.sim_time == "02JAN2024 00:30:00"
+    assert snap.eta_seconds is None
+    assert parser.feed_line("90% complete") == snap
+
+    clock.advance(5.0)
+    snap = parser.feed_line("Unsteady Flow Simulation 02JAN2024 06:00:00 25.0%")
+    assert snap.percent == pytest.approx(25.0)
+    assert snap.eta_seconds == pytest.approx(30.0)
 
 
 def test_running_hecras_stage_monotonicity_and_no_sim_time_backslide() -> None:
