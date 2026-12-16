@@ -707,12 +707,13 @@ class PlanTableModel(QAbstractTableModel):
 
 
 class PlanFilterProxyModel(QSortFilterProxyModel):
-    """Text + status category filter proxy over PlanTableModel."""
+    """Text, status and worker filters over PlanTableModel."""
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._text_filter: str = ""
         self._status_filter: str = "all"
+        self._worker_filter: int | None = None
         self.setSortRole(SORT_ROLE)
         self.setDynamicSortFilter(True)
 
@@ -749,6 +750,15 @@ class PlanFilterProxyModel(QSortFilterProxyModel):
 
         self._apply_filter_change(_update)
 
+    def set_worker_filter(self, worker_id: int | None) -> None:
+        if worker_id == self._worker_filter:
+            return
+
+        def _update() -> None:
+            self._worker_filter = worker_id
+
+        self._apply_filter_change(_update)
+
     def filterAcceptsRow(
         self, source_row: int, source_parent: QModelIndex | QPersistentModelIndex
     ) -> bool:
@@ -757,6 +767,9 @@ class PlanFilterProxyModel(QSortFilterProxyModel):
             return True
         job = model.job_at(source_row)
         if job is None:
+            return False
+
+        if self._worker_filter is not None and job.worker_id != self._worker_filter:
             return False
 
         if not self._matches_status(job):

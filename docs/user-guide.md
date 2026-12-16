@@ -157,6 +157,12 @@ time steps from computed `.bco` records (never header metadata) or, when availab
 HEC-RAS Computations dialog. Updates can pause between reported steps, and
 steady-flow progress is indeterminate. Each plan’s ETA is an estimate.
 
+Click a **W1**, **W2**, or other worker card in **Monitor** to show that worker’s
+assigned plans and log messages. The table updates as new plans are assigned.
+Click the same card again to show the whole batch, or click another card to
+switch workers. This view leaves plan checkmarks and batch totals unchanged,
+and **Results** clears the worker filter automatically.
+
 Right-click to promote or cancel one plan. **Reduce workers** lets excess slots
 retire when their current jobs finish. **Stop after current** drains active
 plans. **Cancel all now** terminates local worker trees. An already-started

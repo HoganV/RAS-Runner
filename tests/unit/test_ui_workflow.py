@@ -15,6 +15,7 @@ from ras_parallel_runner.engine.ras_discovery import RasInstallation
 from ras_parallel_runner.models import (
     AffinityMode,
     BatchFinishedEvent,
+    LogEvent,
     OutputMode,
     PlanFinishedEvent,
     PlanProgressEvent,
@@ -493,6 +494,87 @@ def test_live_monitor_locks_to_selected_subset_ignoring_plans_filters(
         allow_finish.set()
         _wait_until(qapp, lambda: not win._is_running)
     finally:
+        allow_finish.set()
+        if win._is_running:
+            _wait_until(qapp, lambda: not win._is_running)
+        win.close()
+
+
+def test_monitor_worker_card_filters_table_and_log_until_results(qapp, tmp_path: Path) -> None:
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "WorkerFilterStudy")
+    allow_assignment = threading.Event()
+    allow_finish = threading.Event()
+    batch_plans = {"02", "03", "04"}
+    first_log = "First worker started"
+    second_log = "Second worker started"
+    later_log = "First worker received the next plan"
+    metrics = PlanQaMetrics(completion_verified=True)
+
+    def run(_scheduler: _FakeScheduler, emit: Callable[[object], None]) -> None:
+        emit(WorkerStatusEvent(1, "02", "Running"))
+        emit(PlanStateEvent("02", PlanState.RUNNING, worker_id=1))
+        emit(LogEvent("10:15:00", "INFO", first_log, worker_id=1, plan_number="02"))
+        emit(WorkerStatusEvent(2, "03", "Running"))
+        emit(PlanStateEvent("03", PlanState.RUNNING, worker_id=2))
+        emit(PlanStateEvent("04", PlanState.QUEUED))
+        emit(LogEvent("10:15:01", "INFO", second_log, worker_id=2, plan_number="03"))
+
+        allow_assignment.wait(timeout=5.0)
+        emit(PlanFinishedEvent("02", PlanState.COMPLETED, metrics))
+        emit(WorkerStatusEvent(1, "04", "Running"))
+        emit(PlanStateEvent("04", PlanState.RUNNING, worker_id=1))
+        emit(LogEvent("10:15:02", "INFO", later_log, worker_id=1, plan_number="04"))
+
+        allow_finish.wait(timeout=5.0)
+        for plan_number in ("03", "04"):
+            emit(PlanFinishedEvent(plan_number, PlanState.COMPLETED, metrics))
+        emit(BatchFinishedEvent(summary={"completed": 3}, manifest_path=None))
+
+    def log_text() -> str:
+        return win.log_console.text_edit.toPlainText()
+
+    def assert_view(plans: set[str], logs: set[str], done: int) -> None:
+        assert _visible_plan_numbers(win) == plans
+        assert {line for line in (first_log, second_log, later_log) if line in log_text()} == logs
+        assert set(win.plan_model.selected_plan_numbers()) == batch_plans
+        assert win.batch_progress_bar.maximum() == len(batch_plans)
+        assert win.batch_progress_bar.value() == done
+
+    services.scheduler_on_run = run
+    try:
+        _load_project(qapp, win, prj)
+        _select_only_plans(win, batch_plans)
+        win.setup_btn.click()
+        win.resource_panel.workers_spin.setValue(2)
+        win.run_btn.click()
+        _wait_until(qapp, lambda: win._stage == "monitor" and second_log in log_text())
+
+        w1 = win.worker_strip._cards[1]
+        w2 = win.worker_strip._cards[2]
+        assert w1.isVisible() and w2.isVisible()
+        assert_view(batch_plans, {first_log, second_log}, done=0)
+
+        QTest.mouseClick(w1, Qt.MouseButton.LeftButton)
+        assert_view({"02"}, {first_log}, done=0)
+
+        allow_assignment.set()
+        _wait_until(qapp, lambda: later_log in log_text())
+        assert_view({"02", "04"}, {first_log, later_log}, done=1)
+
+        QTest.mouseClick(w2, Qt.MouseButton.LeftButton)
+        assert_view({"03"}, {second_log}, done=1)
+
+        QTest.mouseClick(w2, Qt.MouseButton.LeftButton)
+        assert_view(batch_plans, {first_log, second_log, later_log}, done=1)
+
+        # Leave a worker selected so the transition itself must clear the filter.
+        QTest.mouseClick(w2, Qt.MouseButton.LeftButton)
+        assert_view({"03"}, {second_log}, done=1)
+        allow_finish.set()
+        _wait_until(qapp, lambda: not win._is_running and win._stage == "results")
+        assert_view(batch_plans, {first_log, second_log, later_log}, done=3)
+    finally:
+        allow_assignment.set()
         allow_finish.set()
         if win._is_running:
             _wait_until(qapp, lambda: not win._is_running)

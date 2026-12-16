@@ -797,6 +797,9 @@ class MainWindow(QMainWindow):
             return
         prev_stage = self._stage
         self._stage = stage
+        if stage != "monitor":
+            self.worker_strip.clear_selection()
+            self.plan_proxy.set_worker_filter(None)
         self.shell.set_stage(stage)
         if stage == "setup":
             self._budget_timer.start()
@@ -1810,8 +1813,10 @@ class MainWindow(QMainWindow):
         self.resource_panel.set_budget_assessment(level, msg)
 
     def _on_worker_card_selected(self, worker_id: object) -> None:
-        self.log_console.set_worker_filter(worker_id if isinstance(worker_id, int) else None)
-        if isinstance(worker_id, int) and self.log_dialog.isVisible():
+        selected_worker = worker_id if isinstance(worker_id, int) else None
+        self.plan_proxy.set_worker_filter(selected_worker if self._stage == "monitor" else None)
+        self.log_console.set_worker_filter(selected_worker)
+        if selected_worker is not None and self.log_dialog.isVisible():
             self.log_dialog.raise_()
 
     # ------------------------------------------------------------------
