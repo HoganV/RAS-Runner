@@ -797,6 +797,9 @@ class MainWindow(QMainWindow):
             return
         prev_stage = self._stage
         self._stage = stage
+        if stage != "monitor":
+            self.worker_strip.clear_selection()
+            self.plan_proxy.set_worker_filter(None)
         self.shell.set_stage(stage)
         if stage == "setup":
             self._budget_timer.start()
@@ -1645,6 +1648,14 @@ class MainWindow(QMainWindow):
 
     def open_qa_dialog(self, job: PlanJob) -> PlanQaDialog:
         """Open the modal QA & failure details dialog for a plan."""
+        visible_plans: list[tuple[PlanJob, float, float]] = []
+        for row in range(self.plan_proxy.rowCount()):
+            source = self.plan_proxy.mapToSource(self.plan_proxy.index(row, 0))
+            visible_job = self.plan_model.job_at(source.row())
+            if visible_job is not None:
+                visible_plans.append(
+                    (visible_job, *self.plan_model.qa_thresholds_for(visible_job.plan_number))
+                )
         max_vol, max_wsel = self.plan_model.qa_thresholds_for(job.plan_number)
         is_metric = self._snapshot.is_metric if self._snapshot is not None else False
         dialog = PlanQaDialog(
@@ -1653,6 +1664,7 @@ class MainWindow(QMainWindow):
             max_vol_warn=max_vol,
             max_wsel_warn=max_wsel,
             parent=self,
+            visible_plans=visible_plans,
         )
         dialog.exec()
         return dialog
@@ -1810,8 +1822,10 @@ class MainWindow(QMainWindow):
         self.resource_panel.set_budget_assessment(level, msg)
 
     def _on_worker_card_selected(self, worker_id: object) -> None:
-        self.log_console.set_worker_filter(worker_id if isinstance(worker_id, int) else None)
-        if isinstance(worker_id, int) and self.log_dialog.isVisible():
+        selected_worker = worker_id if isinstance(worker_id, int) else None
+        self.plan_proxy.set_worker_filter(selected_worker if self._stage == "monitor" else None)
+        self.log_console.set_worker_filter(selected_worker)
+        if selected_worker is not None and self.log_dialog.isVisible():
             self.log_dialog.raise_()
 
     # ------------------------------------------------------------------

@@ -7,14 +7,18 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QModelIndex, Qt, QTimer
+from PySide6.QtCore import QModelIndex, Qt, QThreadPool, QTimer
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QInputDialog, QLabel, QPushButton
 
+from ras_parallel_runner.engine.hdf_qa import _Runtime
+from ras_parallel_runner.engine.qa_details import QaDetails
 from ras_parallel_runner.engine.ras_discovery import RasInstallation
 from ras_parallel_runner.models import (
     AffinityMode,
     BatchFinishedEvent,
+    LogEvent,
     OutputMode,
     PlanFinishedEvent,
     PlanProgressEvent,
@@ -285,6 +289,145 @@ def test_results_keep_run_thresholds_after_settings_change(
         win.close()
 
 
+def test_qa_plan_switch_uses_visible_table_order_and_updates_summary(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    win, _, prj, _ = _setup_window(qapp, tmp_path, "QaSummary")
+    monkeypatch.setattr(QDialog, "exec", QDialog.show)
+    opened_folders = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", opened_folders.append)
+    try:
+        _load_project(qapp, win, prj)
+        model = win.plan_model
+        output, failed = tmp_path / "output", tmp_path / "failed"
+        output.mkdir()
+        failed.mkdir()
+        diagnostic_hdf = failed / "QaSummary.p03.hdf"
+        diagnostic_hdf.touch()
+        model.set_thresholds(is_metric=False, max_vol_warn=1.0, max_wsel_warn=0.1)
+        model.prepare_for_run(["02"])
+        model.apply_finished_event(PlanFinishedEvent(
+            "02", PlanState.COMPLETED, PlanQaMetrics(
+                completion_verified=True, volume_error_pct=0.25,
+                output_hdf=output / "QaSummary.p02.hdf", compute_messages_tail=["Design log"],
+            ),
+        ))
+        model.set_thresholds(is_metric=False, max_vol_warn=2.0, max_wsel_warn=0.5)
+        model.prepare_for_run(["03"])
+        model.apply_finished_event(PlanFinishedEvent(
+            "03", PlanState.FAILED, PlanQaMetrics(
+                volume_error_pct=3.5, retained_worker_dir=failed,
+                output_hdf=diagnostic_hdf, compute_messages_tail=["Extreme log"],
+            ),
+        ))
+        win.plan_table.sortByColumn(PlanTableModel.COL_PLAN, Qt.SortOrder.DescendingOrder)
+        win.plan_filter_edit.setText("yr")
+        job = model.job_for_plan("02")
+        assert job is not None
+        dialog = win.open_qa_dialog(job)
+        combo = dialog.plan_combo
+        assert combo.count() == 3
+        assert all(tag in combo.itemText(i) for i, tag in enumerate(("p03", "p02", "p01")))
+        assert combo.currentIndex() == 1
+        assert "p02" in dialog.windowTitle()
+        assert dialog.messages_edit.toPlainText() == "Design log"
+        labels = {label.text() for label in dialog.findChildren(QLabel)}
+        assert {"Completed cleanly", "0.25%", "Limit ≤ 1.00%", "Limit ≤ 0.1 ft"} <= labels
+
+        dialog.tabs.setCurrentIndex(1)
+        dialog.resize(900, 700)
+        combo.setCurrentIndex(0)
+        qapp.processEvents()
+        assert dialog.isVisible()
+        assert combo.isVisible()
+        assert dialog.size().toTuple() == (900, 700)
+        assert dialog.tabs.tabText(dialog.tabs.currentIndex()) == "Full Details"
+        assert "p03" in dialog.windowTitle()
+        dialog.tabs.setCurrentIndex(0)
+        assert dialog.messages_edit.toPlainText() == "Extreme log"
+        labels = {label.text() for label in dialog.findChildren(QLabel) if label.isVisible()}
+        assert {
+            "Failed", "3.50%", "Limit ≤ 2.00%", "Limit ≤ 0.5 ft",
+            f"Diagnostic HDF: {diagnostic_hdf.name}",
+        } <= labels
+        folder_button = next(
+            button for button in dialog.findChildren(QPushButton)
+            if button.isVisible() and button.text() == "Open Folder"
+        )
+        folder_button.click()
+        assert [Path(url.toLocalFile()) for url in opened_folders] == [failed]
+        dialog.close()
+    finally:
+        win.close()
+
+
+def test_qa_plan_switch_discards_late_and_previously_loaded_details(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    win, _, prj, _ = _setup_window(qapp, tmp_path, "QaDetails")
+    started = threading.Event()
+    release = threading.Event()
+    loads = []
+
+    def load_details(hdf_path, *, plan_number, **_kwargs):
+        loads.append(plan_number)
+        if plan_number == "01":
+            started.set()
+            assert release.wait(5)
+        # Simulate a read that returns a result even after cancellation is requested.
+        return QaDetails(
+            f"Full log for p{plan_number}", hdf_path,
+            (("Error Percent", plan_number),), (), _Runtime(), (),
+        )
+
+    monkeypatch.setattr("ras_parallel_runner.ui.qa_dialog.load_qa_details", load_details)
+    monkeypatch.setattr(QDialog, "exec", lambda self: 0)
+    try:
+        _load_project(qapp, win, prj)
+        for number in ("01", "02"):
+            hdf = tmp_path / f"QaDetails.p{number}.hdf"
+            hdf.touch()
+            win.plan_model.apply_finished_event(PlanFinishedEvent(
+                number, PlanState.COMPLETED, PlanQaMetrics(output_hdf=hdf),
+            ))
+        job = win.plan_model.job_for_plan("01")
+        assert job is not None
+        dialog = win.open_qa_dialog(job)
+        combo = dialog.plan_combo
+        first = combo.currentIndex()
+        second = next(i for i in range(combo.count()) if "p02" in combo.itemText(i))
+        dialog.tabs.setCurrentIndex(1)
+        assert not loads
+        dialog.load_details_btn.click()
+        _wait_until(qapp, started.is_set)
+        combo.setCurrentIndex(second)
+        assert dialog.load_details_btn.isEnabled()
+        assert not dialog.cancel_details_btn.isEnabled()
+        ready_text = dialog.details_status.text()
+        release.set()
+        assert QThreadPool.globalInstance().waitForDone(5000)
+        qapp.processEvents()
+        assert dialog.details_status.text() == ready_text
+        assert dialog.full_messages_edit.toPlainText() == ""
+        assert loads == ["01"]
+
+        dialog.load_details_btn.click()
+        _wait_until(qapp, lambda: dialog.full_messages_edit.toPlainText() == "Full log for p02")
+        assert "QaDetails.p02.hdf" in dialog.log_source.text()
+        assert dialog.volume_table.item(0, 1).text() == "02"
+        combo.setCurrentIndex(first)
+        assert dialog.full_messages_edit.toPlainText() == ""
+        assert "QaDetails.p02.hdf" not in dialog.log_source.text()
+        assert dialog.volume_table.item(0, 1).text() == "Not loaded"
+        assert not dialog.copy_full_log_btn.isEnabled()
+        assert dialog.load_details_btn.text() == "Load Details"
+        assert loads == ["01", "02"]
+        dialog.close()
+    finally:
+        release.set()
+        win.close()
+
+
 def test_workflow_stage_visibility_and_plan_selection_gate(qapp, tmp_path: Path) -> None:
     win, _services, prj, _scratch = _setup_window(qapp, tmp_path, "StageGateStudy")
     try:
@@ -493,6 +636,87 @@ def test_live_monitor_locks_to_selected_subset_ignoring_plans_filters(
         allow_finish.set()
         _wait_until(qapp, lambda: not win._is_running)
     finally:
+        allow_finish.set()
+        if win._is_running:
+            _wait_until(qapp, lambda: not win._is_running)
+        win.close()
+
+
+def test_monitor_worker_card_filters_table_and_log_until_results(qapp, tmp_path: Path) -> None:
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "WorkerFilterStudy")
+    allow_assignment = threading.Event()
+    allow_finish = threading.Event()
+    batch_plans = {"02", "03", "04"}
+    first_log = "First worker started"
+    second_log = "Second worker started"
+    later_log = "First worker received the next plan"
+    metrics = PlanQaMetrics(completion_verified=True)
+
+    def run(_scheduler: _FakeScheduler, emit: Callable[[object], None]) -> None:
+        emit(WorkerStatusEvent(1, "02", "Running"))
+        emit(PlanStateEvent("02", PlanState.RUNNING, worker_id=1))
+        emit(LogEvent("10:15:00", "INFO", first_log, worker_id=1, plan_number="02"))
+        emit(WorkerStatusEvent(2, "03", "Running"))
+        emit(PlanStateEvent("03", PlanState.RUNNING, worker_id=2))
+        emit(PlanStateEvent("04", PlanState.QUEUED))
+        emit(LogEvent("10:15:01", "INFO", second_log, worker_id=2, plan_number="03"))
+
+        allow_assignment.wait(timeout=5.0)
+        emit(PlanFinishedEvent("02", PlanState.COMPLETED, metrics))
+        emit(WorkerStatusEvent(1, "04", "Running"))
+        emit(PlanStateEvent("04", PlanState.RUNNING, worker_id=1))
+        emit(LogEvent("10:15:02", "INFO", later_log, worker_id=1, plan_number="04"))
+
+        allow_finish.wait(timeout=5.0)
+        for plan_number in ("03", "04"):
+            emit(PlanFinishedEvent(plan_number, PlanState.COMPLETED, metrics))
+        emit(BatchFinishedEvent(summary={"completed": 3}, manifest_path=None))
+
+    def log_text() -> str:
+        return win.log_console.text_edit.toPlainText()
+
+    def assert_view(plans: set[str], logs: set[str], done: int) -> None:
+        assert _visible_plan_numbers(win) == plans
+        assert {line for line in (first_log, second_log, later_log) if line in log_text()} == logs
+        assert set(win.plan_model.selected_plan_numbers()) == batch_plans
+        assert win.batch_progress_bar.maximum() == len(batch_plans)
+        assert win.batch_progress_bar.value() == done
+
+    services.scheduler_on_run = run
+    try:
+        _load_project(qapp, win, prj)
+        _select_only_plans(win, batch_plans)
+        win.setup_btn.click()
+        win.resource_panel.workers_spin.setValue(2)
+        win.run_btn.click()
+        _wait_until(qapp, lambda: win._stage == "monitor" and second_log in log_text())
+
+        w1 = win.worker_strip._cards[1]
+        w2 = win.worker_strip._cards[2]
+        assert w1.isVisible() and w2.isVisible()
+        assert_view(batch_plans, {first_log, second_log}, done=0)
+
+        QTest.mouseClick(w1, Qt.MouseButton.LeftButton)
+        assert_view({"02"}, {first_log}, done=0)
+
+        allow_assignment.set()
+        _wait_until(qapp, lambda: later_log in log_text())
+        assert_view({"02", "04"}, {first_log, later_log}, done=1)
+
+        QTest.mouseClick(w2, Qt.MouseButton.LeftButton)
+        assert_view({"03"}, {second_log}, done=1)
+
+        QTest.mouseClick(w2, Qt.MouseButton.LeftButton)
+        assert_view(batch_plans, {first_log, second_log, later_log}, done=1)
+
+        # Leave a worker selected so the transition itself must clear the filter.
+        QTest.mouseClick(w2, Qt.MouseButton.LeftButton)
+        assert_view({"03"}, {second_log}, done=1)
+        allow_finish.set()
+        _wait_until(qapp, lambda: not win._is_running and win._stage == "results")
+        assert_view(batch_plans, {first_log, second_log, later_log}, done=3)
+    finally:
+        allow_assignment.set()
         allow_finish.set()
         if win._is_running:
             _wait_until(qapp, lambda: not win._is_running)

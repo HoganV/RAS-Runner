@@ -157,14 +157,25 @@ time steps from computed `.bco` records (never header metadata) or, when availab
 HEC-RAS Computations dialog. Updates can pause between reported steps, and
 steady-flow progress is indeterminate. Each plan’s ETA is an estimate.
 
+Click a **W1**, **W2**, or other worker card in **Monitor** to show that worker’s
+assigned plans and log messages. The table updates as new plans are assigned.
+Click the same card again to show the whole batch, or click another card to
+switch workers. This view leaves plan checkmarks and batch totals unchanged,
+and **Results** clears the worker filter automatically.
+
 Right-click to promote or cancel one plan. **Reduce workers** lets excess slots
 retire when their current jobs finish. **Stop after current** drains active
 plans. **Cancel all now** terminates local worker trees. An already-started
 publication finishes. Closing the window during execution requires a choice.
 
-Double-click a result, open **Full Details**, and click **Load Details** for
-compute messages, runtime breakdown and available hydraulic diagnostics. QA
-displays the plan-level WSEL error with extra decimal places, and when available
+Double-click a plan to open **QA & Compute Details**. Use the **Plan** selector
+at the bottom to switch between the plans shown in the table, in table order,
+without closing the dialog or changing tabs. In **Full Details**, click
+**Load Details** for the selected plan's compute messages, runtime breakdown
+and available hydraulic diagnostics. Switching plans leaves these details
+unloaded until you request them.
+
+QA displays the plan-level WSEL error with extra decimal places, and when available
 **Runtime & Diagnostics** shows a separately labeled 2D cell max WSEL error with
 its 2D flow area, cell ID and timestamp (HEC-RAS plan summary can report zero
 while a 2D cell max error is nonzero). This separate cell diagnostic is

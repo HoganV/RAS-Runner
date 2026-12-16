@@ -207,9 +207,9 @@ class WorkerCard(QFrame):
             header = f"Worker W{self.worker_id}"
 
         action = (
-            f"Click to clear Worker W{self.worker_id} log filter"
+            f"Click to clear the Worker W{self.worker_id} filter"
             if self._selected
-            else f"Click to filter logs to Worker W{self.worker_id}"
+            else f"Click to filter plans and logs to Worker W{self.worker_id}"
         )
         full_tip = f"{header} — {stage_text}\n{action}"
         self.setToolTip(full_tip)
@@ -328,7 +328,7 @@ class WorkerStrip(QWidget):
         self.summary_label = QLabel("2 slots ready", self)
         self.summary_label.setObjectName("small")
         self.summary_label.setStyleSheet(f"color: {TOKENS.muted}; font-size: 12px;")
-        self.summary_label.setToolTip("Click any worker tile to filter the run log.")
+        self.summary_label.setToolTip("Click any worker tile to filter plans and the run log.")
         header.addWidget(self.summary_label)
         header.addStretch(1)
         outer.addLayout(header)
@@ -366,8 +366,7 @@ class WorkerStrip(QWidget):
                 card.deleteLater()
                 removed = True
         if self._selected_worker is not None and self._selected_worker > count:
-            self._selected_worker = None
-            self.worker_selected.emit(None)
+            self.clear_selection()
 
         for worker_id in range(1, count + 1):
             if worker_id not in self._cards:
@@ -385,7 +384,11 @@ class WorkerStrip(QWidget):
     def reset_all(self) -> None:
         for card in self._cards.values():
             card.reset_idle()
+        self.clear_selection()
         self._update_summary()
+
+    def clear_selection(self) -> None:
+        self._set_selected_worker(None)
 
     def apply_worker_event(self, event: WorkerStatusEvent) -> None:
         card = self._ensure_card(event.worker_id)
@@ -418,10 +421,12 @@ class WorkerStrip(QWidget):
         return self._cards[worker_id]
 
     def _on_card_clicked(self, worker_id: int) -> None:
-        if self._selected_worker == worker_id:
-            self._selected_worker = None
-        else:
-            self._selected_worker = worker_id
+        self._set_selected_worker(None if self._selected_worker == worker_id else worker_id)
+
+    def _set_selected_worker(self, worker_id: int | None) -> None:
+        if worker_id == self._selected_worker:
+            return
+        self._selected_worker = worker_id
         for wid, card in self._cards.items():
             card.set_selected(wid == self._selected_worker)
         self._update_summary()

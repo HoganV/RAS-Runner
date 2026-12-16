@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QSize
+from PySide6.QtCore import QSignalBlocker, QSize
 from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -38,6 +40,11 @@ _LOG_WARN_BODY_COLOR = "#7C4D00"
 _LOG_ERR_TAG_COLOR = "#B42318"
 _LOG_ERR_BODY_COLOR = "#912018"
 _LOG_DEBUG_COLOR = "#7A91A0"
+
+
+def _natural_sort_key(label: str) -> tuple[tuple[str | int, ...], str]:
+    parts = re.split(r"(\d+)", label.casefold())
+    return tuple(int(part) if index % 2 else part for index, part in enumerate(parts)), label
 
 
 @dataclass(frozen=True)
@@ -289,18 +296,27 @@ class LogConsole(QWidget):
         if worker_id in self._known_workers:
             return
         self._known_workers.add(worker_id)
-        self.worker_combo.blockSignals(True)
-        self.worker_combo.addItem(f"Worker W{worker_id}", worker_id)
-        self.worker_combo.blockSignals(False)
+        self._insert_filter_item(self.worker_combo, f"Worker W{worker_id}", worker_id)
 
     def _register_plan(self, plan_number: str) -> None:
         if plan_number in self._known_plans:
             return
         self._known_plans.add(plan_number)
         tag = plan_number if plan_number.startswith("p") else f"p{plan_number}"
-        self.plan_combo.blockSignals(True)
-        self.plan_combo.addItem(f"Plan {tag}", plan_number)
-        self.plan_combo.blockSignals(False)
+        self._insert_filter_item(self.plan_combo, f"Plan {tag}", plan_number)
+
+    @staticmethod
+    def _insert_filter_item(combo: QComboBox, label: str, data: int | str) -> None:
+        # Skip the "All" row and use the original data to break identical-label ties.
+        index = bisect_left(
+            range(combo.count()),
+            (_natural_sort_key(label), data),
+            lo=1,
+            key=lambda row: (_natural_sort_key(combo.itemText(row)), combo.itemData(row)),
+        )
+        # Qt keeps the same item selected when its row shifts.
+        with QSignalBlocker(combo):
+            combo.insertItem(index, label, data)
 
     def _matches_filters(self, record: _LogRecord) -> bool:
         selected_level = self.level_combo.currentText()
