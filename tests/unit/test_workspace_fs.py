@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
+from ras_parallel_runner.engine import _workspace_fs
 from ras_parallel_runner.engine._workspace_fs import (
     atomic_copy_file,
     detect_cloud_sync_marker,
@@ -198,3 +202,158 @@ def test_rmdir_empty_with_retries_transient_lock_and_safety(
 
     # 4. Missing path returns True immediately.
     assert rmdir_empty_with_retries(tmp_path / "already_gone", retries=2, retry_delay=0.001) is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows mandatory sharing-violation lock test")
+def test_safe_rmtree_real_windows_transient_lock_readonly_and_plain_file(tmp_path: Path) -> None:
+    worker = tmp_path / "worker"
+    ro_sub = worker / "Terrain" / "ro_sub"
+    ro_sub.mkdir(parents=True)
+    locked = worker / "00_plan.p01.hdf"
+    locked.write_bytes(b"HDF5-TEMP")
+    ro_file = ro_sub / "dem.tif"
+    ro_file.write_bytes(b"DEM-DATA")
+    os.chmod(ro_file, stat.S_IREAD)
+    os.chmod(ro_sub, stat.S_IREAD)
+
+    top_ro = tmp_path / "top_ro.txt"
+    top_ro.write_text("ro", encoding="utf-8")
+    os.chmod(top_ro, stat.S_IREAD)
+    top_locked = tmp_path / "top_locked.hdf"
+    top_locked.write_bytes(b"TOP-HDF")
+
+    safe_rmtree(top_ro, retries=3, retry_delay=0.001)
+    for held_path, delete_root in ((locked, worker), (top_locked, top_locked)):
+        ready = threading.Event()
+
+        def _hold(p: Path = held_path, ev: threading.Event = ready) -> None:
+            with p.open("rb"):
+                ev.set()
+                time.sleep(0.08)
+
+        holder = threading.Thread(target=_hold, daemon=True)
+        holder.start()
+        assert ready.wait(timeout=5.0)
+        try:
+            safe_rmtree(delete_root, retries=5, retry_delay=0.05)
+        finally:
+            holder.join(timeout=5.0)
+
+    assert not top_ro.exists() and not worker.exists() and not top_locked.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows mandatory sharing-violation lock test")
+def test_safe_rmtree_real_permanent_lock_removes_sibling_terrain_and_protects_source(
+    tmp_path: Path,
+) -> None:
+    source_dir = tmp_path / "source_terrain"
+    source_dir.mkdir()
+    source_dem = source_dir / "source_dem.tif"
+    source_dem.write_bytes(b"SOURCE-DEM")
+
+    worker = tmp_path / "worker_perm"
+    terrain = worker / "Terrain"
+    terrain.mkdir(parents=True)
+    (terrain / "dem.tif").write_bytes(b"COPIED-DEM")
+    locked = worker / "00_locked.p01.hdf"
+    locked.write_bytes(b"HELD-OPEN")
+    linked = worker / "LinkedTerrain"
+    create_directory_link(source_dir, linked)
+
+    with locked.open("rb"):
+        with pytest.raises(PermissionError) as exc_info:
+            safe_rmtree(worker, retries=2, retry_delay=0.005)
+        assert getattr(exc_info.value, "winerror", None) == 32
+        assert Path(str(exc_info.value.filename)) == locked
+        assert not terrain.exists() and not os.path.lexists(linked) and locked.exists()
+        assert source_dem.read_bytes() == b"SOURCE-DEM"
+
+    safe_rmtree(worker, retries=2, retry_delay=0.005)
+    assert not worker.exists() and source_dem.read_bytes() == b"SOURCE-DEM"
+
+
+def test_safe_rmtree_nested_tree_bounded_backoff_and_pass0_sibling_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = tmp_path / "worker_deep"
+    deep = worker / "d1" / "d2" / "d3" / "d4" / "d5"
+    deep.mkdir(parents=True)
+    locked = deep / "locked.hdf"
+    locked.write_bytes(b"LOCKED")
+    (deep / "ok.txt").write_text("ok", encoding="utf-8")
+    terrain = worker / "Terrain"
+    terrain.mkdir()
+    (terrain / "dem.tif").write_bytes(b"DEM")
+
+    real_unlink = os.unlink
+    attempts = 0
+    sleeps: list[float] = []
+    terrain_at_sleep: list[bool] = []
+
+    def _fail_locked(target: os.PathLike[str] | str) -> None:
+        nonlocal attempts
+        if Path(target) == locked:
+            attempts += 1
+            raise PermissionError(errno.EACCES, "locked", str(locked))
+        real_unlink(target)
+
+    monkeypatch.setattr(os, "unlink", _fail_locked)
+    monkeypatch.setattr(
+        _workspace_fs.time,
+        "sleep",
+        lambda d: (sleeps.append(d), terrain_at_sleep.append(terrain.exists())),
+    )
+
+    with pytest.raises(PermissionError) as exc_info:
+        safe_rmtree(worker, retries=4, retry_delay=0.05)
+
+    assert Path(str(exc_info.value.filename)) == locked
+    assert not terrain.exists() and not (deep / "ok.txt").exists()
+    assert terrain_at_sleep == [False, False, False]
+    assert sleeps == pytest.approx([0.05, 0.10, 0.15])
+    assert attempts == 4
+
+
+@pytest.mark.parametrize("swap_root", [False, True])
+def test_safe_rmtree_does_not_follow_or_chmod_junction_swapped_between_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap_root: bool
+) -> None:
+    source_dir = tmp_path / "source_protected"
+    source_dir.mkdir()
+    source_dem = source_dir / "dem.tif"
+    source_dem.write_bytes(b"SACRED-SOURCE-DEM")
+    os.chmod(source_dem, stat.S_IREAD)
+
+    worker = tmp_path / "worker_swap"
+    target_dir = worker if swap_root else worker / "Terrain"
+    target_dir.mkdir(parents=True)
+    locked = target_dir / "temp.hdf"
+    locked.write_bytes(b"TEMP")
+
+    real_unlink = os.unlink
+    failed_once = False
+
+    def _fail_once(target: os.PathLike[str] | str) -> None:
+        nonlocal failed_once
+        if Path(target) == locked and not failed_once:
+            failed_once = True
+            raise PermissionError(errno.EACCES, "busy", str(locked))
+        real_unlink(target)
+
+    def _swap(_delay: float) -> None:
+        if target_dir.exists() and not is_link_or_junction(target_dir):
+            real_unlink(locked)
+            os.rmdir(target_dir)
+            create_directory_link(source_dir, target_dir)
+
+    monkeypatch.setattr(os, "unlink", _fail_once)
+    monkeypatch.setattr(_workspace_fs.time, "sleep", _swap)
+    try:
+        safe_rmtree(worker, retries=3, retry_delay=0.001)
+        assert not os.path.lexists(worker)
+        assert source_dem.read_bytes() == b"SACRED-SOURCE-DEM"
+        assert not (os.lstat(source_dem).st_mode & stat.S_IWRITE)
+    finally:
+        monkeypatch.undo()
+        if source_dem.exists():
+            os.chmod(source_dem, stat.S_IWRITE | stat.S_IREAD)

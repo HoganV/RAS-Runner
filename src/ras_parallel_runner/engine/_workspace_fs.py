@@ -97,6 +97,14 @@ def create_junction(target: Path, link_path: Path) -> None:
     _winapi_mod.CreateJunction(str(resolved_target), str(link_path))
 
 
+def _is_link_stat(st: os.stat_result) -> bool:
+    """Return True if an ``os.lstat`` result is a symlink or NTFS junction."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    tag = getattr(st, "st_reparse_tag", 0)
+    return tag in (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK)
+
+
 def _remove_link_entry(path: Path) -> None:
     """Remove a junction or symlink without ever touching its target."""
     if is_junction(path):
@@ -106,21 +114,61 @@ def _remove_link_entry(path: Path) -> None:
     # require os.unlink; broken directory symlinks also report via lstat/rmdir.
     try:
         os.unlink(path)
-    except PermissionError:
-        os.rmdir(path)
+    except PermissionError as exc:
+        try:
+            os.rmdir(path)
+        except NotADirectoryError:
+            raise exc from None
 
 
-def _unlink_real_file(path: Path) -> None:
-    """Delete a regular file, clearing Windows read-only bits if needed."""
+def _remove_real_with_readonly_retry(
+    path: Path,
+    remove_fn: Callable[[Path], None],
+    *,
+    is_dir: bool,
+) -> None:
+    """Remove a verified non-link file or empty dir, clearing read-only bits once if needed."""
     try:
-        os.unlink(path)
+        remove_fn(path)
     except PermissionError:
-        # Only chmod a real file (never a symlink/junction).
-        if not is_link_or_junction(path):
-            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-            os.unlink(path)
-        else:  # pragma: no cover - defensive
+        st = os.lstat(path)
+        if _is_link_stat(st):
+            _remove_link_entry(path)
+            return
+        if is_dir != stat.S_ISDIR(st.st_mode) or (st.st_mode & stat.S_IWRITE):
             raise
+        mode = st.st_mode | stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if is_dir else 0)
+        os.chmod(path, mode)
+        remove_fn(path)
+
+
+def _rmtree_pass(path: Path) -> OSError | None:
+    """Perform one non-sleeping deletion pass over *path*, returning the first error."""
+    try:
+        st = os.lstat(path)
+        if _is_link_stat(st):
+            _remove_link_entry(path)
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            _remove_real_with_readonly_retry(path, os.unlink, is_dir=False)
+            return None
+        with os.scandir(path) as it:
+            children = [Path(entry.path) for entry in it]
+        first_err: OSError | None = None
+        for child in children:
+            err = _rmtree_pass(child)
+            if err is not None and first_err is None:
+                first_err = err
+        if first_err is not None:
+            return first_err
+        _remove_real_with_readonly_retry(path, os.rmdir, is_dir=True)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.filename or str(path) in str(exc):
+            return exc
+        return type(exc)(f"{exc}: {path}")
+    return None
 
 
 def rmdir_empty_with_retries(
@@ -134,20 +182,27 @@ def rmdir_empty_with_retries(
     Never deletes files, non-empty directories, symlinks, or junctions. Returns
     ``True`` if *path* is absent after the attempt, or ``False`` if it remains.
     """
-    if not os.path.lexists(path):
-        return True
-    if is_link_or_junction(path) or not os.path.isdir(path):
-        return False
+    target = Path(path)
+    attempts = max(1, retries)
+    delay = max(0.0, retry_delay)
 
-    for attempt in range(max(1, retries)):
+    for attempt in range(attempts):
         try:
-            os.rmdir(path)
+            st = os.lstat(target)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if _is_link_stat(st) or not stat.S_ISDIR(st.st_mode):
+            return False
+        try:
+            os.rmdir(target)
             return True
         except FileNotFoundError:
             return True
         except OSError:
-            if attempt + 1 < retries:
-                time.sleep(retry_delay * (attempt + 1))
+            if attempt + 1 < attempts and delay > 0:
+                time.sleep(delay * (attempt + 1))
     return False
 
 
@@ -158,40 +213,18 @@ def safe_rmtree(root: Path, *, retries: int = 5, retry_delay: float = 0.05) -> N
     so their target directories are never modified or deleted. Safe to call
     when *root* does not exist.
     """
-    if not os.path.lexists(root):
-        return
-
-    if is_link_or_junction(root):
-        _remove_link_entry(root)
-        return
-
-    if not os.path.isdir(root):
-        _unlink_real_file(root)
-        return
-
-    with os.scandir(root) as it:
-        entries = list(it)
-
-    for entry in entries:
-        child = Path(entry.path)
-        if is_link_or_junction(child):
-            _remove_link_entry(child)
-        elif entry.is_dir(follow_symlinks=False):
-            safe_rmtree(child, retries=retries, retry_delay=retry_delay)
-        else:
-            _unlink_real_file(child)
-
+    target = Path(root)
+    attempts = max(1, retries)
+    delay = max(0.0, retry_delay)
     last_exc: OSError | None = None
-    for attempt in range(max(1, retries)):
-        try:
-            os.rmdir(root)
+
+    for attempt in range(attempts):
+        last_exc = _rmtree_pass(target)
+        if last_exc is None:
             return
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            last_exc = exc
-            if attempt + 1 < retries:
-                time.sleep(retry_delay * (attempt + 1))
+        if attempt + 1 < attempts and delay > 0:
+            time.sleep(delay * (attempt + 1))
+
     if last_exc is not None:
         raise last_exc
 
