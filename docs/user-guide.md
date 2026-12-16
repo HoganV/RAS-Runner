@@ -2,10 +2,11 @@
 
 ## Install and HEC-RAS setup
 
-Extract the full portable Windows x64 ZIP to a short local folder outside
+Download the [v0.1.1 Windows x64 release](https://github.com/HoganV/RAS-Runner/releases/tag/v0.1.1).
+Extract the entire `RAS-Parallel-Runner-v0.1.1-win64.zip` archive to a short local folder outside
 OneDrive or SharePoint (keeping `RasParallelRunner.exe` beside its sibling DLLs
 and folders; do not launch from Windows Explorer's ZIP preview). To verify a
-download in PowerShell, compare `Get-FileHash <archive>.zip -Algorithm SHA256`
+download in PowerShell, compare `Get-FileHash .\RAS-Parallel-Runner-v0.1.1-win64.zip -Algorithm SHA256`
 against the accompanying `.sha256` file.
 
 Before headless runs, open your target HEC-RAS installation once interactively
