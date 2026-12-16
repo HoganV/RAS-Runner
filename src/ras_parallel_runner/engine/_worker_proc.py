@@ -39,16 +39,23 @@ ProgressReader = Callable[[int, float], str | None]
 def _extract_trusted_launch_identity(
     launch_details: dict[str, Any] | None,
 ) -> tuple[int, float] | None:
-    """Extract verified ``(launcher_pid, launcher_create_time)`` for scoped sampling."""
+    """Validate the launcher-specific fields used for scoped sampling and control."""
     if not isinstance(launch_details, dict):
         return None
     raw_pid = launch_details.get("launcher_pid")
     raw_create_time = launch_details.get("launcher_create_time")
-    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+    if (
+        isinstance(raw_pid, bool)
+        or not isinstance(raw_pid, int)
+        or not 0 < raw_pid <= 0xFFFFFFFF
+    ):
         return None
     if isinstance(raw_create_time, bool) or not isinstance(raw_create_time, (int, float)):
         return None
-    create_time = float(raw_create_time)
+    try:
+        create_time = float(raw_create_time)
+    except OverflowError:
+        return None
     if not math.isfinite(create_time) or create_time <= 0.0:
         return None
     return raw_pid, create_time
@@ -258,15 +265,25 @@ class _QueueExecutionCallback:
         plan_number: str,
         launch_details: dict[str, Any] | None = None,
     ) -> None:
-        details = launch_details if isinstance(launch_details, dict) else {}
-        pid = details.get("pid") or details.get("launcher_pid")
-        text = f"HEC-RAS subprocess launched for p{plan_number}"
-        if pid is not None:
-            text = f"{text} (PID {pid})"
-        self._safe_send({"kind": "log", "level": "INFO", "text": text})
-
+        identity = _extract_trusted_launch_identity(launch_details)
         with self._lock:
-            if not self._closed and not self._saw_exec_message and not self._launched_stage_sent:
+            if self._closed:
+                return
+            text = f"HEC-RAS subprocess launched for p{plan_number}"
+            if isinstance(launch_details, dict):
+                pid = launch_details.get("launcher_pid") or launch_details.get("pid")
+                if pid is not None:
+                    text = f"{text} (PID {pid})"
+            self._safe_send({"kind": "log", "level": "INFO", "text": text})
+            if identity is not None:
+                self._safe_send(
+                    {
+                        "kind": "launcher",
+                        "launcher_pid": identity[0],
+                        "launcher_create_time": identity[1],
+                    }
+                )
+            if not self._saw_exec_message and not self._launched_stage_sent:
                 self._launched_stage_sent = True
                 self._safe_send(
                     {
@@ -276,7 +293,6 @@ class _QueueExecutionCallback:
                     }
                 )
 
-        identity = _extract_trusted_launch_identity(launch_details)
         if identity is not None:
             launcher_pid, launcher_create_time = identity
             self._start_sampler(plan_number, launcher_pid, launcher_create_time)
@@ -400,6 +416,8 @@ def _extract_safe_details(execution_details: Any) -> dict[str, Any]:
         return {}
     safe: dict[str, Any] = {}
     for key, value in execution_details.items():
+        if key in ("launcher_pid", "launcher_create_time"):
+            continue  # Launcher identity belongs only in the dedicated control message.
         if isinstance(value, (str, int, float, bool, type(None))):
             safe[str(key)] = value
         elif isinstance(value, dict):

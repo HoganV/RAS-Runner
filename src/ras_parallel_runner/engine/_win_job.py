@@ -15,6 +15,7 @@ _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
 _PROCESS_TERMINATE = 0x0001
 _PROCESS_SET_QUOTA = 0x0100
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _SYNCHRONIZE = 0x00100000
 _ASSIGN_PROCESS_ACCESS = _PROCESS_SET_QUOTA | _PROCESS_TERMINATE | _SYNCHRONIZE
 
@@ -77,6 +78,13 @@ def _load_kernel32() -> ctypes.WinDLL | None:
 
     k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     k32.AssignProcessToJobObject.restype = wintypes.BOOL
+
+    k32.IsProcessInJob.argtypes = [
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    k32.IsProcessInJob.restype = wintypes.BOOL
 
     k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
     k32.TerminateJobObject.restype = wintypes.BOOL
@@ -160,6 +168,30 @@ class WindowsJobObject:
                 return False
             self._assigned = True
             return True
+        finally:
+            _KERNEL32.CloseHandle(proc_handle)
+
+    def contains_pid(self, pid: int) -> bool:
+        """Check membership in this specific job with one process-handle query."""
+        job_handle = self._handle
+        if (
+            _KERNEL32 is None
+            or job_handle is None
+            or isinstance(pid, bool)
+            or not isinstance(pid, int)
+            or not 0 < pid <= 0xFFFFFFFF
+        ):
+            return False
+
+        proc_handle = _KERNEL32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not proc_handle:
+            return False
+        try:
+            in_job = wintypes.BOOL()
+            return bool(
+                _KERNEL32.IsProcessInJob(proc_handle, job_handle, ctypes.byref(in_job))
+                and in_job.value
+            )
         finally:
             _KERNEL32.CloseHandle(proc_handle)
 
