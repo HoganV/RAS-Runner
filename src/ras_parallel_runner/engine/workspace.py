@@ -39,6 +39,8 @@ from ras_parallel_runner.engine._copyback import (
     relative_reference,
 )
 from ras_parallel_runner.engine._workspace_fs import (
+    _replace_temp_file,
+    _unlink_temp_file,
     atomic_copy_file,
     create_junction,
     detect_cloud_sync_marker,
@@ -1199,26 +1201,39 @@ class WorkspaceManager:
     def _publish_in_place(self, src: Path, target: Path) -> None:
         """Verify the copy, then recheck the model just before the final rename."""
         temporary = target.with_name(f".{target.name}.rasrunner.{uuid.uuid4().hex[:8]}.tmp")
+        owned = False
+        replaced = False
         try:
-            atomic_copy_file(src, temporary, expected_sha256=file_digest(src))
-            for attempt in range(3):
+            digest = file_digest(src)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Reserve the name before atomic_copy_file can replace its contents.
+            with temporary.open("xb"):
+                owned = True
+            atomic_copy_file(src, temporary, expected_sha256=digest)
+
+            def _precheck() -> None:
                 self._verify_source_unmodified(
                     self._source_snapshot, publishing=True, ignore=temporary
                 )
                 check_unlinked(target)
-                try:
-                    os.replace(temporary, target)
-                    return
-                except OSError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(0.05 * (attempt + 1))
+
+            _replace_temp_file(
+                temporary,
+                target,
+                default_retries=3,
+                precheck=_precheck,
+            )
+            replaced = True
         finally:
-            try:
-                check_unlinked(temporary)
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if owned and not replaced:
+                try:
+                    check_unlinked(temporary)
+                except OSError as exc:
+                    logger.warning(
+                        "Refusing to remove linked temporary file %s: %s", temporary, exc
+                    )
+                else:
+                    _unlink_temp_file(temporary)
 
     def _publication_target(self, root: Path, relative: Path) -> Path:
         if self._in_place:

@@ -380,11 +380,113 @@ def file_digest(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
     return hasher.hexdigest()
 
 
+def _replace_temp_file(
+    src_tmp: Path,
+    dst: Path,
+    *,
+    retries: int | None = None,
+    default_retries: int = 1,
+    retry_delay: float = 0.05,
+    precheck: Callable[[], None] | None = None,
+) -> None:
+    """Atomically replace *dst* with owned temporary file *src_tmp* with bounded retry.
+
+    When *retries* is ``None``, ordinary ``OSError`` failures retry up to
+    *default_retries* attempts while Windows sharing/lock violations
+    (WinError 32/33) extend up to ``_DEFAULT_RMTREE_SHARING_LOCK_RETRIES``
+    (19 attempts, ~8.55 s linear backoff at 0.05 s). Explicit integer *retries*
+    values are always honored verbatim.
+
+    *precheck*, if supplied, runs before every ``os.replace`` attempt outside
+    the retry ``try/except`` so safety/freshness errors propagate immediately.
+    """
+    explicit_attempts = None if retries is None else max(1, retries)
+    ordinary_limit = max(1, default_retries)
+    delay = max(0.0, retry_delay)
+    attempt = 0
+
+    while True:
+        if precheck is not None:
+            precheck()
+        try:
+            os.replace(src_tmp, dst)
+            return
+        except OSError as exc:
+            if explicit_attempts is not None:
+                limit = explicit_attempts
+            elif _is_sharing_lock_error(exc):
+                limit = _DEFAULT_RMTREE_SHARING_LOCK_RETRIES
+            else:
+                limit = ordinary_limit
+            if attempt + 1 >= limit:
+                raise
+            if delay > 0:
+                time.sleep(delay * (attempt + 1))
+            attempt += 1
+
+
+def _unlink_temp_file(
+    path: Path,
+    *,
+    retries: int | None = None,
+    default_retries: int = 1,
+    retry_delay: float = 0.05,
+) -> bool:
+    """Remove a single owned regular temporary file with bounded sharing-lock retry.
+
+    Never recurses, never removes directories, and never chmods or removes
+    symlinks/junctions. Reuses ``_remove_real_with_readonly_retry`` so a
+    read-only regular temp file (e.g. after ``shutil.copystat``) can still be
+    cleaned up. Logs a path-specific warning and returns ``False`` if removal
+    fails, without raising or masking a caller's exception.
+    """
+    target = Path(path)
+    explicit_attempts = None if retries is None else max(1, retries)
+    ordinary_limit = max(1, default_retries)
+    delay = max(0.0, retry_delay)
+    last_exc: OSError | None = None
+    attempt = 0
+
+    while True:
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            last_exc = exc
+        else:
+            if _is_link_stat(st) or not stat.S_ISREG(st.st_mode):
+                logger.warning("Refusing to remove non-regular temporary path: %s", target)
+                return False
+            try:
+                _remove_real_with_readonly_retry(target, os.unlink, is_dir=False)
+                return True
+            except FileNotFoundError:
+                return True
+            except OSError as exc:
+                last_exc = exc
+
+        if explicit_attempts is not None:
+            limit = explicit_attempts
+        elif _is_sharing_lock_error(last_exc):
+            limit = _DEFAULT_RMTREE_SHARING_LOCK_RETRIES
+        else:
+            limit = ordinary_limit
+        if attempt + 1 >= limit:
+            break
+        if delay > 0:
+            time.sleep(delay * (attempt + 1))
+        attempt += 1
+
+    logger.warning("Could not remove temporary file %s: %s", target, last_exc)
+    return False
+
+
 def atomic_copy_file(
     src: Path,
     dst: Path,
     *,
-    retries: int = 3,
+    retries: int | None = None,
     retry_delay: float = 0.05,
     chunk_size: int = 1024 * 1024,
     expected_sha256: str | None = None,
@@ -393,8 +495,11 @@ def atomic_copy_file(
 
     Returns the verified byte count written. Guarantees that:
     - An existing *dst* is never partially overwritten on copy or replace failure.
-    - No orphan temporary file is left behind if an error occurs.
-    - Transient ``PermissionError`` during ``os.replace`` is retried with backoff.
+    - Failed copies perform bounded cleanup of the sibling temporary file and
+      log a path-specific warning if a lock persists.
+    - Transient replace errors are retried with linear backoff (3 attempts by
+      default, extending to 19 attempts for Windows sharing/lock violations
+      unless an explicit integer *retries* override is supplied).
     """
     if is_link_or_junction(src) or not src.is_file():
         raise OSError(f"Source is not a regular file: {src}")
@@ -405,10 +510,13 @@ def atomic_copy_file(
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = f".{dst.name}.rasrunner.{uuid.uuid4().hex[:8]}.tmp"
     tmp_path = dst.parent / tmp_name
+    created = False
+    replaced = False
 
     try:
         written = 0
-        with src.open("rb") as rfh, tmp_path.open("wb") as wfh:
+        with src.open("rb") as rfh, tmp_path.open("xb") as wfh:
+            created = True
             while True:
                 buf = rfh.read(chunk_size)
                 if not buf:
@@ -431,23 +539,14 @@ def atomic_copy_file(
         except OSError:
             pass
 
-        last_exc: OSError | None = None
-        for attempt in range(max(1, retries)):
-            try:
-                os.replace(tmp_path, dst)
-                last_exc = None
-                break
-            except PermissionError as exc:
-                last_exc = exc
-                if attempt + 1 < retries:
-                    time.sleep(retry_delay * (attempt + 1))
-            except OSError as exc:
-                last_exc = exc
-                if attempt + 1 < retries:
-                    time.sleep(retry_delay * (attempt + 1))
-
-        if last_exc is not None:
-            raise last_exc
+        _replace_temp_file(
+            tmp_path,
+            dst,
+            retries=retries,
+            default_retries=3,
+            retry_delay=retry_delay,
+        )
+        replaced = True
 
         if dst.stat().st_size != src_size:
             raise OSError(
@@ -456,11 +555,8 @@ def atomic_copy_file(
             )
         return src_size
     except BaseException:
-        if os.path.lexists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        if created and not replaced:
+            _unlink_temp_file(tmp_path, retry_delay=retry_delay)
         raise
 
 

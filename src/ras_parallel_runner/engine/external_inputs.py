@@ -16,6 +16,8 @@ from xml.sax.saxutils import escape
 import h5py
 
 from ras_parallel_runner.engine._workspace_fs import (
+    _replace_temp_file,
+    _unlink_temp_file,
     is_link_or_junction,
     is_same_or_subpath,
     paths_overlap,
@@ -306,23 +308,32 @@ class _Rewrite:
             handle.write(self.replacement)
 
     def publish(self) -> None:
-        self.snapshot.verify(self.target)
         assert self.temp is not None
-        self.temp.replace(self.target)
+        _replace_temp_file(
+            self.temp,
+            self.target,
+            precheck=lambda: self.snapshot.verify(self.target),
+        )
+        self.temp = None
 
     def rollback(self) -> None:
-        _Snapshot.capture(self.target)
-        if self.target.read_bytes() != self.replacement:
-            raise ValueError(f"Working-copy file changed after external import: {self.target}")
-        temp = None
+        def _precheck() -> None:
+            snapshot = _Snapshot.capture(self.target)
+            if self.target.read_bytes() != self.replacement:
+                raise ValueError(f"Working-copy file changed after external import: {self.target}")
+            snapshot.verify(self.target)
+
+        _precheck()
+        temp: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(dir=self.target.parent, delete=False) as handle:
                 temp = Path(handle.name)
                 handle.write(self.original)
-            temp.replace(self.target)
+            _replace_temp_file(temp, self.target, precheck=_precheck)
+            temp = None
         finally:
             if temp is not None:
-                temp.unlink(missing_ok=True)
+                _unlink_temp_file(temp)
 
 
 def _external_file(base: Path, value: str, project_root: Path) -> Path:
@@ -671,4 +682,4 @@ class ExternalInputs:
         finally:
             for rewrite in rewrites:
                 if rewrite.temp is not None:
-                    rewrite.temp.unlink(missing_ok=True)
+                    _unlink_temp_file(rewrite.temp)

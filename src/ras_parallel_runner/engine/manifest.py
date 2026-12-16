@@ -21,6 +21,10 @@ from typing import Any
 import psutil
 
 from ras_parallel_runner.engine import hardware
+from ras_parallel_runner.engine._workspace_fs import (
+    _replace_temp_file,
+    _unlink_temp_file,
+)
 from ras_parallel_runner.models import BatchConfig, OutputMode, PlanJob, PlanState
 from ras_parallel_runner.models.plan import format_wsel_number
 
@@ -165,14 +169,11 @@ def _atomic_write_text(target: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
+        _replace_temp_file(tmp_path, target)
         tmp_path = None
     finally:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+        if tmp_path is not None:
+            _unlink_temp_file(tmp_path)
 
 
 def _compute_file_sha256(path: Path) -> str:
@@ -548,14 +549,11 @@ def export_csv(manifest_path: Path, output_path: Path) -> None:
                 writer.writerow(row)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, out)
+        _replace_temp_file(tmp_path, out)
         tmp_path = None
     finally:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+        if tmp_path is not None:
+            _unlink_temp_file(tmp_path)
 
 
 def _md_escape(value: Any) -> str:

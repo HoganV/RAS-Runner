@@ -328,15 +328,17 @@ def test_seed_restores_already_rewritten_models_on_publish_failure(
         assert inputs.accept(model, "DSS File", value)
     dest = tmp_path / "Copy"
     shutil.copytree(root, dest)
-    replace = Path.replace
+    replace = os.replace
 
-    def fail_on_second(path: Path, target: Path) -> Path:
-        if target.name == "Demo.u02":
+    def fail_on_second(
+        path: os.PathLike[str] | str, target: os.PathLike[str] | str
+    ) -> None:
+        if Path(target).name == "Demo.u02":
             raise PermissionError("Simulated locked model file")
-        return replace(path, target)
+        replace(path, target)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "replace", fail_on_second)
+        patch.setattr(os, "replace", fail_on_second)
         with pytest.raises(PermissionError):
             inputs.seed(dest)
     assert {path.name: path.read_bytes() for path in dest.iterdir()} == {
