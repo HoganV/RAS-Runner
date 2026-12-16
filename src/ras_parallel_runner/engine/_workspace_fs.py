@@ -9,6 +9,7 @@ detection) so ``workspace.py`` remains focused on HEC-RAS staging logic.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import shutil
 import stat
@@ -17,6 +18,8 @@ import uuid
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
+
 try:
     import _winapi as _winapi_mod  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - non-Windows fallback
@@ -24,6 +27,10 @@ except ImportError:  # pragma: no cover - non-Windows fallback
 
 _IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
 _IO_REPARSE_TAG_SYMLINK = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+_DEFAULT_RMTREE_RETRIES = 5
+_DEFAULT_RMTREE_SHARING_LOCK_RETRIES = 19
+_SHARING_LOCK_WINERRORS: frozenset[int] = frozenset({32, 33})
+_RMTREE_LOCK_LOG_AFTER_ATTEMPTS = 5
 
 _CLOUD_SYNC_MARKERS: tuple[str, ...] = (
     "onedrive",
@@ -206,24 +213,59 @@ def rmdir_empty_with_retries(
     return False
 
 
-def safe_rmtree(root: Path, *, retries: int = 5, retry_delay: float = 0.05) -> None:
+def _is_sharing_lock_error(exc: OSError) -> bool:
+    """Return True for Windows sharing/lock violations (WinError 32 or 33)."""
+    return getattr(exc, "winerror", None) in _SHARING_LOCK_WINERRORS
+
+
+def safe_rmtree(
+    root: Path,
+    *,
+    retries: int | None = None,
+    retry_delay: float = 0.05,
+) -> None:
     """Safely delete *root* without ever descending into junctions or symlinks.
 
     Directory junctions and directory symlinks are unlinked via ``os.rmdir``
     so their target directories are never modified or deleted. Safe to call
     when *root* does not exist.
+
+    When *retries* is ``None``, ordinary errors retry up to 5 attempts and
+    Windows sharing/lock violations (WinError 32/33) extend up to 19 attempts
+    (~8.55 s linear backoff at 0.05 s) only while the lock persists. Explicit
+    integer *retries* values are always honored verbatim.
     """
     target = Path(root)
-    attempts = max(1, retries)
+    explicit_attempts = None if retries is None else max(1, retries)
     delay = max(0.0, retry_delay)
     last_exc: OSError | None = None
+    logged_lock_wait = False
+    attempt = 0
 
-    for attempt in range(attempts):
+    while True:
         last_exc = _rmtree_pass(target)
         if last_exc is None:
             return
-        if attempt + 1 < attempts and delay > 0:
+        is_sharing_lock = _is_sharing_lock_error(last_exc)
+        if explicit_attempts is not None:
+            limit = explicit_attempts
+        elif is_sharing_lock:
+            limit = _DEFAULT_RMTREE_SHARING_LOCK_RETRIES
+        else:
+            limit = _DEFAULT_RMTREE_RETRIES
+        if attempt + 1 >= limit:
+            break
+        if (
+            not logged_lock_wait
+            and is_sharing_lock
+            and attempt + 1 >= _RMTREE_LOCK_LOG_AFTER_ATTEMPTS
+        ):
+            locked_path = getattr(last_exc, "filename", None) or target
+            logger.info("Waiting for locked path before retrying removal: %s", locked_path)
+            logged_lock_wait = True
+        if delay > 0:
             time.sleep(delay * (attempt + 1))
+        attempt += 1
 
     if last_exc is not None:
         raise last_exc

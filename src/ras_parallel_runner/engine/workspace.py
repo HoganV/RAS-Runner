@@ -1309,6 +1309,17 @@ class WorkspaceManager:
 
         return target_dir
 
+    def _discard_slot(self, slot: _ActiveSlot) -> None:
+        try:
+            safe_rmtree(slot.slot_dir)
+        except OSError:
+            with self._state_lock:
+                self._orphan_slots.append(slot.slot_dir)
+            raise
+        if os.path.lexists(slot.slot_dir):
+            with self._state_lock:
+                self._orphan_slots.append(slot.slot_dir)
+
     def cleanup(self, worker_id: int) -> None:
         """Safely remove just *worker_id*'s active or parked slot."""
         _validate_worker_id(worker_id)
@@ -1320,15 +1331,7 @@ class WorkspaceManager:
         if slot is None:
             return
 
-        try:
-            safe_rmtree(slot.slot_dir)
-        except OSError:
-            with self._state_lock:
-                self._orphan_slots.append(slot.slot_dir)
-            raise
-        if os.path.lexists(slot.slot_dir):
-            with self._state_lock:
-                self._orphan_slots.append(slot.slot_dir)
+        self._discard_slot(slot)
 
     def reset_slot(self, worker_id: int) -> None:
         """Park a successful slot after discarding all private and modified entries."""
@@ -1336,22 +1339,28 @@ class WorkspaceManager:
         with self._state_lock:
             self._require_open()
             slot = self._active_slots.pop(worker_id, None)
-            if slot is None:
-                return
-            try:
-                links = self._scrub_slot(slot)
-            except OSError:
-                try:
-                    safe_rmtree(slot.slot_dir)
-                except OSError:
-                    self._orphan_slots.append(slot.slot_dir)
-                    raise
-                if os.path.lexists(slot.slot_dir):
-                    self._orphan_slots.append(slot.slot_dir)
-                return
-            self._parked_slots[worker_id] = _ActiveSlot(
-                slot.slot_dir, slot.plan_number, slot.geometry_number, frozenset(links)
-            )
+        if slot is None:
+            return
+
+        try:
+            links = self._scrub_slot(slot)
+        except OSError:
+            self._discard_slot(slot)
+            return
+
+        parked = False
+        with self._state_lock:
+            if (
+                not self._closed
+                and worker_id not in self._parked_slots
+                and worker_id not in self._active_slots
+            ):
+                self._parked_slots[worker_id] = _ActiveSlot(
+                    slot.slot_dir, slot.plan_number, slot.geometry_number, frozenset(links)
+                )
+                parked = True
+        if not parked:
+            self._discard_slot(slot)
 
     def _scrub_slot(self, slot: _ActiveSlot) -> set[str]:
         check_unlinked(slot.slot_dir)
@@ -1368,7 +1377,7 @@ class WorkspaceManager:
                     preserved.add(child.name)
                     continue
             try:
-                safe_rmtree(child)
+                safe_rmtree(child, retries=1)
             except OSError as exc:
                 if first_error is None:
                     first_error = exc
@@ -1420,7 +1429,12 @@ class WorkspaceManager:
                 if os.path.lexists(slot.slot_dir):
                     orphan_slots.append(slot.slot_dir)
 
-        preserve_seed_static = self._in_place and self._use_junctions and has_non_orphan_holders
+        preserve_seed_static = (
+            self._in_place
+            and self._use_junctions
+            and has_non_orphan_holders
+            and bool(self._static_dir_names)
+        )
         if seed_dir is not None:
             self._remove_seed(seed_dir, preserve_static=preserve_seed_static)
 
@@ -1435,6 +1449,16 @@ class WorkspaceManager:
                 or not os.path.isdir(slot_dir)
             ):
                 remaining_orphans.append(slot_dir)
+                if slot_dir not in protected_slots:
+                    if slot_dir in parked_errors:
+                        self._warn_cleanup(
+                            f"Failed to remove parked worker directory {slot_dir}: "
+                            f"{parked_errors[slot_dir]}"
+                        )
+                    else:
+                        self._warn_cleanup(
+                            f"Scratch worker directory remained after cleanup: {slot_dir}"
+                        )
                 continue
             removed = not _has_dir_entries(slot_dir) and rmdir_empty_with_retries(
                 slot_dir,
@@ -1458,6 +1482,7 @@ class WorkspaceManager:
                     )
 
         seed_remains = seed_dir is not None and os.path.lexists(seed_dir)
+        has_pending_copyback = os.path.lexists(run_dir / "_pending_copyback")
         with self._state_lock:
             snapshot_set = set(orphan_slots)
             concurrent_additions = [p for p in self._orphan_slots if p not in snapshot_set]
@@ -1465,6 +1490,7 @@ class WorkspaceManager:
             has_blockers = (
                 has_non_orphan_holders
                 or seed_remains
+                or has_pending_copyback
                 or bool(self._orphan_slots)
                 or bool(self._active_slots or self._preserved_slots or self._retained_dirs)
             )
