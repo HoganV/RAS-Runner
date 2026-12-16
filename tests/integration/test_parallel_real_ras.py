@@ -100,14 +100,16 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
         return False
 
 
-def _load_integration_params() -> IntegrationParams:
+def _load_integration_params(
+    *, opt_in: str = "RPR_RUN_INTEGRATION", root_var: str = "RPR_TEST_ROOT"
+) -> IntegrationParams:
     """Validate all required integration environment variables or fail clearly."""
     errors: list[str] = []
 
     raw_project = os.environ.get("RPR_PROJECT", "").strip()
     raw_exe = os.environ.get("RPR_RAS_EXE", "").strip()
     raw_plans = os.environ.get("RPR_PLANS", "").strip()
-    raw_test_root = os.environ.get("RPR_TEST_ROOT", "").strip()
+    raw_test_root = os.environ.get(root_var, "").strip()
     raw_timeout = os.environ.get("RPR_MAX_RUNTIME_SECONDS", "").strip()
 
     project_prj: Path | None = None
@@ -140,7 +142,7 @@ def _load_integration_params() -> IntegrationParams:
     test_root: Path | None = None
     if not raw_test_root:
         errors.append(
-            "RPR_TEST_ROOT is required (fresh directory inside the repository's "
+            f"{root_var} is required (fresh directory inside the repository's "
             f"_scratch/ folder, e.g. {APPROVED_SCRATCH_ROOT / 'real_ras_run_01'})."
         )
     else:
@@ -153,15 +155,15 @@ def _load_integration_params() -> IntegrationParams:
             resolved_root, APPROVED_SCRATCH_ROOT
         ):
             errors.append(
-                "RPR_TEST_ROOT must be a subdirectory inside the approved ignored "
+                f"{root_var} must be a subdirectory inside the approved ignored "
                 f"_scratch/ root ({APPROVED_SCRATCH_ROOT}); got: {resolved_root}"
             )
         elif resolved_root.exists():
             if not resolved_root.is_dir():
-                errors.append(f"RPR_TEST_ROOT exists and is not a directory: {resolved_root}")
+                errors.append(f"{root_var} exists and is not a directory: {resolved_root}")
             elif any(resolved_root.iterdir()):
                 errors.append(
-                    "RPR_TEST_ROOT must be a fresh (non-existent or empty) directory; "
+                    f"{root_var} must be a fresh (non-existent or empty) directory; "
                     f"existing files found in: {resolved_root}"
                 )
             else:
@@ -173,7 +175,7 @@ def _load_integration_params() -> IntegrationParams:
         source_dir = project_prj.parent
         if _is_relative_to(test_root, source_dir) or _is_relative_to(source_dir, test_root):
             errors.append(
-                "RPR_TEST_ROOT and RPR_PROJECT directory must be disjoint: "
+                f"{root_var} and RPR_PROJECT directory must be disjoint: "
                 f"test_root={test_root}, source_dir={source_dir}"
             )
 
@@ -195,14 +197,14 @@ def _load_integration_params() -> IntegrationParams:
     if errors:
         bullet_list = "\n".join(f"  - {err}" for err in errors)
         pytest.fail(
-            "Invalid real HEC-RAS integration test configuration (RPR_RUN_INTEGRATION=1):\n"
+            f"Invalid real HEC-RAS integration test configuration ({opt_in}=1):\n"
             f"{bullet_list}\n\n"
             "Expected environment variables:\n"
-            "  RPR_RUN_INTEGRATION=1\n"
+            f"  {opt_in}=1\n"
             "  RPR_PROJECT=<full-path-to-project.prj>\n"
             "  RPR_RAS_EXE=<full-path-to-Ras.exe>\n"
             "  RPR_PLANS=01,02\n"
-            "  RPR_TEST_ROOT=_scratch/<fresh_run_folder>\n"
+            f"  {root_var}=_scratch/<fresh_run_folder>\n"
             "  RPR_MAX_RUNTIME_SECONDS=600  # optional positive timeout",
             pytrace=False,
         )

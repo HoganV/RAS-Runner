@@ -38,9 +38,11 @@ def _write_unsteady_hdf(
     plan_title: str = "100yr Existing",
     geom_ms: float | None = 1500.0,
     unsteady_ms: float | None = 6200.0,
+    postprocess_ms: float | None = None,
     complete_ms: float | None = None,
     volume_error_pct: float | None = 0.05,
     max_wsel_error: float | None = 0.02,
+    max_iterations: int | None = None,
     include_plan_info: bool = True,
     include_compute_processes: bool = True,
     include_unsteady_summary: bool = True,
@@ -62,6 +64,8 @@ def _write_unsteady_hdf(
                 rows.append((b"Preprocessing Geometry", b"Sample.g01.hdf", geom_ms))
             if unsteady_ms is not None:
                 rows.append((b"Unsteady Flow Computations", b"Sample.p01.hdf", unsteady_ms))
+            if postprocess_ms is not None:
+                rows.append((b"Post-Processing", b"Sample.p01.hdf", postprocess_ms))
             if complete_ms is not None:
                 rows.append((b"Complete Process", b"Sample.p01.hdf", complete_ms))
             if rows:
@@ -78,6 +82,8 @@ def _write_unsteady_hdf(
             unsteady = handle.create_group("Results/Unsteady/Summary")
             if max_wsel_error is not None:
                 unsteady.attrs["Maximum WSEL Error"] = float(max_wsel_error)
+            if max_iterations is not None:
+                unsteady.attrs["Maximum Iterations"] = max_iterations
             if include_volume_accounting:
                 vol = unsteady.create_group("Volume Accounting")
                 if volume_error_pct is not None:
@@ -141,10 +147,47 @@ def test_inspect_hdf_complete_unsteady_clean_and_readonly(tmp_path: Path) -> Non
     assert metrics.max_wsel_error == pytest.approx(0.015)
     assert metrics.geompre_seconds == pytest.approx(1.25)
     assert metrics.solver_seconds == pytest.approx(6.0)
+    assert metrics.unsteady_seconds == pytest.approx(4.75)
+    assert metrics.postprocess_seconds is None
+    assert metrics.max_iterations is None
     assert "Verified Complete Process" in metrics.summary_message
     assert metrics.compute_messages_tail[-1] == "Complete Process"
 
     assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED
+
+
+def test_inspect_hdf_exact_stage_durations_and_iterations(tmp_path: Path) -> None:
+    path = tmp_path / "Stages.p01.hdf"
+    _write_unsteady_hdf(
+        path, messages="Complete Process\n", geom_ms=1500, unsteady_ms=6100,
+        postprocess_ms=250, complete_ms=9000, max_iterations=12,
+    )
+    metrics = inspect_hdf(path)
+    assert metrics.solver_seconds == 9.0
+    assert metrics.geompre_seconds == 1.5
+    assert metrics.unsteady_seconds == 6.1
+    assert metrics.postprocess_seconds == 0.25
+    assert metrics.max_iterations == 12
+
+
+def test_inspect_hdf_reads_second_based_process_table_without_plan_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "Partial.p01.hdf"
+    with h5py.File(path, "w") as handle:
+        summary = handle.create_group("Results/Summary")
+        summary["Compute Messages (text)"] = [b"First record", b"Complete Process"]
+        summary["Compute Processes"] = np.array(
+            [(b"Unsteady Flow Computations", 2.5), (b"Post Processor", 0)],
+            dtype=[("Process", "S32"), ("Compute Time (s)", "f8")],
+        )
+        unsteady = handle.create_group("Results/Unsteady/Summary")
+        unsteady.attrs["Maximum Iterations"] = 4.5
+    metrics = inspect_hdf(path)
+    assert metrics.completion_verified
+    assert metrics.compute_messages_tail == ["First record", "Complete Process"]
+    assert metrics.geompre_seconds is None
+    assert metrics.solver_seconds == metrics.unsteady_seconds == 2.5
+    assert metrics.postprocess_seconds == 0.0
+    assert metrics.max_iterations is None
 
 
 @pytest.mark.parametrize(
@@ -294,6 +337,7 @@ def test_inspect_hdf_falls_back_to_compute_messages_runtime_and_vol_error(tmp_pa
     assert metrics.completion_verified is True
     assert metrics.geompre_seconds == pytest.approx(5.0)
     assert metrics.solver_seconds == pytest.approx(47.0)
+    assert metrics.unsteady_seconds == pytest.approx(42.0)
     assert metrics.volume_error_pct == pytest.approx(0.42)
     assert metrics.max_wsel_error is None
     assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED
@@ -312,6 +356,50 @@ def test_inspect_hdf_tail_truncation_and_trailing_blank_stripping(tmp_path: Path
     assert len(metrics.compute_messages_tail) == DEFAULT_TAIL_LINES
     assert metrics.compute_messages_tail[-1] == "Complete Process"
     assert metrics.compute_messages_tail[0] == f"Step line {80 - DEFAULT_TAIL_LINES + 1}"
+
+
+@pytest.mark.parametrize("field", ["volume_error_pct", "max_wsel_error"])
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf")])
+def test_explicit_nonfinite_hdf_metric_is_not_clean(
+    tmp_path: Path, field: str, invalid: float
+) -> None:
+    path = tmp_path / "Sample.p01.hdf"
+    _write_unsteady_hdf(path, messages="Complete Process\n", **{field: invalid})
+    metrics = inspect_hdf(path)
+    assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED_WITH_WARNINGS
+    assert "non-finite" in metrics.summary_message
+
+
+@pytest.mark.parametrize(("value", "warning"), [("NaN", True), ("-Inf", True), ("N/A", False)])
+def test_hdf_text_metric_distinguishes_nonfinite_from_unavailable(
+    tmp_path: Path, value: str, warning: bool
+) -> None:
+    path = tmp_path / "Sample.p01.hdf"
+    _write_unsteady_hdf(path, messages="Complete Process\n", volume_error_pct=None)
+    with h5py.File(path, "a") as handle:
+        handle["Results/Unsteady/Summary"].attrs["Maximum WSEL Error"] = np.bytes_(value)
+    metrics = inspect_hdf(path)
+    expected = PlanState.COMPLETED_WITH_WARNINGS if warning else PlanState.COMPLETED
+    assert classify_qa(metrics, _make_config(tmp_path)) is expected
+
+
+@pytest.mark.parametrize(
+    ("solution", "verified"),
+    [
+        ("Unsteady Not Successful", False),
+        ("Unsteady did not converge", False),
+        ("Unsteady Completed without Errors", True),
+        ("Unsteady Finished with 10 Errors", False),
+    ],
+)
+def test_solution_text_distinguishes_failure_from_no_errors(
+    tmp_path: Path, solution: str, verified: bool
+) -> None:
+    path = tmp_path / "Sample.p01.hdf"
+    _write_unsteady_hdf(path, messages="Complete Process\n")
+    with h5py.File(path, "a") as handle:
+        handle["Results/Unsteady/Summary"].attrs["Solution"] = solution
+    assert inspect_hdf(path).completion_verified is verified
 
 
 def test_classify_qa_thresholds_boundaries_and_non_finite(tmp_path: Path) -> None:

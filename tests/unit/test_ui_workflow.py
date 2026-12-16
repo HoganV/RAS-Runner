@@ -7,13 +7,15 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QModelIndex, Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QDialog, QInputDialog, QLabel, QPushButton
 
 from ras_parallel_runner.engine.ras_discovery import RasInstallation
 from ras_parallel_runner.models import (
+    AffinityMode,
     BatchFinishedEvent,
+    OutputMode,
     PlanFinishedEvent,
     PlanProgressEvent,
     PlanQaMetrics,
@@ -92,6 +94,195 @@ def _attempt_run_shortcut(qapp, win: _TestableMainWindow) -> None:
     qapp.processEvents()
     win.act_run.trigger()
     qapp.processEvents()
+
+
+def test_failed_reload_blocks_old_snapshot_until_success(qapp, tmp_path: Path) -> None:
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "ChangedProject")
+    try:
+        _load_project(qapp, win, prj)
+        win.setup_btn.click()
+        services.load_errors_by_path[prj] = ValueError("Changed while open")
+        win.act_reload.trigger()
+        _wait_until(qapp, lambda: not win._is_loading)
+        assert win._stage == "plans"
+        assert "Changed while open" in win.warnings_label.text()
+        win.project_edit.textEdited.emit(str(prj))
+        assert not win.setup_btn.isEnabled()
+        assert not win.run_btn.isEnabled()
+        assert not win.act_retry_manifest.isEnabled()
+        _attempt_run_shortcut(qapp, win)
+        assert not services.created_schedulers
+
+        services.load_errors_by_path.clear()
+        win.plans_reload_btn.click()
+        _wait_until(qapp, lambda: not win._is_loading)
+        assert win.setup_btn.isEnabled()
+        assert win.act_retry_manifest.isEnabled()
+    finally:
+        win.close()
+
+
+def test_copyback_requires_per_launch_confirmation_and_resets(qapp, tmp_path, monkeypatch):
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "OptIn")
+    try:
+        _load_project(qapp, win, prj)
+        win._run_only("01")
+        assert win._stage == "setup"
+        panel = win.resource_panel
+        assert not panel.smart_skip_check.isChecked()
+        panel.output_mode_combo.setCurrentIndex(panel.output_mode_combo.findData(OutputMode.IN_PLACE))
+        assert panel.dest_folder() == prj.parent
+        assert not panel.dest_edit.isVisible()
+        assert "replace" in panel.dest_safe_note.text()
+        assert win.run_btn.isEnabled()
+        monkeypatch.setattr(win, "_confirm_copyback", lambda cfg: False)
+        assert not win.start_run()
+        assert not services.created_schedulers
+        panel.advanced_settings.affinity_mode = AffinityMode.DISJOINT_PINNED
+        monkeypatch.setattr(win, "_confirm_copyback", lambda cfg: True)
+        assert win.start_run()
+        _wait_until(qapp, lambda: not win._is_running)
+        cfg = services.created_schedulers[0].config
+        assert cfg.in_place_confirmed and cfg.output_mode is OutputMode.IN_PLACE
+        assert cfg.selected_plans == ["01"] and cfg.dest_folder == prj.parent
+        assert cfg.affinity_mode is AffinityMode.DISJOINT_PINNED
+        assert panel.output_mode is OutputMode.WORKING_COPY
+        assert panel.dest_folder().parent == prj.parent.parent
+    finally:
+        win.close()
+
+
+def test_manual_fifo_order_survives_filtering_and_reaches_scheduler(qapp, tmp_path):
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "ManualQueue")
+    try:
+        _load_project(qapp, win, prj)
+        win.plan_table.sortByColumn(PlanTableModel.COL_PLAN, Qt.SortOrder.DescendingOrder)
+        win.plan_filter_edit.setText("yr")
+        proxy = win.plan_proxy
+        assert win.plan_table.dragEnabled()
+        assert win.plan_table.acceptDrops()
+        assert _visible_plan_numbers(win) == {"01", "02", "03"}
+        payload = proxy.mimeData([proxy.index(1, 1)])
+        assert proxy.dropMimeData(payload, Qt.DropAction.CopyAction, 0, 0, QModelIndex())
+        win._clear_plan_filters()
+        assert [proxy.index(i, 0).data(PLAN_NUMBER_ROLE) for i in range(4)] == [
+            "04", "02", "03", "01"
+        ]
+        win.setup_btn.click()
+        assert win.start_run()
+        _wait_until(qapp, lambda: not win._is_running)
+        assert services.created_schedulers[0].config.selected_plans == ["04", "02", "03"]
+        assert not win.plan_table.dragEnabled()
+    finally:
+        win.close()
+
+
+def test_monitor_live_controls_and_remote_guards(qapp, tmp_path, monkeypatch):
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "Dispatch")
+    release = threading.Event()
+    calls = []
+    services.scheduler_on_run = lambda *_: release.wait(5)
+    try:
+        _load_project(qapp, win, prj)
+        win.setup_btn.click()
+        panel = win.resource_panel
+        panel.workers_spin.setValue(2)
+        panel.remote_edit.setText(str(tmp_path / "missing.json"))
+        assert not win.run_btn.isEnabled()
+        profile = tmp_path / "worker.json"
+        profile.write_text("{}")
+        panel.remote_edit.setText(str(profile))
+        panel.output_mode_combo.setCurrentIndex(1)
+        assert not win.run_btn.isEnabled()
+        panel.output_mode_combo.setCurrentIndex(0)
+        assert not panel.dedup_check.isEnabled()
+        assert win.start_run()
+        scheduler = services.created_schedulers[0]
+        assert scheduler.config.remote_profile == profile
+        assert not scheduler.config.dedup_geompre
+        scheduler.move_to_top = lambda n: calls.append(("move", n)) or True
+        scheduler.cancel_plan = lambda n: calls.append(("cancel", n)) or True
+        scheduler.lower_worker_limit = lambda n: calls.append(("limit", n)) or True
+        win._queue_action("03", move=True)
+        win._queue_action("04")
+        monkeypatch.setattr(QInputDialog, "getInt", lambda *_: (1, True))
+        win.lower_workers_btn.click()
+        assert not win.lower_workers_btn.isEnabled()
+        assert calls == [("move", "03"), ("cancel", "04"), ("limit", 1)]
+    finally:
+        release.set()
+        _wait_until(qapp, lambda: not win._is_running)
+        win.close()
+
+
+def test_selected_filter_empty_notice_follows_selection(qapp, tmp_path: Path) -> None:
+    win, _, prj, _ = _setup_window(qapp, tmp_path, "SelectedFilter")
+    try:
+        _load_project(qapp, win, prj)
+        win.status_filter_combo.setCurrentIndex(win.status_filter_combo.findData("selected"))
+        win.select_none_btn.click()
+        qapp.processEvents()
+        assert win.plan_proxy.rowCount() == 0
+        assert win.empty_filter_bar.isVisible()
+        win.select_all_btn.click()
+        qapp.processEvents()
+        assert win.plan_proxy.rowCount() == 4
+        assert not win.empty_filter_bar.isVisible()
+    finally:
+        win.close()
+
+
+def test_completed_manifest_loads_for_export_without_changing_setup(qapp, tmp_path: Path) -> None:
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "ExportStudy")
+    manifest = tmp_path / "run_manifest.json"
+    manifest.write_text('{"plans": [{"plan_number":"01","state":"completed"}]}')
+    try:
+        _load_project(qapp, win, prj)
+        selected = win.plan_model.selected_plan_numbers()
+        destination = win.resource_panel.dest_edit.text()
+        assert win.load_manifest_for_retry(manifest)
+        assert win.plan_model.selected_plan_numbers() == selected
+        assert win.resource_panel.dest_edit.text() == destination
+        assert win.resource_panel.smart_skip_check.isChecked()
+        assert win.act_export_csv.isEnabled() and win.act_export_md.isEnabled()
+        assert win.export_manifest_csv(tmp_path / "summary.csv")
+        assert win.export_manifest_markdown(tmp_path / "report.md")
+        assert services.csv_exports == [(manifest, tmp_path / "summary.csv")]
+        assert services.md_exports == [(manifest, tmp_path / "report.md")]
+    finally:
+        win.close()
+
+
+def test_results_keep_run_thresholds_after_settings_change(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "Limits")
+
+    def run(_scheduler, emit):
+        qa = PlanQaMetrics(completion_verified=True, volume_error_pct=1.2, max_wsel_error=-0.25)
+        emit(PlanFinishedEvent("02", PlanState.COMPLETED_WITH_WARNINGS, qa))
+        emit(BatchFinishedEvent(None, {"completed_with_warnings": 1}))
+
+    services.scheduler_on_run = run
+    try:
+        _load_project(qapp, win, prj)
+        _select_only_plans(win, {"02"})
+        win.setup_btn.click()
+        win.run_btn.click()
+        _wait_until(qapp, lambda: win._stage == "results")
+        settings = win.resource_panel.advanced_settings
+        settings.max_vol_error_pct_warn = 2.0
+        settings.max_wsel_error_warn = 0.5
+        win.resource_panel.thresholds_changed.emit(2.0, 0.5)
+        text = win.plan_proxy.index(0, PlanTableModel.COL_QA).data()
+        assert "Vol 1.20%" in text and "WSEL -0.25 ft" in text
+        monkeypatch.setattr(QDialog, "exec", lambda self: 0)
+        dialog = win.open_qa_dialog(win.plan_model.job_for_plan("02"))
+        labels = [label.text() for label in dialog.findChildren(QLabel)]
+        assert "Limit ≤ 1.00%" in labels
+        assert "Limit ≤ 0.1 ft" in labels
+    finally:
+        win.close()
 
 
 def test_workflow_stage_visibility_and_plan_selection_gate(qapp, tmp_path: Path) -> None:

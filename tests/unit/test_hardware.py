@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,8 @@ from ras_parallel_runner.engine.hardware import (
     _parse_cpu_set_buffer,
     assess_budget,
     detect_hardware,
+    disjoint_affinity_masks,
+    validate_disjoint_affinity_masks,
 )
 
 
@@ -23,11 +26,12 @@ def _make_cpu_set_record(
     *,
     group: int = 0,
     logical_index: int = 0,
+    flags: int = 0,
 ) -> bytes:
     """Build a synthetic 32-byte SYSTEM_CPU_SET_INFORMATION record."""
     header = struct.pack("<II", 32, 0)  # Size=32, Type=CpuSetInformation(0)
     body = struct.pack(
-        "<IHBBBBB",
+        "<IHBBBBBB",
         cpu_id,
         group,
         logical_index,
@@ -35,6 +39,7 @@ def _make_cpu_set_record(
         0,  # LastLevelCacheIndex
         0,  # NumaNodeIndex
         efficiency_class,
+        flags,
     )
     return header + body + b"\x00" * (32 - len(header) - len(body))
 
@@ -61,6 +66,88 @@ def test_parse_cpu_set_buffer_homogeneous_returns_none() -> None:
         _make_cpu_set_record(257, core_index=1, efficiency_class=0, logical_index=1),
     ]
     assert _parse_cpu_set_buffer(b"".join(records)) == (None, None)
+
+
+def _mock_windows_topology(
+    monkeypatch: pytest.MonkeyPatch, raw: bytes, allowed: list[int]
+) -> None:
+    monkeypatch.setattr(hardware, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(hardware, "_read_windows_cpu_sets", lambda: raw)
+    monkeypatch.setattr(
+        hardware.psutil, "Process", lambda: SimpleNamespace(cpu_affinity=lambda: allowed)
+    )
+
+
+def test_windows_disjoint_masks_prioritize_p_cores_and_use_logical_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [
+        _make_cpu_set_record(256, 0, 0, logical_index=1),
+        _make_cpu_set_record(257, 1, 2, logical_index=3),
+        _make_cpu_set_record(258, 1, 2, logical_index=18),
+        _make_cpu_set_record(259, 2, 2, logical_index=6),
+        _make_cpu_set_record(260, 2, 2, logical_index=23),
+        _make_cpu_set_record(261, 3, 0, logical_index=9),
+        _make_cpu_set_record(262, 4, 2, logical_index=11, flags=0b10),
+    ]
+    # CPU 3 is masked out; CPU 23 shares CPU 6's core; CPU 11 is OS-allocated.
+    _mock_windows_topology(monkeypatch, b"".join(records), [23, 18, 11, 9, 6, 1])
+    assert disjoint_affinity_masks(2, 1) == ((6,), (18,))
+    assert disjoint_affinity_masks(2, 2) == ((6, 18), (1, 9))
+    with pytest.raises(ValueError, match="requires 6 physical cores .* only 4"):
+        disjoint_affinity_masks(3, 2)
+    with pytest.raises(ValueError, match="overlap on a physical core"):
+        validate_disjoint_affinity_masks(((6,), (23,)), 1)
+    with pytest.raises(ValueError, match="processor ID 3 is unavailable"):
+        validate_disjoint_affinity_masks(((3,),), 1)
+    with pytest.raises(ValueError, match="contain 2 processor IDs"):
+        validate_disjoint_affinity_masks(((6,),), 2)
+
+
+def test_windows_disjoint_masks_reject_multiple_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = _make_cpu_set_record(256, 0, 0) + _make_cpu_set_record(257, 0, 0, group=1)
+    _mock_windows_topology(monkeypatch, raw, [0])
+    with pytest.raises(ValueError, match="multiple Windows processor groups"):
+        disjoint_affinity_masks(1, 1)
+
+
+@pytest.mark.parametrize(
+    ("raw", "match"),
+    [
+        (b"\x07\x00\x00\x00\x00\x00\x00\x00", "invalid Win32 CPU set record"),
+        (_make_cpu_set_record(256, 0, 0, logical_index=1), "does not match"),
+    ],
+)
+def test_windows_disjoint_masks_reject_unreliable_topology(
+    monkeypatch: pytest.MonkeyPatch, raw: bytes, match: str
+) -> None:
+    _mock_windows_topology(monkeypatch, raw, [0])
+    with pytest.raises(ValueError, match=match):
+        disjoint_affinity_masks(1, 1)
+
+
+def test_linux_disjoint_masks_use_cpuset_and_smt_topology(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(hardware, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(hardware, "_LINUX_CPU_ROOT", tmp_path)
+    monkeypatch.setattr(hardware.os, "sched_getaffinity", lambda _pid: {5, 6, 9, 17}, raising=False)
+    for cpu, siblings in {5: "1,5", 6: "6,17", 9: "8-9", 17: "6,17"}.items():
+        topology = tmp_path / f"cpu{cpu}/topology"
+        topology.mkdir(parents=True)
+        (topology / "thread_siblings_list").write_text(siblings, encoding="ascii")
+    assert disjoint_affinity_masks(3, 1) == ((5,), (6,), (9,))
+    with pytest.raises(ValueError, match="requires 4 physical cores .* only 3"):
+        disjoint_affinity_masks(2, 2)
+    (tmp_path / "cpu17/topology/thread_siblings_list").write_text("17", encoding="ascii")
+    with pytest.raises(ValueError, match="inconsistent Linux thread sibling topology"):
+        disjoint_affinity_masks(1, 1)
+
+
+def test_disjoint_masks_reject_unsupported_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hardware, "sys", SimpleNamespace(platform="darwin"))
+    with pytest.raises(ValueError, match="platform 'darwin' is unsupported"):
+        disjoint_affinity_masks(1, 1)
 
 
 def test_detect_hardware_live_host_returns_valid_values() -> None:

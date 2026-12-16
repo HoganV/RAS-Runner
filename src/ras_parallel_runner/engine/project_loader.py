@@ -11,12 +11,14 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import pandas as pd
 from ras_commander import RasPlan, RasPrj, init_ras_project
 
+from ras_parallel_runner.engine._workspace_fs import stale_input_reason
+from ras_parallel_runner.engine.external_inputs import terrain_dependencies
 from ras_parallel_runner.models.plan import (
     ExistingResultStatus,
     PlanDescriptor,
@@ -27,7 +29,6 @@ logger = logging.getLogger(__name__)
 
 _PROJ_TITLE_RE = re.compile(r"^\s*Proj Title\s*=\s*(.*)$", re.IGNORECASE | re.MULTILINE)
 _STAGED_TEXT_SUFFIX_RE = re.compile(r"^\.[pgufqs]\d{2,3}$", re.IGNORECASE)
-_DRIVE_OR_UNC_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 _CLOUD_DIR_TOKENS = (
     "onedrive",
     "sharepoint",
@@ -156,6 +157,7 @@ class _AuditCollector:
     external_paths: list[str] = field(default_factory=list)
     missing_files: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    missing_terrain: bool = False
 
     def record_missing(self, label: str, warning: str) -> None:
         self.missing_files.append(label)
@@ -164,20 +166,23 @@ class _AuditCollector:
 
 @dataclass(frozen=True)
 class _FileRefAudit:
-    """Active and dormant DSS/Restart references parsed from a plan or flow file."""
+    """External input references parsed from a plan or flow file."""
 
     active_dss: list[str] = field(default_factory=list)
     dormant_dss: list[str] = field(default_factory=list)
     active_restart: list[str] = field(default_factory=list)
     dormant_restart: list[str] = field(default_factory=list)
+    other_inputs: list[str] = field(default_factory=list)
+    raster_folders: list[str] = field(default_factory=list)
+    unset_inputs: list[str] = field(default_factory=list)
 
 
 def _parse_hecras_bool(raw: str) -> bool | None:
     """Parse a HEC-RAS text boolean (``True``/``False``, ``1``/``-1``/``0``)."""
     token = raw.strip().casefold()
-    if token in {"true", "1", "-1", "yes"}:
+    if token in {"true", "1", "-1", "yes", "enable", "enabled"}:
         return True
-    if token in {"false", "0", "no"}:
+    if token in {"false", "0", "no", "disable", "disabled"}:
         return False
     return None
 
@@ -205,14 +210,15 @@ def _is_cloud_synced_path(path: Path) -> bool:
 
 
 def _is_absolute_ref(raw_ref: str) -> bool:
-    return bool(_DRIVE_OR_UNC_RE.match(raw_ref.strip())) or Path(raw_ref.strip()).is_absolute()
+    # A drive-relative (C:file) or rooted (\file) reference is not project-relative.
+    return bool(PureWindowsPath(raw_ref.strip()).anchor)
 
 
 def _resolve_reference_path(project_dir: Path, raw_ref: str) -> Path:
     ref = raw_ref.strip().strip('"').strip("'")
     if _is_absolute_ref(ref):
         return Path(ref)
-    return (project_dir / ref).resolve()
+    return project_dir.joinpath(*PureWindowsPath(ref).parts).resolve()
 
 
 def _classify_path_reference(
@@ -221,6 +227,7 @@ def _classify_path_reference(
     audit: _AuditCollector,
     *,
     check_missing: bool = True,
+    directory: bool = False,
 ) -> tuple[Path | None, bool]:
     """Audit a file reference for absolute/external paths and missing targets.
 
@@ -267,10 +274,11 @@ def _classify_path_reference(
             f"(resolves outside project folder to {resolved})."
         )
 
-    if check_missing and not resolved.exists():
+    if check_missing and not (resolved.is_dir() if directory else resolved.is_file()):
+        kind = "folder" if directory else "file"
         audit.record_missing(
             f"{source_label}: {cleaned}",
-            f"Missing referenced file in {source_label}: '{cleaned}' ({resolved}).",
+            f"Missing referenced {kind} in {source_label}: '{cleaned}' ({resolved}).",
         )
         return resolved, True
 
@@ -280,7 +288,7 @@ def _classify_path_reference(
 def _extract_dss_and_restart_refs(
     file_path: Path, *, is_plan_file: bool = False
 ) -> _FileRefAudit:
-    """Parse active and dormant DSS/Restart file references line-by-line.
+    """Parse active and dormant DSS, initial condition and gridded inputs line-by-line.
 
     Line-oriented parsing prevents empty ``DSS File=`` or ``Restart Filename=``
     entries from matching the next line, and respects HEC-RAS enable/disable
@@ -295,40 +303,72 @@ def _extract_dss_and_restart_refs(
     dormant_dss: list[str] = []
     restart_entries: list[str] = []
     use_restart: bool | None = None
+    use_prior_ws = False
+    prior_ws = ""
+    met_fields: dict[str, dict[str, str]] = {}
+    met_modes: dict[str, bool | None] = {}
 
-    section_dss: list[str] = []
-    section_use_dss: bool | None = None
+    # Gates and the boundary itself can have different DSS activation flags.
+    section_dss: dict[str, list[str]] = {}
+    section_use_dss: dict[str, bool] = {}
 
     def _flush_dss_section() -> None:
-        if not section_dss:
-            return
-        if section_use_dss is False:
-            dormant_dss.extend(section_dss)
-        else:
-            active_dss.extend(section_dss)
+        for prefix in ("", "gate "):
+            entries = section_dss.get(prefix, [])
+            enabled = section_use_dss.get(prefix)
+            if enabled is False:
+                dormant_dss.extend(entries)
+            elif enabled and not entries and not is_plan_file:
+                # An enabled boundary with no filename uses the project DSS.
+                active_dss.append(file_path.with_suffix(".dss").name)
+            else:
+                active_dss.extend(entries)
         section_dss.clear()
+        section_use_dss.clear()
 
+    in_description = False
     for raw_line in content.splitlines():
+        line = raw_line.strip().casefold()
+        if line.startswith("begin description"):
+            in_description = True
+        elif line.startswith("end description"):
+            in_description = False
+        if in_description:
+            continue
         key, sep, value = raw_line.partition("=")
         if not sep:
             continue
         key_cf = key.strip().casefold()
-        val = value.strip()
+        val = value.strip().strip("\"'").strip()
 
         if key_cf in {"boundary location", "met bc"}:
             _flush_dss_section()
-            section_use_dss = None
-        elif key_cf == "use dss":
+            if key_cf == "met bc":
+                # RAS stores gridded meteorology inline, not on a separate DSS File line.
+                category, _, field_value = val.partition("|")
+                field_name, _, setting = field_value.partition("=")
+                fields = met_fields.setdefault(category.strip().casefold(), {})
+                fields[field_name.strip().casefold()] = setting.strip().strip("\"'")
+        elif key_cf.endswith(" mode"):
+            met_modes[key_cf.removesuffix(" mode")] = _parse_hecras_bool(val)
+        elif key_cf in {"use dss", "gate use dss"}:
             parsed_dss_flag = _parse_hecras_bool(val)
             if parsed_dss_flag is not None:
-                section_use_dss = parsed_dss_flag
-        elif key_cf == "dss file":
+                section_use_dss[key_cf.removesuffix("use dss")] = parsed_dss_flag
+        elif key_cf in {"dss file", "gate dss file"}:
             if not val or val.casefold() in _PLACEHOLDER_REF_VALUES:
                 continue
             # In .p## files, HEC-RAS writes `DSS File=dss` as a shorthand default output tag.
-            if is_plan_file and val.casefold() == "dss":
-                continue
-            section_dss.append(val)
+            if val.casefold() == "dss":
+                if is_plan_file:
+                    continue
+                if not (file_path.parent / val).is_file():
+                    val = file_path.with_suffix(".dss").name
+            section_dss.setdefault(key_cf.removesuffix("dss file"), []).append(val)
+        elif key_cf == "use prior ws":
+            use_prior_ws = _parse_hecras_bool(val) is True
+        elif key_cf == "prior ws filename":
+            prior_ws = val
         elif key_cf == "use restart":
             parsed_restart_flag = _parse_hecras_bool(val)
             if parsed_restart_flag is not None:
@@ -338,6 +378,38 @@ def _extract_dss_and_restart_refs(
                 restart_entries.append(val)
 
     _flush_dss_section()
+
+    other_inputs: list[str] = []
+    raster_folders: list[str] = []
+    unset_inputs: list[str] = []
+    if use_restart and not restart_entries:
+        unset_inputs.append("Restart Filename")
+    if use_prior_ws:
+        if prior_ws and prior_ws.casefold() not in _PLACEHOLDER_REF_VALUES:
+            other_inputs.append(prior_ws)
+        else:
+            unset_inputs.append("Prior WS Filename")
+    for category, fields in met_fields.items():
+        mode = fields.get("mode", "gridded").casefold()
+        if met_modes.get(category) is False or mode != "gridded":
+            continue
+        source = fields.get("gridded source", "").casefold()
+        keys = ["gridded filename"]
+        if source != "dss":
+            keys.extend(("gridded gdal filename", "gridded gdal folder"))
+        if not source.startswith("gdal"):
+            keys.extend(("dss file", "gridded dss filename"))
+        found = False
+        for key in keys:
+            filename = fields.get(key, "")
+            if filename and filename.casefold() not in _PLACEHOLDER_REF_VALUES:
+                found = True
+                if key.endswith("folder"):
+                    raster_folders.append(filename)
+                else:
+                    other_inputs.append(filename)
+        if not found and source and met_modes.get(category) is True:
+            unset_inputs.append(f"Gridded {category} input")
 
     if use_restart is False:
         active_restart: list[str] = []
@@ -351,45 +423,78 @@ def _extract_dss_and_restart_refs(
         dormant_dss=dormant_dss,
         active_restart=active_restart,
         dormant_restart=dormant_restart,
+        other_inputs=other_inputs,
+        raster_folders=raster_folders,
+        unset_inputs=unset_inputs,
     )
 
 
 def _audit_rasmap(rasmap_path: Path, audit: _AuditCollector) -> list[Path]:
-    """Audit ``.rasmap`` layer paths and return resolved existing terrain/map input files."""
+    """Audit layer references and collect terrain files shared by the project's plans."""
     terrain_inputs: list[Path] = []
     if not rasmap_path.is_file():
         return terrain_inputs
 
     content = _read_text_safe(rasmap_path)
     if not content:
+        audit.missing_terrain = True
         audit.warnings.append(f"Could not read RASMapper file: {rasmap_path.name}")
         return terrain_inputs
 
     try:
         root = ET.fromstring(content)
     except ET.ParseError as exc:
+        audit.missing_terrain = True
         audit.warnings.append(f"Malformed RASMapper XML in {rasmap_path.name}: {exc}")
         return terrain_inputs
 
     # Audit input sections (Terrains, Geometries, MapLayers); skip Results (outputs).
-    for section_tag in ("Terrains", "Geometries", "MapLayers"):
-        section = root.find(section_tag)
-        if section is None:
+    for section in root:
+        section_tag = section.tag.rsplit("}", 1)[-1]
+        if section_tag not in {"Terrains", "Geometries", "MapLayers"}:
             continue
-        for layer in section.iter("Layer"):
-            filename = layer.attrib.get("Filename", "").strip()
+        if section_tag == "Terrains":
+            # Selecting a different (older) terrain also changes the model inputs.
+            terrain_inputs.append(rasmap_path)
+        for layer in section.iter():
+            if layer.tag.rsplit("}", 1)[-1] not in {"Layer", "Terrain"}:
+                continue
+            filename = (layer.get("Filename") or layer.get("TerrainFile") or "").strip()
             if not filename:
                 continue
-            resolved, _is_missing = _classify_path_reference(
+            resolved, is_missing = _classify_path_reference(
                 filename,
                 f"{rasmap_path.name} ({section_tag})",
                 audit,
                 check_missing=(section_tag != "Geometries"),
             )
-            if section_tag == "Terrains" and resolved is not None and resolved.is_file():
+            if section_tag != "Terrains":
+                continue
+            if is_missing or resolved is None:
+                audit.missing_terrain = True
+                continue
+            try:
+                terrain_inputs.extend(terrain_dependencies(resolved, audit.project_dir))
+            except (OSError, ValueError, ET.ParseError, RuntimeError, KeyError) as exc:
                 terrain_inputs.append(resolved)
+                audit.missing_terrain = True
+                warning = f"Cannot verify terrain inputs for {resolved.name}: {exc}"
+                if isinstance(exc, FileNotFoundError):
+                    audit.record_missing(str(exc.filename), warning)
+                else:
+                    audit.warnings.append(warning)
 
-    return terrain_inputs
+    return list(dict.fromkeys(terrain_inputs))
+
+
+def current_terrain_inputs(project_prj: Path) -> frozenset[Path]:
+    """Re-discover new tiles or sidecars once per batch, before allowing Smart Skip."""
+    project_prj = project_prj.resolve()
+    audit = _AuditCollector(project_prj.parent)
+    paths = _audit_rasmap(project_prj.with_suffix(".rasmap"), audit)
+    if audit.missing_terrain:
+        raise ValueError("; ".join(audit.warnings))
+    return frozenset(paths)
 
 
 def _is_file_write_locked(path: Path) -> bool:
@@ -535,8 +640,9 @@ def _audit_embedded_references(
     is_plan_file: bool,
     audit: _AuditCollector,
     staleness_inputs: list[Path],
+    input_dirs: list[Path],
 ) -> bool:
-    """Audit active DSS/Restart references in a plan or flow file.
+    """Audit active file and folder references in a plan or flow file.
 
     Dormant/disabled references (e.g., ``Use Restart=0`` or ``Use DSS=False``)
     are intentionally skipped so they do not raise false missing-file errors or
@@ -545,7 +651,9 @@ def _audit_embedded_references(
     Returns ``True`` if any required active reference is missing on disk.
     """
     refs = _extract_dss_and_restart_refs(file_path, is_plan_file=is_plan_file)
-    has_missing = False
+    has_missing = bool(refs.unset_inputs)
+    for label in refs.unset_inputs:
+        audit.record_missing(f"{file_path.name}: {label}", f"{label} unset in {file_path.name}.")
 
     # In .p## files, DSS File may refer to an output DSS created at runtime.
     for ref in refs.active_dss:
@@ -560,7 +668,7 @@ def _audit_embedded_references(
         if resolved is not None and resolved.is_file():
             staleness_inputs.append(resolved)
 
-    for ref in refs.active_restart:
+    for ref in (*refs.active_restart, *refs.other_inputs):
         resolved, is_missing = _classify_path_reference(
             ref,
             file_path.name,
@@ -571,6 +679,13 @@ def _audit_embedded_references(
             has_missing = True
         if resolved is not None and resolved.is_file():
             staleness_inputs.append(resolved)
+
+    for ref in refs.raster_folders:
+        folder, missing = _classify_path_reference(ref, file_path.name, audit, directory=True)
+        if missing or folder is None or not folder.is_relative_to(audit.project_dir):
+            has_missing = True
+        else:
+            input_dirs.append(folder)
 
     return has_missing
 
@@ -585,10 +700,11 @@ def _audit_plan_inputs(
     sediment_file: Path | None,
     terrain_inputs: list[Path],
     audit: _AuditCollector,
-) -> tuple[list[Path], bool]:
-    """Audit all required inputs for a plan and return ``(staleness_inputs, has_missing)``."""
+) -> tuple[list[Path], list[Path], bool]:
+    """Return the plan's input files, input folders, and missing-input flag."""
     staleness_inputs: list[Path] = list(terrain_inputs)
-    has_missing = False
+    input_dirs: list[Path] = []
+    has_missing = audit.missing_terrain
 
     if _audit_required_file(
         plan_file,
@@ -602,6 +718,7 @@ def _audit_plan_inputs(
             is_plan_file=True,
             audit=audit,
             staleness_inputs=staleness_inputs,
+            input_dirs=input_dirs,
         ):
             has_missing = True
     else:
@@ -620,6 +737,9 @@ def _audit_plan_inputs(
         staleness_inputs.append(geom_hdf)
 
     if flow_file is not None:
+        flow_hdf = flow_file.with_name(flow_file.name + ".hdf")
+        if flow_hdf.is_file():
+            staleness_inputs.append(flow_hdf)
         if _audit_required_file(
             flow_file,
             missing_label=f"Plan p{plan_num} flow: {flow_file.name}",
@@ -632,6 +752,7 @@ def _audit_plan_inputs(
                 is_plan_file=False,
                 audit=audit,
                 staleness_inputs=staleness_inputs,
+                input_dirs=input_dirs,
             ):
                 has_missing = True
         else:
@@ -646,7 +767,7 @@ def _audit_plan_inputs(
     ):
         has_missing = True
 
-    return staleness_inputs, has_missing
+    return staleness_inputs, input_dirs, has_missing
 
 
 def _inspect_existing_plan_hdf(
@@ -654,6 +775,7 @@ def _inspect_existing_plan_hdf(
     hdf_candidate: Path,
     plan_num: str,
     input_files_for_staleness: list[Path],
+    input_dirs: list[Path],
     has_missing_required_input: bool,
     locked_hdf_files: list[Path],
     audit: _AuditCollector,
@@ -688,13 +810,8 @@ def _inspect_existing_plan_hdf(
     if has_missing_required_input:
         return hdf_candidate, ExistingResultStatus.STALE, prior_runtime_seconds
 
-    hdf_mtime_ns = hdf_candidate.stat().st_mtime_ns
-    is_stale = any(
-        inp.stat().st_mtime_ns > hdf_mtime_ns
-        for inp in input_files_for_staleness
-        if inp.is_file()
-    )
-    status = ExistingResultStatus.STALE if is_stale else ExistingResultStatus.COMPLETE
+    reason = stale_input_reason(hdf_candidate, input_files_for_staleness, input_dirs)
+    status = ExistingResultStatus.STALE if reason else ExistingResultStatus.COMPLETE
     return hdf_candidate, status, prior_runtime_seconds
 
 
@@ -851,7 +968,7 @@ def load_project(
                 project_dir / f"{project_stem}.s{sediment_num}" if sediment_num else None
             )
 
-            input_files_for_staleness, has_missing_required_input = _audit_plan_inputs(
+            input_files, input_dirs, has_missing_required_input = _audit_plan_inputs(
                 plan_num=plan_num,
                 plan_file=plan_file,
                 geom_file=geom_file,
@@ -865,7 +982,8 @@ def load_project(
             hdf_file, existing_status, prior_runtime_seconds = _inspect_existing_plan_hdf(
                 hdf_candidate=project_dir / f"{project_stem}.p{plan_num}.hdf",
                 plan_num=plan_num,
-                input_files_for_staleness=input_files_for_staleness,
+                input_files_for_staleness=input_files,
+                input_dirs=input_dirs,
                 has_missing_required_input=has_missing_required_input,
                 locked_hdf_files=locked_hdf_files,
                 audit=audit,
@@ -884,7 +1002,8 @@ def load_project(
                     prior_runtime_seconds=prior_runtime_seconds,
                     plan_file=plan_file if plan_file.is_file() else None,
                     hdf_file=hdf_file,
-                    input_files=tuple(dict.fromkeys(input_files_for_staleness)),
+                    input_files=tuple(dict.fromkeys(input_files)),
+                    input_dirs=tuple(dict.fromkeys(input_dirs)),
                 )
             )
 

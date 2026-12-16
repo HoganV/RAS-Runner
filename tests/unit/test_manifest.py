@@ -16,6 +16,7 @@ from ras_parallel_runner.engine.manifest import (
     SCHEMA_VERSION,
     ManifestWriter,
     export_csv,
+    export_json,
     export_markdown,
     retry_plans,
 )
@@ -347,6 +348,9 @@ def test_export_csv_and_markdown_reports(tmp_path: Path) -> None:
                 wall_seconds=45.25,
                 solver_seconds=41.5,
                 geompre_seconds=2.1,
+                unsteady_seconds=38.75,
+                postprocess_seconds=0.65,
+                max_iterations=9,
                 volume_error_pct=1.75,
                 max_wsel_error=0.08,
                 warning_count=2,
@@ -373,7 +377,11 @@ def test_export_csv_and_markdown_reports(tmp_path: Path) -> None:
 
     csv_out = tmp_path / "reports" / "nested" / "summary.csv"
     md_out = tmp_path / "reports" / "nested" / "qa_report.md"
+    json_out = tmp_path / "snapshots" / "run.json"
 
+    export_json(writer.path, json_out)
+    assert json.loads(json_out.read_bytes()) == json.loads(writer.path.read_bytes())
+    assert retry_plans(json_out, cfg.project_prj) == ["02"]
     export_csv(writer.path, csv_out)
     export_markdown(writer.path, md_out)
 
@@ -385,6 +393,9 @@ def test_export_csv_and_markdown_reports(tmp_path: Path) -> None:
     assert rows[0]["state"] == "completed_with_warnings"
     assert rows[0]["completion_verified"] == "true"
     assert rows[0]["volume_error_pct"] == "1.75"
+    assert rows[0]["unsteady_seconds"] == "38.75"
+    assert rows[0]["postprocess_seconds"] == "0.65"
+    assert rows[0]["max_iterations"] == "9"
     assert rows[0]["output_hdf_sha256"] == hashlib.sha256(b"export-hdf-data").hexdigest()
     assert rows[1]["plan_number"] == "02"
     assert rows[1]["state"] == "failed"
@@ -423,6 +434,8 @@ def test_export_csv_and_markdown_reject_overwriting_input_manifest(tmp_path: Pat
     for target in candidate_targets:
         with pytest.raises(ValueError, match="must not overwrite input manifest"):
             export_csv(writer.path, target)
+        with pytest.raises(ValueError, match="must not overwrite input manifest"):
+            export_json(writer.path, target)
         with pytest.raises(ValueError, match="must not overwrite input manifest"):
             export_markdown(writer.path, target)
 

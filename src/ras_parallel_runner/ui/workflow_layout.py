@@ -787,7 +787,7 @@ class ProjectDialog(QDialog):
 
         desc = QLabel(
             "Enter or browse to a HEC-RAS project (.prj) file. "
-            "Source project files are never modified.",
+            "Working copy mode preserves the source project.",
             self,
         )
         desc.setObjectName("muted")

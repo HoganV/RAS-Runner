@@ -75,6 +75,10 @@ New-Item -ItemType Directory -Path build -Force | Out-Null
 
 ## Opt-In Integration Tests (Local HEC-RAS Only)
 
+See [Windows validation](docs/windows-validation.md) for the four-plan geometry,
+failure isolation, cancellation, affinity and throughput scenarios, and the clean-machine
+portable executable check. Record these results before promoting the release candidate.
+
 **CI never runs a real HEC-RAS solver.** `.github/workflows/ci.yml` runs two Windows jobs:
 - **Unit tests (Python 3.12 and 3.14):** Ruff (`src tests packaging`), offscreen `pytest -m "not integration"`, and source `--self-test` run on pushes to `main`, `feature/**`, and `fix/**`, on pull requests to `main`, and on `workflow_dispatch`.
 - **Frozen EXE smoke (Python 3.14):** `.\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean` (PyInstaller build + packaged `--self-test`) runs on **pull requests to `main`**, **pushes to `main`**, and **`workflow_dispatch`** (skipped on `feature/**` and `fix/**` branch pushes).

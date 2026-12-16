@@ -571,27 +571,21 @@ class ProgressParser:
                         if max_bytes is not None
                         else _BCO_STREAM_CHUNK_BYTES
                     )
-                    remaining = None if flush else (file_size - self._bco_offset)
-                    if remaining is not None and max_bytes is not None:
+                    # Even a final flush stops at this snapshot's EOF if a
+                    # lingering writer keeps appending to the file.
+                    remaining = file_size - self._bco_offset
+                    if not flush and max_bytes is not None:
                         remaining = min(remaining, max_bytes)
 
-                    if remaining is None or remaining > 0:
+                    if remaining > 0:
                         with bco_path.open("rb") as handle:
                             handle.seek(self._bco_offset)
-                            while True:
-                                to_read = (
-                                    chunk_limit
-                                    if remaining is None
-                                    else min(chunk_limit, remaining)
-                                )
-                                if to_read <= 0:
-                                    break
-                                raw = handle.read(to_read)
+                            while remaining > 0:
+                                raw = handle.read(min(chunk_limit, remaining))
                                 if not raw:
                                     break
                                 self._bco_offset += len(raw)
-                                if remaining is not None:
-                                    remaining -= len(raw)
+                                remaining -= len(raw)
                                 _consume_decoded_text(
                                     self._bco_decoder.decode(raw, final=False)
                                 )

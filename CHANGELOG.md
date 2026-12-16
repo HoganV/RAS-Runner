@@ -2,6 +2,16 @@
 
 Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / Semantic Versioning).
 
+## [1.0.0rc1] - Unreleased
+
+- Added confirmed in-place result publication with recovery copies, private input snapshots, protected DSS routing and opt-in external input imports.
+- Added shared geometry preprocessing for eligible unsteady plans, reusable worker slots and disjoint physical-core pinning.
+- Added FIFO drag ordering, live promotion and cancellation, worker reduction, per-unit preferences, full QA diagnostics and JSON snapshot export.
+- Added multi-project queues, core benchmarks, seeded parameter sweeps and optional Docker, Slurm and PsExec profiles.
+- Replaced the welcome illustration with the USACE Baxter River example geometry, and added local core and RAM counts beside the project picker.
+- Improved input freshness detection, HDF failure classification, cancellation races, failed reload handling, and local process-tree supervision.
+- Added guarded Windows acceptance scenarios. Real Windows solver, portable executable and live remote acceptance are pending.
+
 ## [0.1.0] - 2026-12-15
 
 Initial standalone Windows x64 portable release of RAS Parallel Runner.

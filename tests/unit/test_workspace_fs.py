@@ -10,11 +10,9 @@ import pytest
 
 from ras_parallel_runner.engine._workspace_fs import (
     atomic_copy_file,
-    create_junction,
     detect_cloud_sync_marker,
     file_digest,
     is_filesystem_root,
-    is_junction,
     is_link_or_junction,
     is_same_or_subpath,
     paths_overlap,
@@ -23,6 +21,8 @@ from ras_parallel_runner.engine._workspace_fs import (
     safe_rmtree,
     volume_key,
 )
+
+from .fs_helpers import create_directory_link
 
 
 def test_junction_create_detect_and_safe_rmtree_preserves_target(tmp_path: Path) -> None:
@@ -37,9 +37,7 @@ def test_junction_create_detect_and_safe_rmtree_preserves_target(tmp_path: Path)
     os.chmod(worker / "readonly.txt", stat.S_IREAD)
 
     link_path = worker / "Terrain"
-    create_junction(target, link_path)
-
-    assert is_junction(link_path)
+    create_directory_link(target, link_path)
     assert is_link_or_junction(link_path)
     assert (link_path / "dem.tif").read_bytes() == b"DEM-DATA-12345"
 
@@ -57,10 +55,9 @@ def test_safe_rmtree_handles_broken_junction(tmp_path: Path) -> None:
     holder = tmp_path / "holder"
     holder.mkdir()
     link_path = holder / "BrokenLink"
-    create_junction(target, link_path)
+    create_directory_link(target, link_path)
 
     target.rmdir()
-    assert is_junction(link_path)
     assert is_link_or_junction(link_path)
 
     safe_rmtree(holder)
@@ -84,7 +81,7 @@ def test_paths_overlap_and_sibling_prefixes(tmp_path: Path) -> None:
 
     # Case-insensitive check on Windows.
     upper_child = Path(str(proj_child).upper())
-    assert is_same_or_subpath(upper_child, proj)
+    assert is_same_or_subpath(upper_child, proj) == (os.name == "nt")
 
 
 def test_is_filesystem_root_and_volume_key(tmp_path: Path) -> None:
@@ -136,10 +133,24 @@ def test_safe_copy_dir_no_links_refuses_nested_junction(tmp_path: Path) -> None:
     src = tmp_path / "src_dir"
     src.mkdir()
     (src / "ok.txt").write_text("hello", encoding="utf-8")
-    create_junction(outside, src / "escape")
+    create_directory_link(outside, src / "escape")
 
     with pytest.raises(OSError, match="junction|symlink"):
         safe_copy_dir_no_links(src, tmp_path / "dst_dir")
+
+
+def test_copy_refuses_linked_destination(tmp_path: Path) -> None:
+    src = tmp_path / "source"
+    src.mkdir()
+    (src / "data").write_bytes(b"new")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "data").write_bytes(b"original")
+    link = tmp_path / "destination"
+    create_directory_link(outside, link)
+    with pytest.raises(OSError, match="junction|symlink"):
+        safe_copy_dir_no_links(src, link)
+    assert (outside / "data").read_bytes() == b"original"
 
 
 def test_rmdir_empty_with_retries_transient_lock_and_safety(
@@ -179,11 +190,11 @@ def test_rmdir_empty_with_retries_transient_lock_and_safety(
     target.mkdir()
     (target / "dem.tif").write_bytes(b"DEM")
     link = tmp_path / "junc_link"
-    create_junction(target, link)
+    create_directory_link(target, link)
     assert rmdir_empty_with_retries(link, retries=2, retry_delay=0.001) is False
-    assert is_junction(link)
+    assert is_link_or_junction(link)
     assert (target / "dem.tif").read_bytes() == b"DEM"
-    os.rmdir(link)
+    safe_rmtree(link)
 
     # 4. Missing path returns True immediately.
     assert rmdir_empty_with_retries(tmp_path / "already_gone", retries=2, retry_delay=0.001) is True

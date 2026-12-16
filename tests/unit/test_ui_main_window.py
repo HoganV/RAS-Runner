@@ -611,6 +611,8 @@ def test_batch_config_generation_and_background_thread_worker_events(
         win.resource_panel.cores_spin.setValue(3)
         win.resource_panel.smart_skip_check.setChecked(False)
         win.resource_panel.clear_geompre_check.setChecked(True)
+        assert win.resource_panel.dedup_check.isChecked()
+        win.resource_panel.dedup_check.setChecked(False)
         win.resource_panel.force_geompre_check.setChecked(True)
         win.resource_panel.keep_failed_check.setChecked(False)
         win.resource_panel._advanced = AdvancedRunSettings(

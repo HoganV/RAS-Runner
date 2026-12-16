@@ -226,6 +226,11 @@ try {
         }
 
         Copy-Item -LiteralPath $noticesBuildPath -Destination (Join-Path $bundleDir "THIRD_PARTY_NOTICES.txt") -Force
+        $guideDir = Join-Path $bundleDir "docs"
+        New-Item -ItemType Directory -Path $guideDir -Force | Out-Null
+        foreach ($guide in @("user-guide.md", "experiments.md", "remote.md")) {
+            Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\$guide") -Destination $guideDir -Force
+        }
         $repoLicense = Join-Path $RepoRoot "LICENSE"
         if (Test-Path -LiteralPath $repoLicense -PathType Leaf) {
             Copy-Item -LiteralPath $repoLicense -Destination (Join-Path $bundleDir "LICENSE") -Force

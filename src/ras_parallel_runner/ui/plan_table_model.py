@@ -99,6 +99,7 @@ class PlanTableModel(QAbstractTableModel):
         self._is_metric: bool = False
         self._max_vol_warn: float = DEFAULT_VOL_ERROR_PCT_WARN
         self._max_wsel_warn: float = default_wsel_threshold(False)
+        self._run_thresholds: dict[str, tuple[float, float]] = {}
 
     # ------------------------------------------------------------------
     # Qt model interface
@@ -132,6 +133,8 @@ class PlanTableModel(QAbstractTableModel):
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
         base = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        if not self._selection_locked:
+            base |= Qt.ItemFlag.ItemIsDragEnabled
         if index.column() == self.COL_PLAN and not self._selection_locked:
             base |= Qt.ItemFlag.ItemIsUserCheckable
         return base
@@ -244,6 +247,7 @@ class PlanTableModel(QAbstractTableModel):
     ) -> None:
         """Replace all plans in the model."""
         self.beginResetModel()
+        self._run_thresholds.clear()
         self._is_metric = is_metric
         self._max_vol_warn = max_vol_warn
         self._max_wsel_warn = (
@@ -265,6 +269,7 @@ class PlanTableModel(QAbstractTableModel):
         self.beginResetModel()
         self._jobs.clear()
         self._row_by_plan.clear()
+        self._run_thresholds.clear()
         self.endResetModel()
         self._emit_selection_changed()
 
@@ -283,6 +288,10 @@ class PlanTableModel(QAbstractTableModel):
             top = self.index(0, self.COL_QA)
             bottom = self.index(len(self._jobs) - 1, self.COL_QA)
             self.dataChanged.emit(top, bottom)
+
+    def qa_thresholds_for(self, plan_number: str) -> tuple[float, float]:
+        """Use the limits that produced each row, including across partial retries."""
+        return self._run_thresholds.get(plan_number, (self._max_vol_warn, self._max_wsel_warn))
 
     def set_selection_locked(self, locked: bool) -> None:
         """Lock or unlock checkbox editing (e.g. while a batch is active)."""
@@ -387,6 +396,17 @@ class PlanTableModel(QAbstractTableModel):
     def all_jobs(self) -> list[PlanJob]:
         return list(self._jobs)
 
+    def set_row_order(self, numbers: list[str]) -> None:
+        """Reorder existing jobs without discarding selection, results or QA settings."""
+        if self._selection_locked:
+            return
+        if len(numbers) != len(self._jobs) or set(numbers) != self._row_by_plan.keys():
+            raise ValueError("The new order must include every plan exactly once.")
+        self.beginResetModel()
+        self._jobs = [self._jobs[self._row_by_plan[n]] for n in numbers]
+        self._row_by_plan = {n: idx for idx, n in enumerate(numbers)}
+        self.endResetModel()
+
     # ------------------------------------------------------------------
     # Live run event updates
     # ------------------------------------------------------------------
@@ -395,6 +415,7 @@ class PlanTableModel(QAbstractTableModel):
         target = set(plan_numbers)
         for row, job in enumerate(self._jobs):
             if job.plan_number in target:
+                self._run_thresholds[job.plan_number] = (self._max_vol_warn, self._max_wsel_warn)
                 job.state = PlanState.QUEUED
                 job.worker_id = None
                 job.stage = "Queued"
@@ -435,6 +456,8 @@ class PlanTableModel(QAbstractTableModel):
         if row is None:
             return
         job = self._jobs[row]
+        if is_terminal_state(job.state) and not is_terminal_state(event.state):
+            return
         job.state = event.state
         if event.worker_id is not None:
             job.worker_id = event.worker_id
@@ -446,7 +469,11 @@ class PlanTableModel(QAbstractTableModel):
             if job.finished_at is None:
                 job.finished_at = datetime.now()
             job.eta_seconds = None
-        if event.state is PlanState.SKIPPED:
+        if event.state is PlanState.QUEUED:
+            job.worker_id = job.started_at = job.progress_percent = job.eta_seconds = None
+            job.sim_time = ""
+            job.stage = "Queued"
+        elif event.state is PlanState.SKIPPED:
             job.progress_percent = 100.0
             job.stage = "Current"
         elif event.state is PlanState.STAGING:
@@ -528,11 +555,12 @@ class PlanTableModel(QAbstractTableModel):
         if col == self.COL_ELAPSED:
             return format_duration(self._elapsed_seconds(job))
         if col == self.COL_QA:
+            max_vol, max_wsel = self.qa_thresholds_for(job.plan_number)
             return format_qa_cell(
                 job,
                 is_metric=self._is_metric,
-                max_vol_warn=self._max_vol_warn,
-                max_wsel_warn=self._max_wsel_warn,
+                max_vol_warn=max_vol,
+                max_wsel_warn=max_wsel,
             )
         return ""
 

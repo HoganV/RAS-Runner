@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -30,6 +31,11 @@ class ExistingResultStatus(StrEnum):
     INCOMPLETE = "incomplete"
 
 
+def metric_needs_review(value: float | None, limit: float) -> bool:
+    """Missing metrics are optional; non-finite and out-of-range values warrant review."""
+    return value is not None and (not math.isfinite(value) or abs(value) > limit)
+
+
 @dataclass
 class PlanQaMetrics:
     """Post-run HDF verification and hydraulic QA metrics for a plan."""
@@ -46,6 +52,9 @@ class PlanQaMetrics:
     compute_messages_tail: list[str] = field(default_factory=list)
     output_hdf: Path | None = None
     retained_worker_dir: Path | None = None
+    unsteady_seconds: float | None = None
+    postprocess_seconds: float | None = None
+    max_iterations: int | None = None
 
 
 @dataclass
@@ -64,6 +73,7 @@ class PlanDescriptor:
     plan_file: Path | None = None
     hdf_file: Path | None = None
     input_files: tuple[Path, ...] = ()
+    input_dirs: tuple[Path, ...] = ()
 
     @property
     def flow_type_label(self) -> str:

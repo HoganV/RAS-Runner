@@ -1,22 +1,15 @@
-"""Calm, focused start view for opening a HEC-RAS project in RAS Parallel Runner."""
+"""Open or resume a HEC-RAS project."""
 
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSize, Qt, Signal
-from PySide6.QtGui import (
-    QColor,
-    QDragEnterEvent,
-    QDragLeaveEvent,
-    QDropEvent,
-    QFontMetrics,
-    QPainter,
-    QPaintEvent,
-)
+from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -24,18 +17,18 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSpacerItem,
     QVBoxLayout,
     QWidget,
 )
 
 from ras_parallel_runner.ui.icons import icon
-from ras_parallel_runner.ui.river_map import RiverMapIllustration
+from ras_parallel_runner.ui.workflow_layout import ElidingLabel
 
 _SETTINGS_ORG = "RASParallelRunner"
 _SETTINGS_APP = "RAS Parallel Runner"
 _RECENT_PROJECTS_KEY = "welcome/recent_projects"
 _MAX_RECENT_PROJECTS = 4
+_DROP_HINT = "or drop a .prj file here"
 
 # Palette tokens aligned with ui.design (intentional light theme)
 _MUTED = "#526B7B"
@@ -48,32 +41,23 @@ QWidget#welcomeViewport {
     background-color: #F4F7FA;
 }
 
-QFrame#surface[welcomeRole="hero"] {
-    background-color: #FFFFFF;
-    border: 1px solid #DCE5EB;
-    border-radius: 12px;
-}
-
-QFrame#surface[welcomeRole="hero"][dragState="valid"] {
-    border: 1.5px solid #00766F;
+QFrame#surface[dragState="valid"] {
+    border: 2px solid #00766F;
     background-color: #FAFDFD;
 }
 
-QFrame#surface[welcomeRole="hero"][dragState="invalid"] {
-    border: 1.5px solid #C98A2E;
+QFrame#surface[dragState="invalid"] {
+    border: 2px solid #C98A2E;
     background-color: #FFFDF8;
 }
 
-QLabel#pageTitle[welcomeRole="heroTitle"] {
-    font-size: 30px;
-    font-weight: 600;
-    color: #142D43;
-    letter-spacing: -0.3px;
-}
-
-QLabel#muted[welcomeRole="heroBody"] {
+QLabel#openProjectDescription {
     font-size: 14px;
     color: #526B7B;
+}
+
+QPushButton#primary:focus {
+    outline: none;
 }
 
 QFrame#welcomeNotice {
@@ -118,7 +102,7 @@ QPushButton#recentProjectRow {
     border-radius: 0px;
     text-align: left;
     padding: 0px;
-    min-height: 52px;
+    min-height: 36px;
 }
 
 QPushButton#recentProjectRow:hover {
@@ -163,30 +147,11 @@ QFrame#recentRowDivider {
     min-height: 1px;
 }
 
-QLabel#recentFileBadge {
-    background-color: #EEF6F5;
-    border-radius: 7px;
-}
-
 QLabel#recentProjectName {
     color: #142D43;
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 600;
     background: transparent;
-}
-
-QLabel#stepBadge {
-    background-color: #E6EFF3;
-    color: #142D43;
-    border-radius: 10px;
-    font-size: 11px;
-    font-weight: 600;
-}
-
-QLabel#stepLabel {
-    color: #526B7B;
-    font-size: 13px;
-    font-weight: 500;
 }
 """
 
@@ -225,52 +190,6 @@ def _is_persistable_recent_lexical(path: Path) -> bool:
     return not _is_temp_path_lexical(path)
 
 
-class _ElidedPathLabel(QLabel):
-    """Single-line label that middle-elides long filesystem paths without layout jitter."""
-
-    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._full_text = text
-        self.setObjectName("small")
-        self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMinimumWidth(48)
-
-    def set_full_text(self, text: str) -> None:
-        self._full_text = text
-        self.update()
-
-    def full_text(self) -> str:
-        return self._full_text
-
-    def sizeHint(self) -> QSize:
-        metrics = QFontMetrics(self.font())
-        return QSize(min(metrics.horizontalAdvance(self._full_text), 420), metrics.height() + 2)
-
-    def minimumSizeHint(self) -> QSize:
-        metrics = QFontMetrics(self.font())
-        return QSize(48, metrics.height() + 2)
-
-    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
-        del event
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        rect = self.contentsRect()
-        metrics = QFontMetrics(self.font())
-        elided = metrics.elidedText(
-            self._full_text,
-            Qt.TextElideMode.ElideMiddle,
-            max(0, rect.width()),
-        )
-        painter.setPen(QColor(_MUTED))
-        painter.drawText(
-            rect,
-            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-            elided,
-        )
-        painter.end()
-
-
 class _RecentProjectRow(QPushButton):
     """Single-click recent project item with file icon, elided path, and chevron."""
 
@@ -283,39 +202,28 @@ class _RecentProjectRow(QPushButton):
         self.setProperty("rowPos", row_position)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setMinimumHeight(52)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setToolTip(str(path))
-        self.setAccessibleName(f"Open recent project {path.name}")
+        self.setAccessibleName(f"Open recent project {path}")
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(16, 8, 14, 8)
+        layout.setContentsMargins(14, 4, 14, 4)
         layout.setSpacing(12)
 
         badge = QLabel(self)
-        badge.setObjectName("recentFileBadge")
-        badge.setFixedSize(32, 32)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge.setPixmap(icon("file", color=_TEAL, size=16).pixmap(QSize(16, 16)))
         badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        text_col = QVBoxLayout()
-        text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(1)
-
-        title = QLabel(path.name, self)
-        title.setObjectName("recentProjectName")
-        title.setTextFormat(Qt.TextFormat.PlainText)
-        title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        text_col.addWidget(title)
-
-        parent_display = str(path.parent) if str(path.parent) else str(path)
-        self._path_label = _ElidedPathLabel(parent_display, self)
-        self._path_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        text_col.addWidget(self._path_label)
-
-        layout.addLayout(text_col, 1)
+        for text, role, stretch in (
+            (path.name, "recentProjectName", 2),
+            (str(path.parent), "muted", 3),
+        ):
+            label = ElidingLabel(text, self, elide_mode=Qt.TextElideMode.ElideMiddle)
+            label.setObjectName(role)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            layout.addWidget(label, stretch)
 
         chevron = QLabel(self)
         chevron.setPixmap(icon("chevron-right", color="#7B91A0", size=16).pixmap(QSize(16, 16)))
@@ -329,7 +237,7 @@ class _RecentProjectRow(QPushButton):
 
 
 class WelcomePage(QWidget):
-    """Focused, calm start view for opening a HEC-RAS project or reopening recent work."""
+    """Project picker with drag-and-drop and recent project shortcuts."""
 
     browse_requested = Signal()
     project_requested = Signal(object)
@@ -346,12 +254,20 @@ class WelcomePage(QWidget):
         self._recent_rows: list[_RecentProjectRow] = []
 
         self._build_ui()
+        self.setFocusProxy(self._open_button)
         self._load_recent_projects()
         self._refresh_recent_section()
 
     # ------------------------------------------------------------------
     # Public contract
     # ------------------------------------------------------------------
+
+    def set_hardware(self, physical_cores: int, total_ram_gb: float) -> None:
+        cores = "core" if physical_cores == 1 else "cores"
+        self._hardware_label.setText(
+            f"This computer: {physical_cores} physical {cores}  ·  {total_ram_gb:.0f} GB RAM"
+        )
+        self._hardware_row.show()
 
     def remember_project(self, path: Path) -> None:
         """Record a successfully loaded HEC-RAS project path in recent projects."""
@@ -379,7 +295,7 @@ class WelcomePage(QWidget):
         if self._loading:
             self.show_error("")
             self._set_drag_state("idle")
-            self._open_button.setText("Opening project...")
+            self._open_button.setText("Opening…")
         else:
             self._open_button.setText("Open project")
         self._open_button.setEnabled(not self._loading)
@@ -391,7 +307,7 @@ class WelcomePage(QWidget):
         """Show an inline error message, or clear it when message is empty."""
         cleaned = message.strip()
         if not cleaned:
-            self._notice_slot.setVisible(False)
+            self._notice_frame.hide()
             self._notice_label.setText("")
             return
         self._show_notice(cleaned, tone="error")
@@ -418,95 +334,69 @@ class WelcomePage(QWidget):
         self._scroll.setWidget(viewport_container)
 
         page_layout = QVBoxLayout(viewport_container)
-        page_layout.setContentsMargins(36, 28, 36, 28)
+        page_layout.setContentsMargins(20, 8, 20, 8)
         page_layout.setSpacing(0)
-
-        # Slightly higher than mathematical center for calm optical balance
         page_layout.addStretch(2)
 
         center_row = QHBoxLayout()
-        center_row.setContentsMargins(0, 0, 0, 0)
         center_row.setSpacing(0)
-        center_row.addItem(
-            QSpacerItem(0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        )
+        center_row.addStretch()
 
         content_col = QWidget(viewport_container)
-        content_col.setMaximumWidth(900)
-        content_col.setMinimumWidth(640)
-        content_col.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        content_col.setMaximumWidth(960)
         col_layout = QVBoxLayout(content_col)
         col_layout.setContentsMargins(0, 0, 0, 0)
-        col_layout.setSpacing(22)
+        col_layout.setSpacing(12)
 
-        self._hero_card = self._build_hero_card(content_col)
-        col_layout.addWidget(self._hero_card)
+        self._picker = self._build_picker(content_col)
+        col_layout.addWidget(self._picker)
+        self._notice_frame = self._build_notice(content_col)
+        col_layout.addWidget(self._notice_frame)
 
         self._recent_section = self._build_recent_section(content_col)
         col_layout.addWidget(self._recent_section)
 
-        self._workflow_strip = self._build_workflow_strip(content_col)
-        col_layout.addWidget(self._workflow_strip)
-
         center_row.addWidget(content_col, 1)
-        center_row.addItem(
-            QSpacerItem(0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        )
+        center_row.addStretch()
         page_layout.addLayout(center_row)
-
         page_layout.addStretch(3)
 
-    def _build_hero_card(self, parent: QWidget) -> QFrame:
+    def _build_picker(self, parent: QWidget) -> QFrame:
         card = QFrame(parent)
         card.setObjectName("surface")
-        card.setProperty("welcomeRole", "hero")
         card.setProperty("dragState", "idle")
-        card.setMinimumHeight(308)
-        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-
         card_layout = QHBoxLayout(card)
-        card_layout.setContentsMargins(1, 1, 1, 1)
+        card_layout.setContentsMargins(10, 10, 10, 10)
         card_layout.setSpacing(0)
 
-        # Left editorial invitation (~61%)
-        left_pane = QWidget(card)
-        left_pane.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        left_layout = QVBoxLayout(left_pane)
-        left_layout.setContentsMargins(44, 36, 36, 36)
+        left_layout = QVBoxLayout()
+        left_layout.setContentsMargins(26, 24, 32, 24)
         left_layout.setSpacing(0)
-
         left_layout.addStretch(1)
+        card_layout.addLayout(left_layout, 1)
 
-        eyebrow = QLabel("NEW BATCH", left_pane)
-        eyebrow.setObjectName("eyebrow")
-        left_layout.addWidget(eyebrow)
-        left_layout.addSpacing(8)
-
-        title = QLabel("Open a HEC-RAS project", left_pane)
+        title = QLabel("Open a HEC-RAS project", card)
         title.setObjectName("pageTitle")
-        title.setProperty("welcomeRole", "heroTitle")
         title.setWordWrap(True)
         left_layout.addWidget(title)
         left_layout.addSpacing(12)
 
         body = QLabel(
-            "Choose a .prj file to run plans in parallel.\nYour original project stays untouched.",
-            left_pane,
+            "Choose which plans to run in parallel.\n"
+            "Results go to a working copy by default.",
+            card,
         )
-        body.setObjectName("muted")
-        body.setProperty("welcomeRole", "heroBody")
-        body.setTextFormat(Qt.TextFormat.PlainText)
+        body.setObjectName("openProjectDescription")
         body.setWordWrap(True)
         left_layout.addWidget(body)
-        left_layout.addSpacing(28)
+        left_layout.addSpacing(24)
 
         cta_row = QHBoxLayout()
-        cta_row.setContentsMargins(0, 0, 0, 0)
-        cta_row.setSpacing(16)
-
-        self._open_button = QPushButton("Open project", left_pane)
+        cta_row.setSpacing(14)
+        self._open_button = QPushButton("Open project", card)
         self._open_button.setObjectName("primary")
         self._open_button.setAccessibleName("Open HEC-RAS project")
+        self._open_button.setToolTip("Open a HEC-RAS project (.prj)  Ctrl+O")
         self._open_button.setIcon(icon("folder-open", color="#FFFFFF", size=18))
         self._open_button.setIconSize(QSize(18, 18))
         self._open_button.setFixedHeight(40)
@@ -514,44 +404,67 @@ class WelcomePage(QWidget):
         self._open_button.clicked.connect(self._on_browse_clicked)
         cta_row.addWidget(self._open_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        drop_hint_row = QHBoxLayout()
-        drop_hint_row.setContentsMargins(0, 0, 0, 0)
-        drop_hint_row.setSpacing(6)
-
-        drop_icon = QLabel(left_pane)
-        drop_icon.setPixmap(icon("upload", color="#6F8694", size=15).pixmap(QSize(15, 15)))
-        drop_hint_row.addWidget(drop_icon, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        drop_hint = QLabel("or drop a .prj file anywhere", left_pane)
-        drop_hint.setObjectName("small")
-        drop_hint_row.addWidget(drop_hint, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        cta_row.addLayout(drop_hint_row)
-        cta_row.addStretch(1)
+        self._drop_hint = QLabel(_DROP_HINT, card)
+        self._drop_hint.setObjectName("muted")
+        self._drop_hint.setWordWrap(True)
+        cta_row.addWidget(self._drop_hint, 1)
         left_layout.addLayout(cta_row)
+        self._hardware_row = QWidget(card)
+        hardware = QVBoxLayout(self._hardware_row)
+        hardware.setContentsMargins(0, 32, 0, 0)
+        hardware.setSpacing(14)
+        rule = QFrame(self._hardware_row)
+        rule.setFrameShape(QFrame.Shape.HLine)
+        rule.setFixedHeight(1)
+        hardware.addWidget(rule)
+        specs = QHBoxLayout()
+        specs.setSpacing(8)
+        cpu = QLabel(self._hardware_row)
+        cpu.setPixmap(icon("cpu", color=_MUTED, size=16).pixmap(QSize(16, 16)))
+        specs.addWidget(cpu)
+        self._hardware_label = QLabel(self._hardware_row)
+        self._hardware_label.setObjectName("muted")
+        self._hardware_label.setWordWrap(True)
+        specs.addWidget(self._hardware_label, 1)
+        hardware.addLayout(specs)
+        self._hardware_row.hide()
+        left_layout.addWidget(self._hardware_row)
+        left_layout.addStretch(1)
 
-        # Inline calm error / drop-guidance notice (hidden by default; no extra gap when hidden)
-        self._notice_slot = QWidget(left_pane)
-        self._notice_slot.setVisible(False)
-        notice_slot_layout = QVBoxLayout(self._notice_slot)
-        notice_slot_layout.setContentsMargins(0, 16, 0, 0)
-        notice_slot_layout.setSpacing(0)
+        # USACE Baxter.g02.hdf, Upper Reach, RS 75654–68774. Keep the terrain,
+        # centerline, cut lines, bank stations and scale together at all DPIs.
+        self.example_map = QLabel(card)
+        image = QPixmap(str(Path(__file__).with_name("baxter_upper.png")))
+        image.setDevicePixelRatio(3)
+        self.example_map.setPixmap(image)
+        self.example_map.setVisible(not image.isNull())
+        self.example_map.setAccessibleName("Baxter River, Upper Reach — HEC-RAS example geometry")
+        self.example_map.setToolTip(
+            "USACE Baxter RAS Mapper example · Upper Reach\n"
+            "Blue: river centerline and flow direction\n"
+            "Green: cross sections labeled by river station\n"
+            "Red: left and right bank stations"
+        )
+        card_layout.addWidget(self.example_map, 0, Qt.AlignmentFlag.AlignVCenter)
+        return card
 
-        self._notice_frame = QFrame(self._notice_slot)
-        self._notice_frame.setObjectName("welcomeNotice")
-        self._notice_frame.setProperty("tone", "error")
-        notice_layout = QHBoxLayout(self._notice_frame)
+    def _build_notice(self, parent: QWidget) -> QFrame:
+        frame = QFrame(parent)
+        frame.setObjectName("welcomeNotice")
+        frame.setProperty("tone", "error")
+        frame.hide()
+        notice_layout = QHBoxLayout(frame)
         notice_layout.setContentsMargins(12, 8, 6, 8)
         notice_layout.setSpacing(8)
 
-        self._notice_label = QLabel("", self._notice_frame)
+        self._notice_label = QLabel("", frame)
         self._notice_label.setObjectName("welcomeNoticeLabel")
         self._notice_label.setProperty("tone", "error")
         self._notice_label.setTextFormat(Qt.TextFormat.PlainText)
         self._notice_label.setWordWrap(True)
         notice_layout.addWidget(self._notice_label, 1)
 
-        dismiss_btn = QPushButton(self._notice_frame)
+        dismiss_btn = QPushButton(frame)
         dismiss_btn.setObjectName("iconButton")
         dismiss_btn.setIcon(icon("close", color=_MUTED, size=14))
         dismiss_btn.setIconSize(QSize(14, 14))
@@ -562,39 +475,25 @@ class WelcomePage(QWidget):
         dismiss_btn.clicked.connect(lambda: self.show_error(""))
         notice_layout.addWidget(dismiss_btn, 0, Qt.AlignmentFlag.AlignTop)
 
-        notice_slot_layout.addWidget(self._notice_frame)
-        left_layout.addWidget(self._notice_slot)
-        left_layout.addStretch(1)
-
-        card_layout.addWidget(left_pane, 61)
-
-        # Right vector GIS river illustration (~39%)
-        self._map_illustration = RiverMapIllustration(card)
-        card_layout.addWidget(self._map_illustration, 39)
-
-        return card
+        return frame
 
     def _build_recent_section(self, parent: QWidget) -> QWidget:
         section = QWidget(parent)
         layout = QVBoxLayout(section)
-        layout.setContentsMargins(0, 2, 0, 0)
-        layout.setSpacing(8)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
 
         header = QHBoxLayout()
         header.setContentsMargins(2, 0, 2, 0)
         header.setSpacing(6)
 
-        clock_icon = QLabel(section)
-        clock_icon.setPixmap(icon("clock", color=_MUTED, size=14).pixmap(QSize(14, 14)))
-        header.addWidget(clock_icon, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        heading = QLabel("RECENT PROJECTS", section)
-        heading.setObjectName("eyebrow")
+        heading = QLabel("Recent projects", section)
+        heading.setObjectName("fieldLabel")
         header.addWidget(heading, 0, Qt.AlignmentFlag.AlignVCenter)
 
         header.addStretch(1)
 
-        self._clear_recents_button = QPushButton("Clear", section)
+        self._clear_recents_button = QPushButton("Clear list", section)
         self._clear_recents_button.setObjectName("quiet")
         self._clear_recents_button.setProperty("welcomeRole", "clearRecents")
         self._clear_recents_button.setAccessibleName("Clear recent projects")
@@ -613,36 +512,6 @@ class WelcomePage(QWidget):
         layout.addWidget(self._recent_list_frame)
 
         return section
-
-    def _build_workflow_strip(self, parent: QWidget) -> QWidget:
-        """Restrained 4-stage orientation strip shown only when no recent projects exist."""
-        strip = QWidget(parent)
-        layout = QHBoxLayout(strip)
-        layout.setContentsMargins(4, 4, 4, 0)
-        layout.setSpacing(12)
-        layout.addStretch(1)
-
-        steps = ("Plans", "Run setup", "Monitor", "Results")
-        for idx, label_text in enumerate(steps, start=1):
-            badge = QLabel(str(idx), strip)
-            badge.setObjectName("stepBadge")
-            badge.setFixedSize(20, 20)
-            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
-
-            step_lbl = QLabel(label_text, strip)
-            step_lbl.setObjectName("stepLabel")
-            layout.addWidget(step_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
-
-            if idx < len(steps):
-                arrow = QLabel(strip)
-                arrow.setPixmap(icon("arrow-right", color="#93A6B3", size=14).pixmap(QSize(14, 14)))
-                layout.addSpacing(4)
-                layout.addWidget(arrow, 0, Qt.AlignmentFlag.AlignVCenter)
-                layout.addSpacing(4)
-
-        layout.addStretch(1)
-        return strip
 
     # ------------------------------------------------------------------
     # Internal state & QSettings persistence
@@ -718,7 +587,6 @@ class WelcomePage(QWidget):
 
         has_recents = bool(self._recent_projects)
         self._recent_section.setVisible(has_recents)
-        self._workflow_strip.setVisible(not has_recents)
 
         total = len(self._recent_projects)
         for index, path in enumerate(self._recent_projects):
@@ -745,16 +613,21 @@ class WelcomePage(QWidget):
     def _show_notice(self, message: str, *, tone: str) -> None:
         self._notice_frame.setProperty("tone", tone)
         self._notice_label.setProperty("tone", tone)
-        self._notice_label.setText(message)
+        # QLabel otherwise treats a long unbroken Windows path as the minimum page width.
+        self._notice_label.setText(re.sub(r"(\S{64})(?=\S)", r"\1" + "\u200b", message))
         self._repolish(self._notice_frame)
         self._repolish(self._notice_label)
-        self._notice_slot.setVisible(True)
+        self._notice_frame.show()
 
     def _set_drag_state(self, state: str) -> None:
-        if self._hero_card.property("dragState") != state:
-            self._hero_card.setProperty("dragState", state)
-            self._repolish(self._hero_card)
-        self._map_illustration.set_drag_state(state)
+        if self._picker.property("dragState") != state:
+            self._picker.setProperty("dragState", state)
+            self._repolish(self._picker)
+            hints = {
+                "valid": "Release to open project",
+                "invalid": "Drop one .prj file",
+            }
+            self._drop_hint.setText(hints.get(state, _DROP_HINT))
 
     @staticmethod
     def _repolish(widget: QWidget) -> None:

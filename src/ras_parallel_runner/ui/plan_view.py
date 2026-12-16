@@ -676,6 +676,22 @@ class _PlanCellDelegate(QStyledItemDelegate):
             font, color = self._font_title_muted, _MUTED
         else:
             font, color = self._font_title_primary, _INK
+        if (
+            self._stage == "plans" and job is not None and not job.descriptor.is_steady
+            and option.rect.width() > 208
+        ):
+            cores = job.descriptor.configured_cores
+            label = f"{cores} cores" if cores else "All available"
+            painter.setFont(self._font_body)
+            painter.setPen(QColor(_MUTED if cores else _WARN_FG))
+            label_width = QFontMetrics(self._font_body).horizontalAdvance(label) + _CELL_PAD_X
+            painter.drawText(
+                option.rect.adjusted(0, 0, -_CELL_PAD_X, 0),
+                int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                label,
+            )
+            option = QStyleOptionViewItem(option)
+            option.rect = option.rect.adjusted(0, 0, -label_width, 0)
         self._paint_simple_text(painter, option, text, font, color)
 
     def _paint_code_tag(

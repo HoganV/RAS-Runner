@@ -7,6 +7,7 @@ import importlib
 import logging
 import os
 import sys
+import threading
 import traceback
 from collections.abc import Callable, Sequence
 from ctypes import wintypes
@@ -48,6 +49,7 @@ class WorkerRequest:
     max_runtime_seconds: float | None
     disable_omp_affinity: bool
     worker_id: int
+    cancel_reader: Any | None = None
 
 
 class _QueueExecutionCallback:
@@ -303,6 +305,25 @@ def _sanitize_frozen_dll_search_path() -> bool:
         return False
 
 
+def _watch_cancel(request: WorkerRequest, project: Any, finished: threading.Event) -> None:
+    """Request an exact staged-plan cancellation while the parent owns a hard deadline."""
+    from ras_commander import RasCmdr
+
+    reader = request.cancel_reader
+    try:
+        while not finished.is_set():
+            if reader.poll(0.1):
+                if reader.recv_bytes() == b"cancel" and not finished.is_set():
+                    RasCmdr.cancel_plan(
+                        request.plan_number, ras_object=project, timeout_seconds=0.2
+                    )
+                break
+    except Exception:
+        # The supervisor always enforces Job Object termination, including when
+        # exact matching is unavailable or the worker is already exiting.
+        logger.debug("Exact cancellation unavailable", exc_info=True)
+
+
 def execute_ras_plan(
     request: WorkerRequest,
     send: Callable[[dict[str, Any]], None],
@@ -363,19 +384,32 @@ def execute_ras_plan(
 
     callback = _QueueExecutionCallback(send)
 
-    result = compute_plan_fn(
-        plan_number=request.plan_number,
-        ras_object=worker_prj,
-        clear_geompre=request.clear_geompre,
-        force_geompre=request.force_geompre,
-        force_rerun=True,
-        num_cores=request.num_cores,
-        verify=True,
-        stream_callback=callback,
-        dialog_watchdog=True,
-        max_runtime=request.max_runtime_seconds,
-        disable_omp_affinity=request.disable_omp_affinity,
-    )
+    finished = threading.Event()
+    if request.cancel_reader is not None:
+        if request.cancel_reader.poll():
+            raise RuntimeError("Cancelled before HEC-RAS launch.")
+        threading.Thread(
+            target=_watch_cancel,
+            args=(request, worker_prj, finished),
+            name="ras-plan-cancel",
+            daemon=True,
+        ).start()
+    try:
+        result = compute_plan_fn(
+            plan_number=request.plan_number,
+            ras_object=worker_prj,
+            clear_geompre=request.clear_geompre,
+            force_geompre=request.force_geompre,
+            force_rerun=True,
+            num_cores=request.num_cores,
+            verify=True,
+            stream_callback=callback,
+            dialog_watchdog=True,
+            max_runtime=request.max_runtime_seconds,
+            disable_omp_affinity=request.disable_omp_affinity,
+        )
+    finally:
+        finished.set()
 
     success = bool(getattr(result, "success", result))
     completion_verified = getattr(result, "completion_verified", None)
@@ -409,8 +443,8 @@ def worker_main(
 ) -> None:
     """Top-level ``multiprocessing`` ``spawn`` entrypoint for a single plan run.
 
-    Waits on ``start_gate`` so the parent process can attach this child to its
-    dedicated Windows Job Object before any HEC-RAS subprocesses are spawned.
+    Waits on ``start_gate`` for the parent to set up containment and any CPU
+    affinity mask before spawning HEC-RAS.
     """
     ensure_standard_streams()
     # Keep root logging silent/safe in windowed child processes so third-party
@@ -429,7 +463,7 @@ def worker_main(
                     "kind": "exception",
                     "error": (
                         f"Worker {request.worker_id} for p{request.plan_number} "
-                        "timed out waiting for parent Job Object start gate."
+                        "timed out waiting for the parent start gate."
                     ),
                     "traceback": "",
                 }

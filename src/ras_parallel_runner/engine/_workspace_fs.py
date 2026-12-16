@@ -87,6 +87,8 @@ def create_junction(target: Path, link_path: Path) -> None:
     """
     if _winapi_mod is None or not hasattr(_winapi_mod, "CreateJunction"):
         raise OSError("NTFS directory junctions are not supported on this platform")
+    if is_link_or_junction(target):
+        raise OSError(f"Refusing to link a symlink or junction target: {target}")
     resolved_target = Path(os.path.realpath(target))
     if not resolved_target.is_dir():
         raise OSError(f"Junction target is not an existing directory: {resolved_target}")
@@ -244,7 +246,41 @@ def volume_key(path: Path) -> str:
     drive, _ = os.path.splitdrive(real)
     if drive:
         return os.path.normcase(drive)
-    return os.path.normcase(str(Path(real).anchor or "/"))
+    return f"device:{existing.stat().st_dev}"
+
+
+def stale_input_reason(hdf: Path, files: Iterable[Path], folders: Iterable[Path]) -> str | None:
+    """Apply the same freshness checks at inventory time and just before Smart Skip."""
+    path = hdf
+    try:
+        result = path.stat()
+        if not stat.S_ISREG(result.st_mode):
+            return f"HDF file is missing: {path.name}"
+        for path in files:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                return f"input is not a file: {path.name}"
+            if info.st_mtime_ns > result.st_mtime_ns:
+                return f"{path.name} is newer than {hdf.name}"
+        for path in folders:
+            # GDAL time series can change through either directory membership
+            # (add/delete) or in-place edits to an existing raster.
+            if path.stat().st_mtime_ns > result.st_mtime_ns:
+                return f"input folder {path.name} changed after {hdf.name}"
+            has_files = False
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if entry.is_file(follow_symlinks=False):
+                        has_files = True
+                        if entry.stat(follow_symlinks=False).st_mtime_ns > result.st_mtime_ns:
+                            return f"{entry.name} is newer than {hdf.name}"
+            if not has_files:
+                return f"no input files in {path.name}"
+    except FileNotFoundError:
+        return f"missing file or folder: {path.name}"
+    except OSError as exc:
+        return f"unable to stat {path.name}: {exc}"
+    return None
 
 
 def detect_cloud_sync_marker(path: Path | str) -> str | None:
@@ -276,6 +312,7 @@ def atomic_copy_file(
     retries: int = 3,
     retry_delay: float = 0.05,
     chunk_size: int = 1024 * 1024,
+    expected_sha256: str | None = None,
 ) -> int:
     """Copy *src* to *dst* atomically via a sibling temporary file + ``os.replace``.
 
@@ -311,6 +348,8 @@ def atomic_copy_file(
                 f"Size mismatch after staging copy for {dst.name}: "
                 f"expected {src_size} bytes, wrote {written} bytes"
             )
+        if expected_sha256 is not None and file_digest(tmp_path) != expected_sha256:
+            raise OSError(f"SHA-256 verification failed before publishing {dst.name}")
 
         try:
             shutil.copystat(src, tmp_path)
@@ -367,7 +406,11 @@ def safe_copy_dir_no_links(
         raise OSError(f"Refusing to follow symlink or junction directory: {src_dir}")
 
     skip_names = set(skip_file_names_cf)
+    if is_link_or_junction(dst_dir):
+        raise OSError(f"Refusing to copy into symlink or junction directory: {dst_dir}")
     dst_dir.mkdir(parents=True, exist_ok=True)
+    if any(dst_dir.iterdir()):
+        raise FileExistsError(f"Copy destination is not empty: {dst_dir}")
     total_bytes = 0
 
     with os.scandir(src_dir) as it:

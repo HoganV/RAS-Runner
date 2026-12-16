@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import psutil
 import pytest
 
+from ras_parallel_runner.engine import hardware
+from ras_parallel_runner.engine import runner as runner_module
 from ras_parallel_runner.engine._win_job import WindowsJobObject
 from ras_parallel_runner.engine._worker_proc import (
     WorkerRequest,
@@ -338,6 +343,45 @@ def _fake_worker_writes_marker_after_gate(
         )
 
 
+def _fake_worker_checks_solver_affinity(
+    request: WorkerRequest, msg_queue: Any, start_gate: Any
+) -> None:
+    assert start_gate.wait(timeout=15.0)
+    assert multiprocessing.get_start_method() == "spawn"
+    assert request.disable_omp_affinity
+    worker_mask = sorted(psutil.Process().cpu_affinity())
+    solver_mask = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import psutil; print(sorted(psutil.Process().cpu_affinity()))",
+        ],
+        text=True,
+        timeout=10,
+    ).strip()
+    assert solver_mask == str(worker_mask)
+    (request.staged_prj.parent / "inherited_affinity.txt").write_text(solver_mask, encoding="ascii")
+    msg_queue.put({"kind": "result", "ok": True, "verified": True})
+
+
+def _fake_worker_bursts_progress(
+    request: WorkerRequest, msg_queue: Any, start_gate: Any
+) -> None:
+    assert start_gate.wait(timeout=15.0)
+    msg_queue.put({"kind": "stage", "stage": "Unsteady Flow Simulation"})
+    for percent in range(10, 41):
+        msg_queue.put({"kind": "bco_msg", "text": f"{percent}% complete"})
+    msg_queue.put({"kind": "bco_msg", "text": "WARNING: keep notable diagnostics"})
+    msg_queue.put({"kind": "log", "text": "Advance progress clock"})
+    # Wait for the supervisor to publish buffered progress without any new data.
+    marker = request.staged_prj.parent / "progress_released.marker"
+    assert _wait_until(marker.is_file)
+    msg_queue.put({"kind": "bco_msg", "text": "50% complete"})
+    msg_queue.put({"kind": "stage", "stage": "Post-Processor"})
+    msg_queue.put({"kind": "bco_msg", "text": "60% complete"})
+    msg_queue.put({"kind": "result", "ok": True, "verified": True})
+
+
 def _fake_worker_spawns_grandchild_and_sleeps(
     request: WorkerRequest, msg_queue: Any, start_gate: Any
 ) -> None:
@@ -356,6 +400,19 @@ def _fake_worker_spawns_grandchild_and_sleeps(
     finally:
         if grandchild.poll() is None:
             grandchild.kill()
+
+
+def _fake_worker_leaves_child(request: WorkerRequest, msg_queue: Any, start_gate: Any) -> None:
+    assert start_gate.wait(timeout=15.0)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    (request.staged_prj.parent / "solver.pid").write_text(str(child.pid), encoding="ascii")
+    if request.plan_number == "02":
+        os._exit(42)
+    msg_queue.put({"kind": "result", "ok": True, "verified": True})
 
 
 def _fake_worker_large_numeric_bco(
@@ -428,6 +485,36 @@ class _FakeComputeResult:
             return None
         detail = self.execution_details.get("failure_detail")
         return str(detail) if detail else None
+
+
+def test_cooperative_cancel_targets_only_the_staged_project(tmp_path: Path, monkeypatch) -> None:
+    from ras_commander import RasCmdr
+
+    staged, _, exe = _make_staged_project(tmp_path / "private", plan_number="03")
+    reader, writer = multiprocessing.Pipe(duplex=False)
+    req = WorkerRequest("03", False, staged, exe, "6.6", 2, False, False, None, True, 2, reader)
+    stopped = threading.Event()
+    project = _FakeRasPrj()
+    cancelled = []
+
+    def cancel_plan(number, *, ras_object, timeout_seconds):
+        cancelled.append((number, ras_object, timeout_seconds))
+        stopped.set()
+
+    def compute(**kwargs):
+        assert kwargs["ras_object"] is project
+        writer.send_bytes(b"cancel")
+        assert stopped.wait(3)
+        return _FakeComputeResult(success=False, completion_verified=False)
+
+    monkeypatch.setattr(RasCmdr, "cancel_plan", cancel_plan)
+    with reader, writer:
+        result = execute_ras_plan(
+            req, lambda _: None, init_project_fn=lambda *_a, **_kw: project,
+            compute_plan_fn=compute, ras_prj_cls=_FakeRasPrj,
+        )
+    assert not result["ok"]
+    assert cancelled == [("03", project, 0.2)]
 
 
 def test_execute_ras_plan_forwards_all_options_and_isolates_ras_prj(tmp_path: Path) -> None:
@@ -795,6 +882,7 @@ def test_windows_job_object_terminates_owned_tree_only(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     child_script = (
         "import pathlib, subprocess, sys, time\n"
+        "if sys.stdin.readline().strip() != 'start': sys.exit(1)\n"
         "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
         f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
         "time.sleep(60)\n"
@@ -810,11 +898,15 @@ def test_windows_job_object_terminates_owned_tree_only(tmp_path: Path) -> None:
             assert job.is_active is True
             child = subprocess.Popen(
                 [sys.executable, "-c", child_script],
+                stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
             assert job.assign_pid(child.pid) is True
             assert job.has_assigned_process is True
+            assert child.stdin is not None
+            child.stdin.write(b"start\n")
+            child.stdin.close()
 
             assert _wait_until(pid_file.is_file, timeout=5.0)
             grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
@@ -1009,6 +1101,22 @@ def test_plan_runner_cancels_only_owned_process_tree(tmp_path: Path) -> None:
     assert _wait_until(lambda: not _pid_is_alive(grandchild_pid), timeout=5.0)
 
 
+@pytest.mark.parametrize("number", ["01", "02"])
+def test_plan_runner_reaps_descendants_after_worker_exit(tmp_path: Path, number: str) -> None:
+    """A solver left by a returning or crashing worker cannot keep writing output."""
+    staged, _, exe = _make_staged_project(tmp_path / "exit", plan_number=number)
+    cfg = _make_config(staged, exe, plan_number=number)
+    runner = PlanRunner(worker_target=_fake_worker_leaves_child)
+    args = (cfg, PlanDescriptor(number), staged, 1, lambda _: None, threading.Event())
+    if number == "02":
+        with pytest.raises(RuntimeError, match="exit code 42"):
+            runner.run(*args)
+    else:
+        runner.run(*args)
+    child_pid = int((staged.parent / "solver.pid").read_text(encoding="ascii"))
+    assert _wait_until(lambda: not _pid_is_alive(child_pid))
+
+
 def test_plan_runner_enforces_max_runtime_timeout(tmp_path: Path) -> None:
     staged_prj, _, fake_exe = _make_staged_project(tmp_path / "w_timeout")
     config = _make_config(staged_prj, fake_exe, max_runtime_seconds=0.6)
@@ -1031,6 +1139,24 @@ def test_plan_runner_enforces_max_runtime_timeout(tmp_path: Path) -> None:
         )
         assert _wait_until(lambda: not _pid_is_alive(child_pid), timeout=5.0)
         assert _wait_until(lambda: not _pid_is_alive(grandchild_pid), timeout=5.0)
+
+
+def test_verified_success_received_after_deadline_is_not_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staged, _, exe = _make_staged_project(tmp_path / "late")
+    cfg = _make_config(staged, exe, max_runtime_seconds=1.0)
+    marker = staged.parent / "gate_opened.marker"
+
+    class Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return 2.0 if marker.exists() else 0.0
+
+    monkeypatch.setattr(runner_module, "time", Clock)
+    runner = PlanRunner(worker_target=_fake_worker_writes_marker_after_gate)
+    with pytest.raises(RuntimeError, match="timed out"):
+        runner.run(cfg, PlanDescriptor("01"), staged, 1, lambda _: None, threading.Event())
 
 
 def test_plan_runner_concurrent_threads_stateless(tmp_path: Path) -> None:
@@ -1137,7 +1263,7 @@ def test_plan_runner_fails_closed_when_job_assign_fails(
 def test_plan_runner_does_not_open_start_gate_when_cancelled_during_startup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """If cancel fires right after assign_pid, start_gate must stay closed."""
+    """Cancel after process creation, before the parent releases the launch gate."""
     staged_prj, _, fake_exe = _make_staged_project(tmp_path / "w_cancel_gate")
     config = _make_config(staged_prj, fake_exe)
     plan = PlanDescriptor(plan_number="01", is_steady=False)
@@ -1150,7 +1276,17 @@ def test_plan_runner_does_not_open_start_gate_when_cancelled_during_startup(
         cancel.set()
         return ok
 
-    monkeypatch.setattr(WindowsJobObject, "assign_pid", assign_then_cancel)
+    if sys.platform == "win32":
+        monkeypatch.setattr(WindowsJobObject, "assign_pid", assign_then_cancel)
+    else:
+        process = multiprocessing.get_context("spawn").Process
+        original_start = process.start
+
+        def start_then_cancel(self: Any) -> None:
+            original_start(self)
+            cancel.set()
+
+        monkeypatch.setattr(process, "start", start_then_cancel)
 
     runner = PlanRunner(
         poll_interval_seconds=0.05,
@@ -1250,3 +1386,120 @@ def test_plan_runner_bounded_bco_polling_handles_large_numeric_bco(tmp_path: Pat
     # Numeric table rows and routine hydraulic rows must never leak into logs.
     assert not any("15370.43" in ev.text for ev in log_events)
     assert not any("2D Interior Area" in ev.text for ev in log_events)
+
+
+@pytest.mark.parametrize("preflight", [False, True])
+def test_plan_runner_affinity_is_inherited_by_solver(tmp_path: Path, preflight: bool) -> None:
+    try:
+        masks = hardware.disjoint_affinity_masks(1, 1)
+    except ValueError as exc:
+        pytest.skip(str(exc))
+    staged, _, exe = _make_staged_project(tmp_path / "pinned")
+    config = replace(
+        _make_config(staged, exe, num_cores=1, affinity_mode=AffinityMode.DISJOINT_PINNED),
+        max_workers=1,
+        affinity_masks=masks if preflight else (),
+    )
+    runner = PlanRunner(worker_target=_fake_worker_checks_solver_affinity)
+    plan = PlanDescriptor(plan_number="01", is_steady=False)
+    runner.run(config, plan, staged, 1, lambda _: None, threading.Event())
+    assert (staged.parent / "inherited_affinity.txt").read_text() == str(list(masks[0]))
+
+
+@pytest.mark.parametrize(
+    ("worker_id", "masks", "match"),
+    [
+        (0, ((3,), (8,)), "worker slot 0"),
+        (1, ((3,),), "one mask per configured worker slot"),
+        (1, ((3,), (4,)), "overlap on a physical core"),
+    ],
+)
+def test_plan_runner_rejects_invalid_masks_before_spawn(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    worker_id: int,
+    masks: tuple[tuple[int, ...], ...],
+    match: str,
+) -> None:
+    staged, _, exe = _make_staged_project(tmp_path / "pinned")
+    config = replace(
+        _make_config(staged, exe, num_cores=1, affinity_mode=AffinityMode.DISJOINT_PINNED),
+        affinity_masks=masks,
+    )
+    monkeypatch.setattr(hardware, "_available_physical_cpus", lambda: {3: (0, 1), 4: (0, 1)})
+
+    def unexpected_spawn(_method: str) -> None:
+        pytest.fail("Invalid masks must be rejected before spawning a worker")
+
+    monkeypatch.setattr(runner_module.multiprocessing, "get_context", unexpected_spawn)
+    plan = PlanDescriptor(plan_number="01", is_steady=False)
+    with pytest.raises(ValueError, match=match):
+        PlanRunner().run(config, plan, staged, worker_id, lambda _: None, threading.Event())
+
+
+@pytest.mark.parametrize("setter_denied", [False, True])
+def test_plan_runner_affinity_failure_leaves_start_gate_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, setter_denied: bool
+) -> None:
+    staged, _, exe = _make_staged_project(tmp_path / "pinned")
+    config = replace(
+        _make_config(staged, exe, num_cores=1, affinity_mode=AffinityMode.DISJOINT_PINNED),
+        affinity_masks=((3,), (7,)),
+    )
+    monkeypatch.setattr(hardware, "_available_physical_cpus", lambda: {3: (0, 0), 7: (1, 0)})
+    attempted_pids: list[int] = []
+
+    def fake_process(pid: int) -> Any:
+        attempted_pids.append(pid)
+
+        def cpu_affinity(cpus: list[int] | None = None) -> list[int]:
+            if cpus is not None:
+                assert cpus == [7]  # Slot IDs are one-based.
+                if setter_denied:
+                    raise psutil.AccessDenied(pid)
+            return [3, 7]  # Simulate a successful setter whose readback did not match.
+
+        return SimpleNamespace(cpu_affinity=cpu_affinity)
+
+    monkeypatch.setattr(runner_module.psutil, "Process", fake_process)
+    runner = PlanRunner(worker_target=_fake_worker_writes_marker_after_gate)
+    plan = PlanDescriptor(plan_number="01", is_steady=False)
+    detail = "AccessDenied" if setter_denied else "the OS applied"
+    with pytest.raises(RuntimeError, match=f"aborted before launch: .*{detail}"):
+        runner.run(config, plan, staged, 2, lambda _: None, threading.Event())
+    assert len(attempted_pids) == 1
+    assert not (staged.parent / "gate_opened.marker").exists()
+    assert not _pid_is_alive(attempted_pids[0])
+
+
+def test_plan_runner_throttles_progress_bursts_and_flushes_latest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    staged, _, exe = _make_staged_project(tmp_path / "throttled")
+    runner = PlanRunner(worker_target=_fake_worker_bursts_progress)
+    plan = PlanDescriptor(plan_number="01", is_steady=False)
+    events: list[object] = []
+    now = 0.0
+    monkeypatch.setattr(runner_module, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def emit(event: object) -> None:
+        nonlocal now
+        events.append(event)
+        if isinstance(event, LogEvent) and event.text == "Advance progress clock":
+            now = 0.5
+        if isinstance(event, PlanProgressEvent) and event.percent == 40.0:
+            (staged.parent / "progress_released.marker").touch()
+
+    runner.run(_make_config(staged, exe), plan, staged, 1, emit, threading.Event())
+    assert [(ev.stage, ev.percent) for ev in events if isinstance(ev, PlanProgressEvent)] == [
+        ("Preparing", 0.0),
+        ("Unsteady Flow Simulation", 0.0),
+        ("Unsteady Flow Simulation", 10.0),
+        ("Unsteady Flow Simulation", 40.0),
+        ("Post-Processor", 50.0),
+        ("Post-Processor", 60.0),
+        ("Completed", 100.0),
+    ]
+    assert any(
+        isinstance(ev, LogEvent) and ev.text == "WARNING: keep notable diagnostics" for ev in events
+    )

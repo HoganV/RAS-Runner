@@ -9,6 +9,7 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QEvent,
+    QMimeData,
     QModelIndex,
     QObject,
     QPersistentModelIndex,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMenu,
@@ -41,6 +43,7 @@ from ras_parallel_runner.models import (
     AffinityMode,
     BatchConfig,
     BatchFinishedEvent,
+    ExistingResultStatus,
     LogEvent,
     OutputMode,
     PlanDescriptor,
@@ -67,6 +70,7 @@ from ras_parallel_runner.ui.formatting import (
 from ras_parallel_runner.ui.icons import icon
 from ras_parallel_runner.ui.log_console import LogConsole
 from ras_parallel_runner.ui.plan_table_model import (
+    PLAN_NUMBER_ROLE,
     SORT_ROLE,
     PlanFilterProxyModel,
     PlanTableModel,
@@ -120,6 +124,39 @@ def _plural(count: int, singular: str, plural: str | None = None) -> str:
 
 class _SortablePlanFilterProxyModel(PlanFilterProxyModel):
     """PlanFilterProxyModel with Python-aware SORT_ROLE comparison for tuple keys."""
+
+    order_requested = Signal(str, str, bool)
+    _drag_format = "application/x-ras-runner-plan"
+
+    def mimeTypes(self) -> list[str]:  # noqa: N802
+        return [self._drag_format]
+
+    def mimeData(self, indexes: list[QModelIndex]) -> QMimeData:  # noqa: N802
+        data = QMimeData()
+        if indexes:
+            data.setData(self._drag_format, indexes[0].data(PLAN_NUMBER_ROLE).encode("ascii"))
+        return data
+
+    def supportedDropActions(self) -> Qt.DropAction:  # noqa: N802
+        # The handler reorders the whole model; Qt must not delete the source row.
+        return Qt.DropAction.CopyAction
+
+    def flags(self, index: QModelIndex) -> Qt.ItemFlag:
+        if not index.isValid():
+            return Qt.ItemFlag.ItemIsDropEnabled
+        return super().flags(index)
+
+    def canDropMimeData(self, data, action, row, column, parent) -> bool:  # noqa: N802
+        return data.hasFormat(self._drag_format) and not parent.isValid() and self.rowCount() > 0
+
+    def dropMimeData(self, data, action, row, column, parent) -> bool:  # noqa: N802
+        if not self.canDropMimeData(data, action, row, column, parent):
+            return False
+        source = bytes(data.data(self._drag_format)).decode("ascii", errors="replace")
+        after = row < 0 or row >= self.rowCount()
+        target = self.index(self.rowCount() - 1 if after else row, 0).data(PLAN_NUMBER_ROLE)
+        self.order_requested.emit(source, target, after)
+        return True
 
     def lessThan(  # noqa: N802
         self,
@@ -175,6 +212,7 @@ class MainWindow(QMainWindow):
         self._snapshot: ProjectSnapshotLike | None = None
         self._loaded_prj_path: Path | None = None
         self._project_path_dirty: bool = False
+        self._reload_required = False
         self._load_generation: int = 0
         self._is_loading: bool = False
         self._current_warnings: list[str] = []
@@ -196,6 +234,7 @@ class MainWindow(QMainWindow):
         self._batch_had_error: bool = False
         self._last_manifest_path: Path | None = None
         self._last_batch_config: BatchConfig | None = None
+        self._live_workers = 0
 
         self.setWindowTitle(f"RAS Parallel Runner v{__version__}")
         self.setMinimumSize(960, 640)
@@ -224,6 +263,9 @@ class MainWindow(QMainWindow):
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(1000)
         self._elapsed_timer.timeout.connect(self._on_elapsed_tick)
+        self._budget_timer = QTimer(self)
+        self._budget_timer.setInterval(5000)
+        self._budget_timer.timeout.connect(self._sample_hardware)
 
         self._build_ui()
         self._build_actions_and_menu()
@@ -235,6 +277,12 @@ class MainWindow(QMainWindow):
         self.setStatusBar(status_bar)
 
         self._init_hardware_and_installations()
+        if self._remember_recent_projects:
+            from ras_parallel_runner.ui.preferences import restore_preferences
+
+            preferred = restore_preferences(self.resource_panel)
+            if preferred is not None:
+                self.add_custom_installation(preferred)
         self._set_stage("welcome")
         self.statusBar().showMessage("Ready")
 
@@ -262,6 +310,11 @@ class MainWindow(QMainWindow):
 
         self.plan_table = QTableView(self.shell.body)
         self.plan_table.setModel(self.plan_proxy)
+        self.plan_proxy.order_requested.connect(self._move_plan)
+        self.plan_table.setDragDropOverwriteMode(False)
+        self.plan_table.setDefaultDropAction(Qt.DropAction.CopyAction)
+        self.plan_table.setDropIndicatorShown(True)
+        self.plan_table.setToolTip("Drag a plan to change the FIFO queue order.")
         self.plan_table.setAccessibleName("HEC-RAS plans table")
         self.plan_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.plan_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -447,6 +500,12 @@ class MainWindow(QMainWindow):
 
         mf_layout.addStretch(1)
 
+        self.lower_workers_btn = QPushButton("Reduce workers…", monitor_footer)
+        self.lower_workers_btn.setObjectName("secondary")
+        self.lower_workers_btn.setToolTip("Extra workers retire after their current plan.")
+        self.lower_workers_btn.clicked.connect(self._reduce_workers)
+        mf_layout.addWidget(self.lower_workers_btn)
+
         self.stop_btn = QPushButton("Stop after current", monitor_footer)
         self.stop_btn.setObjectName("secondary")
         self.stop_btn.setAccessibleName("Stop batch after currently running plans finish")
@@ -525,9 +584,12 @@ class MainWindow(QMainWindow):
         self.act_export_md = QAction("Export Manifest as Markdown...", self)
         self.act_export_md.triggered.connect(self._prompt_export_markdown)
         menu.addAction(self.act_export_md)
+        self.act_export_json = menu.addAction("Save Manifest as JSON...")
+        self.act_export_json.triggered.connect(self._prompt_export_json)
 
         self.export_report_menu.addAction(self.act_export_csv)
         self.export_report_menu.addAction(self.act_export_md)
+        self.export_report_menu.addAction(self.act_export_json)
 
         menu.addSeparator()
 
@@ -551,6 +613,17 @@ class MainWindow(QMainWindow):
         self.act_settings = QAction("QA Thresholds && Advanced Settings...", self)
         self.act_settings.triggered.connect(self._open_advanced_settings)
         menu.addAction(self.act_settings)
+        tools = menu.addMenu("Batch tools")
+        self.experiment_actions = {}
+        for key, label in (
+            ("queue", "Multi-project queue…"),
+            ("benchmark", "Benchmark workers and cores…"),
+            ("sweep", "Monte Carlo parameter sweep…"),
+        ):
+            action = tools.addAction(label)
+            action.triggered.connect(lambda _checked=False, mode=key: self._open_experiment(mode))
+            self.experiment_actions[key] = action
+        menu.addAction("Core budgeting guide…", self._show_core_guide)
 
         self.act_focus_plan_filter = QAction("Filter Plans", self)
         self.act_focus_plan_filter.setShortcut(QKeySequence("Ctrl+F"))
@@ -595,9 +668,14 @@ class MainWindow(QMainWindow):
         prev_stage = self._stage
         self._stage = stage
         self.shell.set_stage(stage)
+        if stage == "setup":
+            self._budget_timer.start()
+        else:
+            self._budget_timer.stop()
 
         if stage == "welcome":
             self.shell.body.setCurrentWidget(self.welcome_page)
+            self.welcome_page.setFocus()
         elif stage == "setup":
             self.shell.body.setCurrentWidget(self.setup_page)
             selected = self._ordered_selected_descriptors()
@@ -608,7 +686,7 @@ class MainWindow(QMainWindow):
             self.setup_page.page_subtitle.setText(
                 f"Choose how to run {_plural(len(selected), 'plan')} from {proj_name}."
             )
-            self._refresh_budget()
+            self._sample_hardware()
         else:
             self.shell.body.setCurrentWidget(self.table_page)
             self.table_page.set_stage(stage)
@@ -643,7 +721,7 @@ class MainWindow(QMainWindow):
         elif stage == "monitor" and self._last_batch_config is not None:
             cfg = self._last_batch_config
             self.table_page.page_subtitle.setText(
-                f"{_plural(cfg.max_workers, 'worker')} × "
+                f"{_plural(self._live_workers or cfg.max_workers, 'worker')} × "
                 f"{_plural(cfg.num_cores, 'core')} per plan → {cfg.dest_folder}"
             )
         elif stage == "results" and self._last_batch_config is not None:
@@ -735,6 +813,9 @@ class MainWindow(QMainWindow):
         try:
             self._hardware_info = self._services.detect_hardware()
             self.resource_panel.set_hardware_info(self._hardware_info, apply_defaults=True)
+            self.welcome_page.set_hardware(
+                self._hardware_info.physical_cores, self._hardware_info.total_ram_gb
+            )
         except Exception as exc:
             logger.warning("Hardware detection failed: %s", exc)
             self._hardware_info = None
@@ -988,6 +1069,7 @@ class MainWindow(QMainWindow):
             self._load_generation += 1
             self._is_loading = False
             self._project_path_dirty = True
+            self._reload_required = True
             err_msg = f"Project file does not exist: {project_prj}"
             self._refresh_warnings_banner([err_msg], is_error=True)
             if self._stage == "welcome":
@@ -1031,10 +1113,17 @@ class MainWindow(QMainWindow):
         if generation != self._load_generation:
             return
         prev_prj = self._loaded_prj_path
+        previous_units = self._snapshot.is_metric if self._snapshot else None
+        if self._remember_recent_projects and previous_units is not None:
+            from ras_parallel_runner.ui.preferences import save_preferences
+
+            inst = self.selected_installation()
+            save_preferences(self.resource_panel, inst.exe if inst else None)
         self._is_loading = False
         self._snapshot = snapshot
         self._loaded_prj_path = snapshot.project_prj
         self._project_path_dirty = False
+        self._reload_required = False
         if prev_prj is not None and _safe_resolve(prev_prj) != _safe_resolve(snapshot.project_prj):
             self._last_manifest_path = None
             self._last_batch_config = None
@@ -1064,6 +1153,10 @@ class MainWindow(QMainWindow):
         self.resource_panel.set_project_context(
             snapshot.project_prj, is_metric=snapshot.is_metric
         )
+        if self._remember_recent_projects and previous_units != snapshot.is_metric:
+            from ras_parallel_runner.ui.preferences import restore_unit_threshold
+
+            restore_unit_threshold(self.resource_panel, snapshot.is_metric)
         adv = self.resource_panel.advanced_settings
         self.plan_model.set_plans(
             snapshot.plans,
@@ -1102,10 +1195,9 @@ class MainWindow(QMainWindow):
         if generation != self._load_generation:
             return
         self._is_loading = False
-        current_text = self.project_edit.text().strip()
-        self._project_path_dirty = (
-            self._loaded_prj_path is None or current_text != str(self._loaded_prj_path)
-        )
+        # Matching path text is not evidence that the previous snapshot is valid.
+        self._reload_required = True
+        self._project_path_dirty = True
         self.welcome_page.set_loading(False)
         if self._stage == "welcome":
             self.welcome_page.show_error(f"Failed to load project: {error_msg}")
@@ -1122,7 +1214,11 @@ class MainWindow(QMainWindow):
         if not cleaned and self._loaded_prj_path is None:
             self._project_path_dirty = False
             self._refresh_warnings_banner([], is_error=False)
-        elif self._loaded_prj_path is not None and cleaned == str(self._loaded_prj_path):
+        elif (
+            not self._reload_required
+            and self._loaded_prj_path is not None
+            and cleaned == str(self._loaded_prj_path)
+        ):
             self._project_path_dirty = False
             warnings = list(self._snapshot.warnings) if self._snapshot is not None else []
             self._refresh_warnings_banner(warnings, is_error=False)
@@ -1152,6 +1248,10 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _ordered_selected_descriptors(self) -> list[PlanDescriptor]:
         """Return all selected plans in the active plan-table sort order (ignoring filters)."""
+        selected = set(self.plan_model.selected_plan_numbers())
+        return [p for p in self._ordered_descriptors() if p.plan_number in selected]
+
+    def _ordered_descriptors(self) -> list[PlanDescriptor]:
         sort_col = self.plan_proxy.sortColumn()
         sort_order = self.plan_proxy.sortOrder()
         if sort_col < 0:
@@ -1159,12 +1259,12 @@ class MainWindow(QMainWindow):
             sort_col = header.sortIndicatorSection()
             sort_order = header.sortIndicatorOrder()
         if sort_col < 0:
-            return self.plan_model.selected_descriptors()
+            return [j.descriptor for j in self.plan_model.all_jobs()]
 
         selected_rows: list[tuple[object, int, PlanDescriptor]] = []
         for src_row in range(self.plan_model.rowCount()):
             job = self.plan_model.job_at(src_row)
-            if job is None or not job.selected:
+            if job is None:
                 continue
             key = self.plan_model.data(self.plan_model.index(src_row, sort_col), SORT_ROLE)
             selected_rows.append((key, src_row, job.descriptor))
@@ -1176,6 +1276,22 @@ class MainWindow(QMainWindow):
             selected_rows.sort(key=lambda item: str(item[0]), reverse=descending)
         return [desc for _, _, desc in selected_rows]
 
+    def _move_plan(self, source: str, target: str, after: bool = False) -> None:
+        if self._stage != "plans" or self._is_running or self._is_loading or source == target:
+            return
+        numbers = [p.plan_number for p in self._ordered_descriptors()]
+        if source not in numbers or target not in numbers:
+            return
+        numbers.remove(source)
+        numbers.insert(numbers.index(target) + int(after), source)
+        self.plan_model.set_row_order(numbers)
+        self.plan_table.sortByColumn(-1, Qt.SortOrder.AscendingOrder)
+        self.queue_order_combo.setCurrentIndex(0)
+        self.resource_panel.set_selection(self._ordered_selected_descriptors())
+        idx = self.plan_proxy.mapFromSource(self.plan_model.index(numbers.index(source), 0))
+        if idx.isValid():
+            self.plan_table.setCurrentIndex(idx)
+
     def _on_plan_sort_changed(self, _col: int, _order: Qt.SortOrder) -> None:
         self.resource_panel.set_selection(self._ordered_selected_descriptors())
 
@@ -1184,6 +1300,7 @@ class MainWindow(QMainWindow):
         self._plans_footer_hint.setVisible(selected == 0 and total > 0)
         self.run_btn.setText(f"Run selected ({selected})")
         self.resource_panel.set_selection(self._ordered_selected_descriptors())
+        self._update_empty_filter_banner()
         self._update_controls_state()
 
     def _on_plan_filter_changed(self) -> None:
@@ -1242,13 +1359,13 @@ class MainWindow(QMainWindow):
 
     def open_qa_dialog(self, job: PlanJob) -> PlanQaDialog:
         """Open the modal QA & failure details dialog for a plan."""
-        adv = self.resource_panel.advanced_settings
+        max_vol, max_wsel = self.plan_model.qa_thresholds_for(job.plan_number)
         is_metric = self._snapshot.is_metric if self._snapshot is not None else False
         dialog = PlanQaDialog(
             job,
             is_metric=is_metric,
-            max_vol_warn=adv.max_vol_error_pct_warn,
-            max_wsel_warn=adv.max_wsel_error_warn,
+            max_vol_warn=max_vol,
+            max_wsel_warn=max_wsel,
             parent=self,
         )
         dialog.exec()
@@ -1264,7 +1381,18 @@ class MainWindow(QMainWindow):
             return
 
         menu = QMenu(self)
-        act_qa = menu.addAction("View QA & Failure Details...")
+        if self._stage == "plans" and not self._is_loading:
+            menu.addAction("Run Only This Plan…", lambda: self._run_only(job.plan_number))
+            first = self._ordered_descriptors()[0].plan_number
+            menu.addAction("Move to Top of Queue", lambda: self._move_plan(job.plan_number, first))
+        elif self._is_running:
+            if job.state in {PlanState.QUEUED, PlanState.PREPROCESSING}:
+                menu.addAction(
+                    "Move to Top of Queue", lambda: self._queue_action(job.plan_number, move=True)
+                )
+            if not is_terminal_state(job.state):
+                menu.addAction("Cancel This Plan", lambda: self._queue_action(job.plan_number))
+        act_qa = menu.addAction("View Compute Log / QA Details...")
         act_qa.triggered.connect(lambda: self.open_qa_dialog(job))
 
         act_toggle = menu.addAction(
@@ -1299,6 +1427,49 @@ class MainWindow(QMainWindow):
 
         menu.exec(self.plan_table.viewport().mapToGlobal(pos))
 
+    def _run_only(self, number: str) -> None:
+        if self._is_running or self._is_loading or self._stage != "plans":
+            return
+        self.plan_model.select_plan_numbers([number])
+        self.resource_panel.smart_skip_check.setChecked(False)
+        self._go_to_setup()
+
+    def _queue_action(self, number: str, *, move: bool = False) -> None:
+        scheduler = self._active_scheduler
+        if scheduler is None:
+            return
+        action = scheduler.move_to_top if move else scheduler.cancel_plan
+        if not action(number):
+            self.log_console.append_info(f"p{number} is no longer eligible for this action.")
+
+    def _reduce_workers(self) -> None:
+        scheduler = self._active_scheduler
+        if scheduler is None or self._live_workers < 2:
+            return
+        limit, accepted = QInputDialog.getInt(
+            self, "Reduce concurrency", "Workers to keep after active plans finish:",
+            self._live_workers - 1, 1, self._live_workers - 1,
+        )
+        if accepted and scheduler is self._active_scheduler and scheduler.lower_worker_limit(limit):
+            self._live_workers = limit
+            self._monitor_footer_status.setText(f"Worker limit: {limit} after active plans finish")
+            self._refresh_table_page_subtitle("monitor")
+            self._update_controls_state()
+
+    def _show_core_guide(self) -> None:
+        QMessageBox.information(
+            self, "Choosing workers and cores",
+            "<p>Start with workers × cores per plan ≤ physical cores minus one. "
+            "For independent plans, try more workers with fewer cores per plan.</p>"
+            "<table cellpadding='5'><tr><th>Workstation</th><th>Small</th><th>Medium</th>"
+            "<th>Large</th></tr><tr><td>8 cores / 32 GB</td><td>3–4 × 2</td>"
+            "<td>2 × 4</td><td>1–2 × 4–6</td></tr><tr><td>16 cores / 64 GB</td>"
+            "<td>6–7 × 2</td><td>4 × 4</td><td>2 × 6–8</td></tr>"
+            "<tr><td>32 cores / 128 GB</td><td>12–15 × 2</td><td>7–8 × 4</td>"
+            "<td>4 × 8</td></tr></table><p>Small: under 25k cells. Medium: 25k–150k. "
+            "Large: over 150k. Check available RAM and benchmark your own model.</p>",
+        )
+
     def _open_log_for_plan(self, plan_number: str) -> None:
         self.log_console.set_plan_filter(plan_number)
         self.open_log_dialog()
@@ -1325,6 +1496,15 @@ class MainWindow(QMainWindow):
     def _open_advanced_settings(self) -> None:
         if not self._is_running:
             self.resource_panel.open_advanced_dialog()
+
+    def _sample_hardware(self) -> None:
+        """Refresh available memory without replacing the user's concurrency choices."""
+        try:
+            self._hardware_info = self._services.detect_hardware()
+            self.resource_panel.set_hardware_info(self._hardware_info, apply_defaults=False)
+        except Exception as exc:
+            logger.warning("Could not update hardware budget: %s", exc)
+        self._refresh_budget()
 
     def _refresh_budget(self) -> None:
         if self._hardware_info is None:
@@ -1390,7 +1570,16 @@ class MainWindow(QMainWindow):
         if not selected_plans:
             return (False, "Select at least one plan to run.")
 
-        dest = self.resource_panel.dest_folder()
+        panel = self.resource_panel
+        in_place = panel.output_mode is OutputMode.IN_PLACE
+        if panel.remote_profile is not None:
+            if in_place:
+                return False, "Choose Working Copy output for remote execution."
+            if panel.advanced_settings.affinity_mode is AffinityMode.DISJOINT_PINNED:
+                return False, "Disjoint CPU pinning is local only. Change Advanced settings."
+            if not panel.remote_profile.is_file():
+                return False, "Choose a worker profile JSON file or clear it for local execution."
+        dest = panel.dest_folder()
         if dest is None:
             return (False, "Specify a Working Copy destination folder.")
         try:
@@ -1401,12 +1590,12 @@ class MainWindow(QMainWindow):
 
         if _is_filesystem_root(dest_dir):
             return (False, "Destination folder cannot be a filesystem root.")
-        if _paths_overlap(src_dir, dest_dir):
+        if not in_place and _paths_overlap(src_dir, dest_dir):
             return (
                 False,
                 "Destination folder must be outside and non-overlapping with the source project.",
             )
-        if dest_dir.exists():
+        if not in_place and dest_dir.exists():
             if not dest_dir.is_dir():
                 return (False, f"Destination path exists and is not a folder: {dest_dir}")
             try:
@@ -1444,6 +1633,58 @@ class MainWindow(QMainWindow):
 
         return (True, "")
 
+    def _batch_config(self, selected_descriptors: list[PlanDescriptor]) -> BatchConfig:
+        """Create a new snapshot after validation. Copy-back consent is per launch."""
+        assert self._snapshot is not None
+        inst = self.selected_installation()
+        assert inst is not None
+        panel = self.resource_panel
+        scratch = panel.scratch_root()
+        assert scratch is not None
+        adv = panel.advanced_settings
+        return BatchConfig(
+            project_prj=self._snapshot.project_prj,
+            ras_exe=inst.exe,
+            ras_version=inst.version,
+            selected_plans=[desc.plan_number for desc in selected_descriptors],
+            max_workers=panel.max_workers,
+            num_cores=panel.num_cores,
+            ram_per_worker_gb=panel.ram_per_worker_gb,
+            output_mode=panel.output_mode,
+            dest_folder=panel.dest_folder(),
+            scratch_root=scratch,
+            queue_order=self._selected_queue_order(),
+            smart_skip=panel.smart_skip_check.isChecked(),
+            dedup_geompre=panel.dedup_check.isChecked() and panel.remote_profile is None,
+            clear_geompre=panel.clear_geompre_check.isChecked(),
+            force_geompre=panel.force_geompre_check.isChecked(),
+            keep_failed_workers=panel.keep_failed_check.isChecked(),
+            affinity_mode=adv.affinity_mode,
+            max_runtime_seconds=adv.max_runtime_seconds,
+            max_vol_error_pct_warn=adv.max_vol_error_pct_warn,
+            max_wsel_error_warn=adv.max_wsel_error_warn,
+            compute_sha256=adv.compute_sha256,
+            import_external_inputs=panel.external_check.isChecked(),
+            remote_profile=panel.remote_profile,
+        )
+
+    def _open_experiment(self, mode: str) -> None:
+        from ras_parallel_runner.ui.experiments import ExperimentsDialog
+
+        valid, reason = self._validate_run_prerequisites()
+        if not valid:
+            self._show_warning("Review run setup", reason)
+            return
+        if self.resource_panel.output_mode is OutputMode.IN_PLACE:
+            self._show_warning("Working copy required", "Select Working Copy in Run setup.")
+            return
+        config = self._batch_config(self._ordered_selected_descriptors())
+        dialog = ExperimentsDialog(config, services=self._services, mode=mode, parent=self)
+        dialog.exec()
+        dialog.deleteLater()
+        if config.dest_folder and config.dest_folder.exists():
+            self.resource_panel.regenerate_sibling_dest()
+
     def start_run(self) -> bool:
         """Validate prerequisites, build a fresh BatchConfig, and start BatchScheduler off-UI."""
         ok, reason = self._validate_run_prerequisites()
@@ -1465,7 +1706,7 @@ class MainWindow(QMainWindow):
                 return False
 
         # Re-check budget and require explicit user confirmation if red.
-        self._refresh_budget()
+        self._sample_hardware()
         if self.resource_panel.budget_level == "red":
             if not self._confirm_red_budget(self.resource_panel.budget_message):
                 self.statusBar().showMessage("Batch launch cancelled due to oversubscribed budget.")
@@ -1476,46 +1717,18 @@ class MainWindow(QMainWindow):
                 self._show_warning("Cannot Start Batch Run", reason)
                 return False
 
-        assert self._snapshot is not None
-        inst = self.selected_installation()
-        assert inst is not None
-        dest_folder = self.resource_panel.dest_folder()
-        scratch_root = self.resource_panel.scratch_root()
-        assert dest_folder is not None and scratch_root is not None
-
         selected_descriptors = self._ordered_selected_descriptors()
-        selected_numbers = [desc.plan_number for desc in selected_descriptors]
-        adv = self.resource_panel.advanced_settings
-        affinity_mode = (
-            adv.affinity_mode
-            if adv.affinity_mode in {AffinityMode.DISABLE_OMP, AffinityMode.HECRAS_DEFAULT}
-            else AffinityMode.DISABLE_OMP
-        )
-
-        # Build a brand-new BatchConfig per run; first release enforces Working Copy and
-        # dedup_geompre=False (no in-place copy-back, no geom dedup, no disjoint pinning).
-        config = BatchConfig(
-            project_prj=self._snapshot.project_prj,
-            ras_exe=inst.exe,
-            ras_version=inst.version,
-            selected_plans=list(selected_numbers),
-            max_workers=self.resource_panel.max_workers,
-            num_cores=self.resource_panel.num_cores,
-            output_mode=OutputMode.WORKING_COPY,
-            dest_folder=dest_folder,
-            scratch_root=scratch_root,
-            queue_order=self._selected_queue_order(),
-            smart_skip=self.resource_panel.smart_skip_check.isChecked(),
-            dedup_geompre=False,
-            clear_geompre=self.resource_panel.clear_geompre_check.isChecked(),
-            force_geompre=self.resource_panel.force_geompre_check.isChecked(),
-            keep_failed_workers=self.resource_panel.keep_failed_check.isChecked(),
-            affinity_mode=affinity_mode,
-            max_runtime_seconds=adv.max_runtime_seconds,
-            max_vol_error_pct_warn=adv.max_vol_error_pct_warn,
-            max_wsel_error_warn=adv.max_wsel_error_warn,
-            compute_sha256=adv.compute_sha256,
-        )
+        config = self._batch_config(selected_descriptors)
+        selected_numbers = config.selected_plans
+        if config.output_mode is OutputMode.IN_PLACE:
+            if not self._confirm_copyback(config):
+                return False
+            if not self._validate_run_prerequisites()[0] or config != self._batch_config(
+                self._ordered_selected_descriptors()
+            ):
+                self._show_warning("Run setup changed", "Review the updated batch and try again.")
+                return False
+            config.in_place_confirmed = True
 
         self._run_generation += 1
         run_gen = self._run_generation
@@ -1538,6 +1751,7 @@ class MainWindow(QMainWindow):
             return False
 
         self._last_batch_config = config
+        self._live_workers = config.max_workers
         self._last_manifest_path = None
         self._is_running = True
         self._stop_requested = False
@@ -1551,6 +1765,7 @@ class MainWindow(QMainWindow):
         self._batch_had_error = False
 
         self.plan_model.set_selection_locked(True)
+        self._on_thresholds_changed(config.max_vol_error_pct_warn, config.max_wsel_error_warn)
         self.plan_model.prepare_for_run(selected_numbers)
         self.worker_strip.set_worker_count(config.max_workers)
         self.worker_strip.reset_all()
@@ -1568,7 +1783,7 @@ class MainWindow(QMainWindow):
         self.log_console.append_info(
             f"Starting batch: {_plural(len(selected_numbers), 'plan')}, "
             f"{_plural(config.max_workers, 'worker')} × "
-            f"{_plural(config.num_cores, 'core')} -> {dest_folder}"
+            f"{_plural(config.num_cores, 'core')} -> {config.dest_folder}"
         )
         self.statusBar().showMessage(
             f"Running {_plural(len(selected_numbers), 'plan')} "
@@ -1739,6 +1954,17 @@ class MainWindow(QMainWindow):
 
         if not self._pending_close:
             self.resource_panel.regenerate_sibling_dest()
+            cfg = self._last_batch_config
+            if cfg and cfg.output_mode is OutputMode.IN_PLACE:
+                for number in self._batch_plan_numbers:
+                    job = self.plan_model.job_for_plan(number)
+                    if (
+                        job and job.qa.output_hdf and job.qa.completion_verified
+                        and job.state in {PlanState.COMPLETED, PlanState.COMPLETED_WITH_WARNINGS}
+                    ):
+                        job.descriptor.hdf_file = job.qa.output_hdf
+                        job.descriptor.existing_status = ExistingResultStatus.COMPLETE
+                        job.descriptor.prior_runtime_seconds = job.qa.wall_seconds
             self._set_stage("results")
         else:
             self._update_controls_state()
@@ -1777,10 +2003,11 @@ class MainWindow(QMainWindow):
         )
         if self._last_manifest_path is not None and self._last_manifest_path.is_file():
             self._results_footer_status.setText(f"Manifest: {self._last_manifest_path.name}")
-        elif self._last_batch_config is not None:
-            self._results_footer_status.setText(
-                f"Working copy: {self._last_batch_config.dest_folder.name}"
-            )
+            self._results_footer_status.setToolTip(str(self._last_manifest_path))
+        elif self._last_batch_config is not None and self._last_batch_config.dest_folder:
+            name = self._last_batch_config.dest_folder.name
+            self._results_footer_status.setText(f"Output: {name}")
+            self._results_footer_status.setToolTip("")
         else:
             self._results_footer_status.setText("")
 
@@ -1788,12 +2015,12 @@ class MainWindow(QMainWindow):
         if self._last_batch_config is None:
             return
         dest = self._last_batch_config.dest_folder
-        if dest.exists():
+        if dest is not None and dest.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest)))
         else:
             self._show_warning(
                 "Output Folder Unavailable",
-                f"The Working Copy output folder does not exist yet:\n{dest}",
+                f"The output folder does not exist yet:\n{dest}",
             )
 
     def _retry_failed_plans(self) -> None:
@@ -1868,6 +2095,13 @@ class MainWindow(QMainWindow):
             num for num in plan_numbers if self.plan_model.job_for_plan(num) is None
         ]
         if not candidate_matched:
+            if not plan_numbers and self._stage != "results":
+                self._last_manifest_path = manifest_path
+                self._update_controls_state()
+                msg = f"No plans need retry. Ready to export {manifest_path.name} from the menu."
+                self.log_console.append_info(msg)
+                self.statusBar().showMessage(msg)
+                return True
             msg = "No incomplete or failed plans from that manifest match the current project."
             if candidate_missing:
                 msg += f" Unmatched plan IDs: {', '.join(candidate_missing)}."
@@ -1908,6 +2142,22 @@ class MainWindow(QMainWindow):
         )
         if path_str:
             self.export_manifest_csv(Path(path_str))
+
+    def _prompt_export_json(self) -> None:
+        if not self._has_valid_manifest():
+            return
+        assert self._last_manifest_path is not None
+        out = self._last_manifest_path.with_name("run_snapshot.json")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save JSON Run Manifest", str(out), "JSON Manifest (*.json)"
+        )
+        if path:
+            try:
+                self._services.export_json(self._last_manifest_path, Path(path))
+            except Exception as exc:
+                self._show_warning("Export Failed", f"Could not export JSON:\n{exc}")
+            else:
+                self.log_console.append_info(f"Saved manifest snapshot to {path}")
 
     def _prompt_export_markdown(self) -> None:
         if not self._has_valid_manifest():
@@ -1983,6 +2233,11 @@ class MainWindow(QMainWindow):
         self.act_reload.setEnabled(can_reload)
         self.act_engine_settings.setEnabled(idle)
         self.act_settings.setEnabled(idle)
+        for action in self.experiment_actions.values():
+            action.setEnabled(idle and has_project and has_plans)
+        draggable = idle and self._stage == "plans"
+        self.plan_table.setDragEnabled(draggable)
+        self.plan_table.setAcceptDrops(draggable)
         self.act_focus_plan_filter.setEnabled(self._stage == "plans")
 
         for btn in (
@@ -2009,6 +2264,7 @@ class MainWindow(QMainWindow):
 
         dest_exists = (
             self._last_batch_config is not None
+            and self._last_batch_config.dest_folder is not None
             and self._last_batch_config.dest_folder.exists()
         )
         self.open_dest_btn.setEnabled(dest_exists)
@@ -2027,7 +2283,7 @@ class MainWindow(QMainWindow):
         self.run_btn.setEnabled(can_run)
         self.act_run.setEnabled(can_run and self._stage == "setup")
         self.run_btn.setToolTip(
-            "Launch selected plans concurrently into the Working Copy folder"
+            "Launch selected plans with the configured output mode"
             if can_run
             else run_reason
         )
@@ -2046,6 +2302,9 @@ class MainWindow(QMainWindow):
             self.setup_page.set_validation_message("")
 
         self.stop_btn.setEnabled(self._is_running and not self._stop_requested)
+        self.lower_workers_btn.setEnabled(
+            self._is_running and not self._stop_requested and self._live_workers > 1
+        )
         self.act_stop.setEnabled(self._is_running and not self._stop_requested)
         self.cancel_btn.setEnabled(self._is_running and not self._cancel_requested)
         self.act_cancel.setEnabled(self._is_running and not self._cancel_requested)
@@ -2054,6 +2313,7 @@ class MainWindow(QMainWindow):
         self.export_report_btn.setEnabled(can_export)
         self.act_export_csv.setEnabled(can_export)
         self.act_export_md.setEnabled(can_export)
+        self.act_export_json.setEnabled(can_export)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._is_running:
@@ -2073,6 +2333,12 @@ class MainWindow(QMainWindow):
 
         self._load_generation += 1
         self._elapsed_timer.stop()
+        self._budget_timer.stop()
+        if self._remember_recent_projects:
+            from ras_parallel_runner.ui.preferences import save_preferences
+
+            inst = self.selected_installation()
+            save_preferences(self.resource_panel, inst.exe if inst else None)
         if self.log_dialog.isVisible():
             self.log_dialog.close()
         event.accept()
@@ -2080,6 +2346,19 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Confirmation / Message Hooks (cleanly overridable in GUI tests)
     # ------------------------------------------------------------------
+    def _confirm_copyback(self, config: BatchConfig) -> bool:
+        plans = ", ".join(f"p{n}" for n in config.selected_plans)
+        reply = QMessageBox.warning(
+            self, "Replace source project results?",
+            f"Write verified results for {plans} back to:\n{config.project_prj.parent}\n\n"
+            "This can replace existing plan outputs and outdated geometry products. "
+            "The .prj and model definitions will not be edited. Close RAS Mapper first.\n\n"
+            "Use in-place copy-back for this batch?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
     def _confirm_red_budget(self, message: str) -> bool:
         reply = QMessageBox.warning(
             self,

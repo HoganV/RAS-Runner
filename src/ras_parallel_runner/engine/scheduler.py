@@ -8,11 +8,14 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from ras_parallel_runner.engine._workspace_fs import safe_rmtree, stale_input_reason
+from ras_parallel_runner.engine.progress_parser import parse_plan_simulation_window
 from ras_parallel_runner.models import (
     AffinityMode,
     BatchConfig,
@@ -40,12 +43,15 @@ class WorkspaceManagerProtocol(Protocol):
     """Contract expected from ``engine.workspace.WorkspaceManager``."""
 
     destination: Path
+    manifest_dir: Path
     run_dir: Path
+    terrain_inputs: frozenset[Path]
 
     def prepare(self) -> list[str]: ...
     def stage(self, worker_id: int, plan: PlanDescriptor) -> Path: ...
     def consolidate(self, worker_id: int, plan: PlanDescriptor) -> Path: ...
     def retain(self, worker_id: int, plan: PlanDescriptor) -> Path: ...
+    def reset_slot(self, worker_id: int) -> None: ...
     def cleanup(self, worker_id: int) -> None: ...
     def close(self) -> None: ...
 
@@ -124,13 +130,6 @@ def _existing_hdf_is_current(
     project_prj: Path, plan: PlanDescriptor, hdf_path: Path
 ) -> tuple[bool, str]:
     """Return ``(is_current, reason)`` comparing audited (or fallback) inputs to ``hdf_path``."""
-    try:
-        if not hdf_path.is_file():
-            return False, f"HDF file does not exist: {hdf_path.name}"
-        hdf_mtime_ns = hdf_path.stat().st_mtime_ns
-    except OSError as exc:
-        return False, f"unable to stat {hdf_path.name}: {exc}"
-
     if plan.input_files:
         inputs = [Path(p) for p in plan.input_files]
     else:
@@ -141,38 +140,28 @@ def _existing_hdf_is_current(
             prefix = "f" if plan.is_steady else "u"
             inputs.append(project_prj.with_name(f"{project_prj.stem}.{prefix}{plan.flow_number}"))
 
-    for input_path in inputs:
-        try:
-            if not input_path.is_file():
-                return False, f"input file is missing: {input_path.name}"
-            if input_path.stat().st_mtime_ns > hdf_mtime_ns:
-                return False, f"{input_path.name} is newer than {hdf_path.name}"
-        except OSError as exc:
-            return False, f"unable to stat {input_path.name}: {exc}"
-    return True, ""
+    reason = stale_input_reason(hdf_path, inputs, plan.input_dirs)
+    return reason is None, reason or ""
 
 
 def order_jobs(jobs: Sequence[PlanJob], queue_order: QueueOrder) -> list[PlanJob]:
-    """Return ``jobs`` ordered by ``queue_order`` (stable on ties, unknown runtimes last)."""
+    """Prioritize measured runtimes, then simulation windows, then unknown durations."""
     ordered = list(jobs)
-    if queue_order is QueueOrder.LONGEST_FIRST:
-        ordered.sort(
-            key=lambda j: (
-                j.descriptor.prior_runtime_seconds is None,
-                -(j.descriptor.prior_runtime_seconds or 0.0),
-            )
-        )
-    elif queue_order is QueueOrder.SHORTEST_FIRST:
-        ordered.sort(
-            key=lambda j: (
-                j.descriptor.prior_runtime_seconds is None,
-                (
-                    j.descriptor.prior_runtime_seconds
-                    if j.descriptor.prior_runtime_seconds is not None
-                    else float("inf")
-                ),
-            )
-        )
+    if queue_order is QueueOrder.TABLE_ORDER:
+        return ordered
+    direction = -1 if queue_order is QueueOrder.LONGEST_FIRST else 1
+
+    def priority(job: PlanJob) -> tuple[int, float]:
+        plan = job.descriptor
+        if plan.prior_runtime_seconds is not None:
+            return 0, direction * plan.prior_runtime_seconds
+        if plan.plan_file and not plan.is_steady:
+            window = parse_plan_simulation_window(plan.plan_file)
+            if window is not None:
+                return 1, direction * window.total_seconds
+        return 2, 0.0
+
+    ordered.sort(key=priority)
     return ordered
 
 
@@ -197,6 +186,8 @@ def build_retry_config(
         smart_skip=False,
         dest_folder=None,
         output_mode=OutputMode.WORKING_COPY,
+        in_place_confirmed=False,
+        affinity_masks=(),
     )
 
 
@@ -251,9 +242,11 @@ class BatchScheduler:
         self._manifest_factory = manifest_factory
         self._max_retries = max_retries
 
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
+        self._pending_cancellations = 0
         self._consolidation_lock = threading.Lock()
-        self._manifest_lock = threading.Lock()
+        self._manifest_io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ras-manifest")
+        self._manifest_jobs: list[PlanJob] = []
 
         self._stop_event = threading.Event()
         self._cancel_event = threading.Event()
@@ -265,6 +258,12 @@ class BatchScheduler:
         self._jobs: list[PlanJob] = []
         self._finalized_plans: set[str] = set()
         self._queue: deque[PlanJob] = deque()
+        self._worker_limit = config.max_workers
+        self._pool_size = 0
+        self._geom_cache: Path | None = None
+        self._cached_plans: set[str] = set()
+        self._preprocessing: set[str] = set()
+        self._preprocess_cancel = threading.Event()
         self._active_cancels: dict[str, threading.Event] = {}
         self._workspace: WorkspaceManagerProtocol | None = None
         self._manifest_writer: ManifestWriterProtocol | None = None
@@ -285,14 +284,11 @@ class BatchScheduler:
 
     @property
     def manifest_path(self) -> Path | None:
-        with self._manifest_lock:
-            if (
-                self._manifest_writer is not None
-                and self._last_manifest_write_ok
-                and self._manifest_writer.path.is_file()
-            ):
-                return self._manifest_writer.path
-            return None
+        with self._lock:
+            if self._manifest_writer is None or not self._last_manifest_write_ok:
+                return None
+            path = self._manifest_writer.path
+        return path if path.is_file() else None
 
     @property
     def is_stopping(self) -> bool:
@@ -308,10 +304,35 @@ class BatchScheduler:
     def build_retry_config(self, *, include_warnings: bool = False) -> BatchConfig:
         return build_retry_config(self._config, self.jobs, include_warnings=include_warnings)
 
+    def move_to_top(self, plan_number: str) -> bool:
+        """Promote a queued plan without interrupting an assigned slot."""
+        with self._lock:
+            if self._stop_event.is_set():
+                return False
+            for idx, job in enumerate(self._queue):
+                if job.plan_number == plan_number:
+                    del self._queue[idx]
+                    self._queue.appendleft(job)
+                    break
+            else:
+                return False
+        self._log("INFO", f"Moved p{plan_number} to the front of the queue.")
+        return True
+
+    def lower_worker_limit(self, limit: int) -> bool:
+        """Retire excess slots after their current plan; never preempt an active run."""
+        with self._lock:
+            if self._stop_event.is_set() or not 1 <= limit < self._worker_limit:
+                return False
+            self._worker_limit = limit
+        self._log("INFO", f"Worker limit reduced to {limit}. Active plans will finish.")
+        return True
+
     def stop_after_current(self) -> None:
         """Stop dequeuing new plans while allowing active workers to finish cleanly."""
         with self._lock:
             self._stop_event.set()
+            self._preprocess_cancel.set()
             should_log = not self._stop_logged
             self._stop_logged = True
         if should_log:
@@ -325,6 +346,7 @@ class BatchScheduler:
         with self._lock:
             self._stop_event.set()
             self._cancel_event.set()
+            self._preprocess_cancel.set()
             for cancel_ev in self._active_cancels.values():
                 cancel_ev.set()
             should_log = not self._cancel_logged
@@ -344,6 +366,10 @@ class BatchScheduler:
                     if job.plan_number == plan_number:
                         del self._queue[idx]
                         cancelled_job = job
+                        self._pending_cancellations += 1
+                        self._preprocessing.discard(plan_number)
+                        if not self._preprocessing:
+                            self._preprocess_cancel.set()
                         break
 
         if active_event is not None:
@@ -354,10 +380,15 @@ class BatchScheduler:
             )
             return True
         if cancelled_job is not None:
-            self._finalize_job(
-                cancelled_job, PlanState.CANCELLED, "Cancelled before start", write_manifest=True
-            )
-            self._log("WARNING", f"Cancelled queued plan p{plan_number}.", plan_number=plan_number)
+            try:
+                self._finalize_job(cancelled_job, PlanState.CANCELLED, "Cancelled before start")
+                self._log(
+                    "WARNING", f"Cancelled queued plan p{plan_number}.", plan_number=plan_number
+                )
+            finally:
+                with self._lock:
+                    self._pending_cancellations -= 1
+                    self._lock.notify_all()
             return True
         return False
 
@@ -381,6 +412,8 @@ class BatchScheduler:
             self._finalize_non_terminal_jobs(PlanState.FAILED, f"Fatal scheduler error: {exc}")
             self._write_manifest()
         finally:
+            # No output is announced as final until the last snapshot is durable.
+            self._manifest_io.shutdown(wait=True)
             self._close_workspace_safely()
 
         return self._finish_batch()
@@ -418,7 +451,9 @@ class BatchScheduler:
             self._log("WARNING", str(warning))
 
         mf_factory = self._manifest_factory or _lazy("manifest", "ManifestWriter")
-        self._manifest_writer = mf_factory(self._config, self._workspace.destination, self._jobs)
+        manifest_dir = getattr(self._workspace, "manifest_dir", self._workspace.destination)
+        self._manifest_jobs = [replace(job) for job in self._jobs]
+        self._manifest_writer = mf_factory(self._config, manifest_dir, self._manifest_jobs)
 
         if self._cancel_event.is_set() or self._stop_event.is_set():
             msg = (
@@ -432,12 +467,15 @@ class BatchScheduler:
 
         self._classify_and_enqueue_jobs()
         self._write_manifest()
+        if self._config.dedup_geompre and not self._stop_event.is_set():
+            self._prepare_shared_geometry()
 
         if not (self._cancel_event.is_set() or self._stop_event.is_set()):
             with self._lock:
                 queued_count = len(self._queue)
+                worker_count = min(self._worker_limit, queued_count)
+                self._pool_size = worker_count
             if queued_count > 0:
-                worker_count = min(self._config.max_workers, queued_count)
                 self._log(
                     "INFO",
                     f"Starting {worker_count} worker(s) for {queued_count} queued plan(s) "
@@ -512,23 +550,26 @@ class BatchScheduler:
 
     def _preflight(self, prior_errors: list[str]) -> str | None:
         errors = list(prior_errors)
-        if self._config.output_mode is not OutputMode.WORKING_COPY:
-            errors.append(
-                f"Unsupported output mode '{self._config.output_mode.value}': "
-                "only 'working_copy' output mode is supported in this release."
-            )
-        if self._config.dedup_geompre:
-            self._log(
-                "WARNING",
-                "Geometry preprocessor deduplication is not enabled in this release; "
-                "plans will run independently.",
-            )
-        if self._config.affinity_mode is AffinityMode.DISJOINT_PINNED:
-            self._log(
-                "WARNING",
-                "Disjoint CPU affinity pinning is not enabled in this release; "
-                "using standard worker scheduling.",
-            )
+        cfg = self._config
+        if cfg.output_mode is OutputMode.IN_PLACE:
+            if not cfg.in_place_confirmed:
+                errors.append("Copy-back requires confirmation; use working_copy otherwise.")
+        elif cfg.output_mode is not OutputMode.WORKING_COPY:
+            errors.append(f"Unsupported output mode: {cfg.output_mode}")
+        if cfg.remote_profile is not None:
+            try:
+                self._config = _lazy("remote", "prepare_remote_config")(cfg)
+                backend = self._config.remote_backend
+                self._log("INFO", f"Remote backend: {backend}. Geometry runs on each worker.")
+            except Exception as exc:
+                errors.append(f"Invalid remote profile: {exc}")
+        elif cfg.affinity_mode is AffinityMode.DISJOINT_PINNED:
+            try:
+                masks = _lazy("hardware", "disjoint_affinity_masks")(cfg.max_workers, cfg.num_cores)
+                self._config = replace(cfg, affinity_masks=masks)
+                self._log("INFO", f"Disjoint CPU affinity masks: {masks}")
+            except Exception as exc:
+                errors.append(f"Cannot assign disjoint CPU affinity: {exc}")
 
         project_prj = Path(self._config.project_prj)
         if not project_prj.is_file():
@@ -589,6 +630,10 @@ class BatchScheduler:
                 self._queue.append(job)
 
         for job in ordered:
+            # An earlier event callback may already have cancelled this queued plan.
+            with self._lock:
+                if job.state is not PlanState.QUEUED:
+                    continue
             self._safe_emit(
                 PlanStateEvent(
                     plan_number=job.plan_number,
@@ -601,6 +646,15 @@ class BatchScheduler:
     def _try_smart_skip(self, job: PlanJob) -> bool:
         plan = job.descriptor
         if plan.existing_status is not ExistingResultStatus.COMPLETE:
+            return False
+        # The normal mtime check covers edits and removals from the original
+        # inventory. A newly added file can still have an old timestamp.
+        if not getattr(self._workspace, "terrain_inputs", frozenset()).issubset(plan.input_files):
+            self._log(
+                "INFO",
+                f"Terrain inputs changed after loading; queuing p{plan.plan_number}.",
+                plan_number=plan.plan_number,
+            )
             return False
 
         project_prj = Path(self._config.project_prj)
@@ -654,16 +708,94 @@ class BatchScheduler:
     # Worker Loop & Single-Plan Execution
     # ------------------------------------------------------------------
 
+    def _prepare_shared_geometry(self) -> None:
+        """Preprocess shared geometry once, before opening the parallel worker pool.
+
+        Members stay in the queue throughout, so they can still be promoted or
+        individually cancelled. Only the last cancellation stops the shared work.
+        """
+        assert self._workspace is not None
+        ws = self._workspace
+        with self._lock:
+            plans = [job.descriptor for job in self._queue]
+        if len(plans) < 2:
+            return
+        try:
+            groups = _lazy("geom_dedup", "geometry_groups")(self._config, plans)
+            if not groups:
+                return
+            root = ws.run_dir / "_geom_cache"
+            root.mkdir()
+            self._geom_cache = root
+        except Exception as exc:
+            self._log("WARNING", f"Geometry cache unavailable; using independent runs: {exc}")
+            return
+
+        for number, group in groups.items():
+            numbers = {p.plan_number for p in group}
+            with self._lock:
+                if self._stop_event.is_set():
+                    break
+                members = [job for job in self._queue if job.plan_number in numbers]
+                if len(members) < 2:
+                    continue
+                self._preprocessing = {job.plan_number for job in members}
+                self._preprocess_cancel.clear()
+            rep = members[0].descriptor
+            label = f"g{number.removeprefix('g')}"
+            try:
+                self._mark_geometry_group(members, PlanState.PREPROCESSING, f"Preparing {label}")
+                self._write_manifest()
+                if self._preprocess_cancel.is_set():
+                    continue
+                staged = ws.stage(1, rep)
+                _lazy("geom_dedup", "prepare_geometry")(
+                    self._config, rep, staged, root, self._safe_emit, self._preprocess_cancel
+                )
+                if not self._preprocess_cancel.is_set():
+                    self._cached_plans.update(numbers)
+                    self._log("INFO", f"Cached shared geometry {label} for {len(members)} plans.")
+            except Exception as exc:
+                if not self._preprocess_cancel.is_set():
+                    self._log("WARNING", f"Cannot cache {label}; running independently: {exc}")
+            finally:
+                with self._lock:
+                    self._preprocessing.clear()
+                self._cleanup_slot_safely(ws, 1, rep.plan_number)
+                self._emit_worker_status(1, None, "Idle")
+                self._mark_geometry_group(members, PlanState.QUEUED, "Queued")
+
+    def _mark_geometry_group(
+        self, members: list[PlanJob], state: PlanState, message: str
+    ) -> None:
+        for job in members:
+            with self._lock:
+                if job not in self._queue:
+                    continue
+                job.state = state
+                job.stage = job.status_message = message
+            self._safe_emit(PlanStateEvent(job.plan_number, state, message=message))
+
     def _worker_loop(self, worker_id: int) -> None:
         self._emit_worker_status(worker_id, None, "Idle")
+        retired = False
         while True:
             with self._lock:
+                # Retire the *next idle* slot, regardless of its ID. A fast slot
+                # must not take more work while slower slots still exceed the cap.
+                if self._pool_size > self._worker_limit:
+                    self._pool_size -= 1
+                    retired = True
+                    break
                 if self._stop_event.is_set() or self._cancel_event.is_set() or not self._queue:
                     break
                 job = self._queue.popleft()
+                # Ownership spans dequeue through the last retry, including cleanup.
+                plan_cancel = threading.Event()
+                self._active_cancels[job.plan_number] = plan_cancel
 
             try:
-                slot_healthy = self._execute_job(worker_id, job)
+                slot_healthy = self._execute_job(worker_id, job, plan_cancel)
             except Exception as exc:
                 logger.exception("Unhandled error in worker %s for p%s", worker_id, job.plan_number)
                 msg = f"Unexpected worker error: {exc}"
@@ -672,14 +804,18 @@ class BatchScheduler:
                 slot_healthy = False
 
             if not slot_healthy:
+                with self._lock:
+                    self._pool_size -= 1
                 self._emit_worker_status(worker_id, None, "Retired (slot preserved)")
                 return
             self._emit_worker_status(worker_id, None, "Idle")
 
-        status = "Stopped" if (self._stop_event.is_set() or self._cancel_event.is_set()) else "Idle"
+        status = "Stopped" if self._stop_event.is_set() else "Idle"
+        if retired:
+            status = "Retired"
         self._emit_worker_status(worker_id, None, status)
 
-    def _execute_job(self, worker_id: int, job: PlanJob) -> bool:
+    def _execute_job(self, worker_id: int, job: PlanJob, plan_cancel: threading.Event) -> bool:
         """Run staging, execution, HDF QA, and consolidation with unified failure/retry handling."""
         assert self._workspace is not None
         workspace = self._workspace
@@ -687,34 +823,25 @@ class BatchScheduler:
 
         for attempt in range(self._max_retries + 1):
             t0 = time.monotonic()
-            plan_cancel = self._begin_attempt(job, worker_id)
-            if plan_cancel is None:
+            if plan_cancel.is_set() or (attempt > 0 and self._stop_event.is_set()):
                 self._finalize_job(
                     job, PlanState.CANCELLED, "Cancelled before staging", worker_id=worker_id
                 )
                 return True
+            self._begin_attempt(job, worker_id)
 
             staged_box: list[Path] = []
             try:
                 self._run_attempt(workspace, worker_id, job, attempt, t0, plan_cancel, staged_box)
                 return True
             except _AttemptFailure as failure:
-                if plan_cancel.is_set() and not failure.force_retain:
-                    self._cancel_active_job(
-                        job,
-                        workspace,
-                        worker_id,
-                        t0,
-                        f"Cancelled during {failure.stage.lower()}",
+                if not plan_cancel.is_set():
+                    self._log(
+                        "ERROR",
+                        f"{failure.stage} failed for plan p{plan_number}: {failure.message}",
+                        worker_id=worker_id,
+                        plan_number=plan_number,
                     )
-                    return True
-
-                self._log(
-                    "ERROR",
-                    f"{failure.stage} failed for plan p{plan_number}: {failure.message}",
-                    worker_id=worker_id,
-                    plan_number=plan_number,
-                )
                 if failure.retryable and self._can_retry(attempt, plan_cancel):
                     self._cleanup_slot_safely(workspace, worker_id, plan_number)
                     self._log(
@@ -725,6 +852,16 @@ class BatchScheduler:
                         plan_number=plan_number,
                     )
                     continue
+
+                # The error callback may have cancelled a retry. Stop accepting
+                # requests before deciding whether to clean up or retain this slot.
+                with self._lock:
+                    self._active_cancels.pop(plan_number, None)
+                if plan_cancel.is_set() and not failure.force_retain:
+                    self._cancel_active_job(
+                        job, workspace, worker_id, t0, f"Cancelled during {failure.stage.lower()}"
+                    )
+                    return True
 
                 metrics = failure.metrics or PlanQaMetrics(
                     completion_verified=False,
@@ -742,9 +879,6 @@ class BatchScheduler:
                     staged_prj=staged_box[0] if staged_box else None,
                     force_retain=failure.force_retain,
                 )
-            finally:
-                with self._lock:
-                    self._active_cancels.pop(plan_number, None)
 
         return True
 
@@ -767,6 +901,21 @@ class BatchScheduler:
         )
         try:
             staged_prj = Path(workspace.stage(worker_id, plan))
+            effective_config = self._config
+            if plan_number in self._cached_plans and not plan_cancel.is_set():
+                try:
+                    effective_config = _lazy("geom_dedup", "seed_geometry")(
+                        self._config, plan, staged_prj, self._geom_cache
+                    )
+                except Exception as exc:
+                    # A failed overlay can leave a partial geometry or a changed
+                    # plan flag. Discard the entire slot before falling back.
+                    self._log(
+                        "WARNING", f"Restaging p{plan_number} without geometry cache: {exc}",
+                        worker_id=worker_id, plan_number=plan_number,
+                    )
+                    workspace.cleanup(worker_id)
+                    staged_prj = Path(workspace.stage(worker_id, plan))
         except Exception as exc:
             raise _AttemptFailure(f"Staging failed: {exc}", stage="Staging") from exc
         staged_box.append(staged_prj)
@@ -789,7 +938,7 @@ class BatchScheduler:
         try:
             runner = self._get_runner()
             runner.run(
-                self._config,
+                effective_config,
                 plan,
                 staged_prj,
                 worker_id,
@@ -819,7 +968,13 @@ class BatchScheduler:
         )
         try:
             with self._consolidation_lock:
-                output_hdf = Path(workspace.consolidate(worker_id, plan))
+                # Cancellation is accepted until we commit to publishing under
+                # the copy lock. Do not hold the scheduler lock across file I/O.
+                with self._lock:
+                    self._active_cancels.pop(plan_number, None)
+                output_hdf = (
+                    None if plan_cancel.is_set() else Path(workspace.consolidate(worker_id, plan))
+                )
         except Exception as exc:
             metrics.output_hdf = None
             base = f"Consolidation failed for verified results: {exc}"
@@ -835,6 +990,10 @@ class BatchScheduler:
                 force_retain=True,
             ) from exc
 
+        if output_hdf is None:
+            self._cancel_active_job(job, workspace, worker_id, t0, "Cancelled before consolidation")
+            return
+
         # 5. SUCCESS + CLEANUP
         metrics.output_hdf = output_hdf
         summary_msg = metrics.summary_message or (
@@ -842,7 +1001,7 @@ class BatchScheduler:
             if qa_state is PlanState.COMPLETED_WITH_WARNINGS
             else "Completed"
         )
-        self._cleanup_slot_safely(workspace, worker_id, plan_number)
+        self._cleanup_slot_safely(workspace, worker_id, plan_number, reuse=True)
         self._finalize_job(
             job, qa_state, summary_msg, worker_id=worker_id, metrics=metrics, progress=100.0
         )
@@ -853,12 +1012,8 @@ class BatchScheduler:
             plan_number=plan_number,
         )
 
-    def _begin_attempt(self, job: PlanJob, worker_id: int) -> threading.Event | None:
+    def _begin_attempt(self, job: PlanJob, worker_id: int) -> None:
         with self._lock:
-            if self._cancel_event.is_set():
-                return None
-            cancel_ev = threading.Event()
-            self._active_cancels[job.plan_number] = cancel_ev
             job.worker_id = worker_id
             job.started_at = datetime.now(UTC)
             job.finished_at = None
@@ -867,7 +1022,6 @@ class BatchScheduler:
             job.sim_time = ""
             job.eta_seconds = None
             job.qa = PlanQaMetrics()
-            return cancel_ev
 
     def _verify_staged_hdf(
         self, staged_prj: Path, plan_number: str, t0: float
@@ -906,7 +1060,11 @@ class BatchScheduler:
     def _get_runner(self) -> PlanRunnerProtocol:
         if self._runner is not None:
             return self._runner
-        factory = self._runner_factory or _lazy("runner", "PlanRunner")
+        if self._runner_factory:
+            return self._runner_factory()
+        if self._config.remote_profile is not None:
+            return _lazy("remote", "RemotePlanRunner")()
+        factory = _lazy("runner", "PlanRunner")
         return factory()
 
     def _make_runner_emitter(self, job: PlanJob) -> Callable[[object], None]:
@@ -1038,6 +1196,7 @@ class BatchScheduler:
             if job.plan_number in self._finalized_plans:
                 return False
             self._finalized_plans.add(job.plan_number)
+            self._active_cancels.pop(job.plan_number, None)
             job.state = state
             job.worker_id = worker_id
             job.stage = state.value.replace("_", " ").title()
@@ -1060,8 +1219,6 @@ class BatchScheduler:
         return True
 
     def _drain_and_finalize_remaining(self) -> None:
-        with self._lock:
-            self._queue.clear()
         if self._cancel_event.is_set():
             state, msg = PlanState.CANCELLED, "Cancelled before start"
         elif self._stop_event.is_set():
@@ -1072,6 +1229,11 @@ class BatchScheduler:
             self._log("ERROR", msg)
 
     def _finalize_non_terminal_jobs(self, state: PlanState, message: str) -> int:
+        with self._lock:
+            self._queue.clear()
+            # A concurrent GUI cancellation owns its removed job until it has
+            # queued the snapshot and sent both terminal events.
+            self._lock.wait_for(lambda: not self._pending_cancellations)
         return sum(
             1
             for job in self.jobs
@@ -1079,10 +1241,14 @@ class BatchScheduler:
         )
 
     def _cleanup_slot_safely(
-        self, workspace: WorkspaceManagerProtocol, worker_id: int, plan_number: str
+        self, workspace: WorkspaceManagerProtocol, worker_id: int, plan_number: str,
+        *, reuse: bool = False,
     ) -> None:
         try:
-            workspace.cleanup(worker_id)
+            cleanup = workspace.cleanup
+            if reuse:
+                cleanup = getattr(workspace, "reset_slot", cleanup)
+            cleanup(worker_id)
         except Exception as exc:
             self._log(
                 "ERROR",
@@ -1094,21 +1260,37 @@ class BatchScheduler:
     def _close_workspace_safely(self) -> None:
         if self._workspace is None:
             return
+        if self._geom_cache is not None:
+            try:
+                safe_rmtree(self._geom_cache)
+            except OSError as exc:
+                self._log("WARNING", f"Geometry cache cleanup failed: {exc}")
         try:
             self._workspace.close()
         except Exception as exc:
             self._log("ERROR", f"Workspace close failed: {exc}")
 
     def _write_manifest(self) -> None:
+        """Queue a consistent snapshot without making queue controls wait for HDF hashes."""
         if self._manifest_writer is None:
             return
-        with self._manifest_lock:
-            try:
-                self._manifest_writer.write()
-                self._last_manifest_write_ok = True
-            except Exception as exc:
+        with self._lock:
+            # Descriptors are static; attempts replace, rather than edit, job.qa.
+            snapshot = [replace(job) for job in self._jobs]
+            self._manifest_io.submit(self._persist_manifest, snapshot)
+
+    def _persist_manifest(self, snapshot: list[PlanJob]) -> None:
+        assert self._manifest_writer is not None
+        self._manifest_jobs[:] = snapshot
+        try:
+            self._manifest_writer.write()
+        except Exception as exc:
+            with self._lock:
                 self._last_manifest_write_ok = False
-                self._log("ERROR", f"Failed to write run manifest: {exc}")
+            self._log("ERROR", f"Failed to write run manifest: {exc}")
+        else:
+            with self._lock:
+                self._last_manifest_write_ok = True
 
     def _finish_batch(self) -> BatchFinishedEvent:
         manifest_path = self.manifest_path

@@ -176,10 +176,15 @@ for dist_name in (
 
 # Collect all submodules of our own package so engine/ui/models remain self-maintaining.
 hiddenimports += collect_submodules("ras_parallel_runner")
+datas += collect_data_files("ras_parallel_runner", includes=["ui/baxter_upper.png"])
 
 # Collect ras_commander lazy submodules + bundled templates/guides/helpers.
 hiddenimports += collect_submodules("ras_commander")
 datas += collect_data_files("ras_commander")
+# The cluster submission API reads the launcher source as a file, outside the PYZ.
+datas += collect_data_files(
+    "ras_commander", include_py_files=True, includes=["remote/portable_slurm_launcher.py"]
+)
 
 # Native accelerator packages declared by ras_commander.
 for pkg in ("ras_commander_fast_hdf", "taudem_fast"):

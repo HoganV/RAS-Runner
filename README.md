@@ -4,10 +4,12 @@ Standalone Windows desktop GUI for running multiple independent HEC-RAS plans co
 
 **Download:** [Latest Windows x64 Portable Release](https://github.com/HoganV/RAS-Runner/releases/latest)
 
+**Source build: 1.0.0rc1.** The workflow below describes the release candidate. The published 0.1.0 ZIP predates copy-back, shared preprocessing, pinning and batch tools. See the [user guide](docs/user-guide.md), [batch tools](docs/experiments.md) and [Windows validation plan](docs/windows-validation.md).
+
 <details>
 <summary>Preview the workflow</summary>
 
-*The welcome screen and four steps below use a synthetic Cedar Creek project. Results include example QA warnings and a failure.*
+The welcome page shows the Baxter River upper reach (river stations 75654–68774) from the [USACE HEC-RAS 7.0.2 Example Projects](https://www.hec.usace.army.mil/software/hec-ras/download.aspx). The map uses the **Baxter RAS Mapper** example's terrain, centerline, cross sections and bank stations from `Baxter.g02.hdf` and `Terrain.vrt`. The four workflow steps use a synthetic Cedar Creek project with example warnings and a failure.
 
 ![Welcome stage — open or drag and drop a HEC-RAS project (.prj)](docs/screenshots/welcome.png)
 
@@ -39,9 +41,9 @@ Standalone Windows desktop GUI for running multiple independent HEC-RAS plans co
 ## Requirements
 
 - **OS:** Windows 10 or Windows 11 (64-bit / x64).
-- **HEC-RAS (installed separately):** HEC-RAS is not bundled. Install a 64-bit Windows HEC-RAS release separately (this release was validated with **HEC-RAS 7.0**; see [Release Validation](#release-validation)).
+- **HEC-RAS (installed separately):** Select an installation that supports plan HDF results. See [Release Validation](#release-validation) for tested versions.
 - **HEC-RAS Terms & Conditions (TCU) accepted:** Accept the Terms & Conditions for your selected HEC-RAS version in HEC-RAS itself for the current Windows user by opening that HEC-RAS version once interactively (the app's preflight prompt only checks and re-checks acceptance).
-- **Self-contained project & local NTFS storage:** Models must be **self-contained** inside the source project folder (preflight rejects symlinks/NTFS junctions and external or absolute file paths). Keep free space on both **scratch** and **output** drives on local NTFS paths outside cloud-synced folders.
+- **Local storage:** Prefer a self-contained model and local NTFS scratch and output paths outside cloud-synced folders. **More options** can import supported parent-relative model inputs into a private copy.
 
 ## Quick Workflow
 
@@ -52,24 +54,22 @@ The app opens on a project welcome page and guides you through four stages: **Pl
 3. **Plans:** Review discovered plans, flow types, existing `.p##.hdf` status (`No results`, `Outdated`, `Current`, `Incomplete`), and preflight notices. Non-`Current` plans are checked by default (`Current` unchecked); searching or filtering keeps existing checkmarks, and **Table Order (FIFO)** submits all selected plans in sorted table order (including rows hidden by a filter) when you continue to **Run setup**.
 4. **Run setup:**
    - Set **Workers** and **Cores per plan** using the live **Resource budget**. **Cores per plan** is requested — 1D HEC-RAS may use fewer (e.g., `2` requested can report `1`).
-   - Confirm **Output folder** (defaults to a sibling folder; any short, fresh — missing or empty — local folder disjoint from source and scratch works).
+   - Choose **Working copy** (default) for a fresh sibling output folder. **In-place copy-back** requires separate confirmation for each batch and can replace existing result files.
    - Checkboxes set batch scope; **Skip plans with up-to-date results** (Smart Skip, on by default) skips verified `Current` selections (referencing source HDFs) unless unchecked or overridden by preprocessor flags.
    - Adjust **More options** (workspace/preprocessor) or **Run summary** (**Queue order**, **Advanced settings**; see [Scope & Roadmap](#scope--roadmap)) if needed, then start.
-5. **Monitor:** Follow live per-worker progress with an optional log view. Stop gracefully after currently running plans finish (without starting remaining queued plans) or cancel immediately to terminate active solver processes.
-6. **Results:** Review post-run `.p##.hdf` QA status via **View QA details** (or double-click a plan row) for full metrics and compute messages, open the output folder containing confirmed plan HDFs and `run_manifest.json`, or save **CSV** / **Markdown** reports from the **Export report** menu. **Retry failed plans** appears when failures exist; to retry failed/incomplete plans from a previous manifest, press `Ctrl+Shift+M`.
+5. **Monitor:** Right-click to promote or cancel a plan, reduce workers, stop after active plans or cancel all. See [remote execution](docs/remote.md) for backend-specific cancellation limits.
+6. **Results:** Double-click a plan for hydraulic QA and compute messages. Export **CSV**, **Markdown** or **JSON**. Press `Ctrl+Shift+M` to select unfinished plans from a previous manifest. Working-copy manifests live in the output folder; copy-back manifests live under scratch.
 
 ## Scope & Roadmap
 
-**Included:**
-- Project inventory (`.prj` plans, linked geometry/flow files, Steady/Unsteady type, and existing `.p##.hdf` status: `No results`, `Outdated`, `Current`, `Incomplete` — internally `missing`, `stale`, `complete`, `incomplete`).
-- Dynamic parallel workers in isolated temporary worker slots for **self-contained models**, writing confirmed plan `.p##.hdf` outputs into a separate fresh (missing or empty) working-copy output folder rather than editing the source folder in place.
-- Preflight safety checks that reject non-empty destinations, overlapping source/scratch/destination paths, symlinks or NTFS junctions, and external or absolute model file references.
-- Configurable **Workers**, requested **Cores per plan**, and **Output folder** with live CPU/RAM budget; **More options** for scratch path (`%LOCALAPPDATA%\RasParallelRunner\scratch` default), RAM estimate, failed-worker retention, and geometry preprocessor overrides; and **Advanced settings** for QA thresholds, per-plan timeout (**Max runtime / plan**), **CPU affinity** (**Disable OMP Affinity** default, or **HEC-RAS Default Affinity**), and optional SHA-256 checksums.
-- Live progress/logs, graceful drain and immediate cancel, post-run `.p##.hdf` verification, **Skip plans with up-to-date results** (Smart Skip), `run_manifest.json`, retry of failed/incomplete plans, and CSV/Markdown report export.
-
-**Out of scope for this release (future roadmap):** in-place writes to the source folder, worker `.dss` output consolidation, shared geometry preprocessing deduplication, explicit CPU core pinning / affinity masks, and remote or distributed execution. See [`ras-runner-plan.md`](ras-runner-plan.md) for the separate technical architecture and multi-phase roadmap.
+- **Local batches:** Drag plans into FIFO order or prioritize long or short runs. Worker slots isolate writable inputs, reuse static geospatial junctions, and can share verified geometry preprocessing for compatible unsteady plans.
+- **Run controls:** Live CPU and RAM budget, optional disjoint physical-core affinity, timeout, failed-worker retention, QA thresholds and SHA-256 reporting.
+- **Batch tools:** Open the top-right menu for a [multi-project queue, core-count benchmarks and seeded parameter sweeps](docs/experiments.md). These use distinct working copies.
+- **Remote adapters:** Select a [Docker, Slurm or Windows PsExec profile](docs/remote.md) under **More options**. These optional backends require separately configured infrastructure and return the final HDF for local QA.
 
 ## Release Validation
+
+The following real-solver results are for **0.1.0**. The candidate requires a new [Windows acceptance run](docs/windows-validation.md), packaged smoke test and live backend checks.
 
 - **Validated environment:** Windows x64 with **HEC-RAS 7.0**.
 - **Release testing:** **7 unsteady plans** completed and verified current on official HEC-RAS sample models — `JunctionHydraulics` (`p01`–`p04`) and `Muncie` (`p01`, `p03`, `p04`) — at **2 workers × 2 requested cores/plan**, with **no compute errors** (as expected for 1D unsteady plans, HEC-RAS may use fewer than the requested cores — e.g., reporting `1` core when `2` are requested).
@@ -86,8 +86,8 @@ HEC-RAS can exit with code `0` even when a simulation diverges or fails to finis
 - **Cancelled / Skipped:** Stopped by user request, or skipped when **Skip plans with up-to-date results** (Smart Skip) verifies a selected plan's existing source `.p##.hdf` is `Current`; Smart Skip references the verified source HDF in results and `run_manifest.json` rather than copying it into the output folder.
 
 **Limits:**
-- **Self-contained projects & path rejection:** Preflight rejects symlinks/NTFS junctions (in source, scratch, or destination) and external or absolute file references outside the source project folder.
-- **Confirmed outputs & no DSS consolidation:** Confirmed consolidated outputs are verified plan `.p##.hdf` files (alongside `run_manifest.json` and any exported CSV/Markdown reports). Workers execute against private `.dss` copies, and worker `.dss` outputs are **not** consolidated back into the output folder.
+- **Input isolation:** Preflight rejects unsupported external references, absolute model paths, symlinks and existing NTFS junctions. The opt-in importer supports selected DSS and GIS inputs, not arbitrary directories.
+- **DSS handling:** Local workers use private `.dss` copies. Declared unique plan exports can be published directly; shared, protected or ambiguous exports go into `_dss_outputs/p##/`. No DSS records are merged.
 - **Automated QA is screening only:** QA is not an engineering sign-off and does not validate calibration, boundary conditions, geometry/mesh quality, local instabilities, or regulatory compliance. Unsteady metrics (volume error, max WSEL error) may appear as `--` for steady plans or depending on HEC-RAS version/HDF output structure. Always review results and full logs in HEC-RAS and RASMapper.
 
 ## Troubleshooting

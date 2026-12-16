@@ -204,6 +204,10 @@ class AdvancedSettingsDialog(QDialog):
             "HEC-RAS Default Affinity",
             AffinityMode.HECRAS_DEFAULT,
         )
+        self.affinity_combo.addItem(
+            "Disjoint physical cores (prefer P-cores)",
+            AffinityMode.DISJOINT_PINNED,
+        )
         self.affinity_combo.setAccessibleName("CPU affinity mode")
         self.affinity_combo.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
