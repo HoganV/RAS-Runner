@@ -400,3 +400,394 @@ def test_poll_bco_file_bounded_max_bytes_partial_tail_and_final_flush(tmp_path: 
 
     with pytest.raises(ValueError, match="max_bytes"):
         parser_all.poll_bco_file(bco_file, max_bytes=0)
+
+
+def test_bco_header_metadata_timestamps_do_not_jump_to_99() -> None:
+    window = SimulationWindow(
+        start=datetime(1900, 1, 2, 0, 0),
+        end=datetime(1900, 1, 3, 0, 0),
+    )
+    parser = ProgressParser(
+        is_steady=False,
+        sim_window=window,
+        initial_stage="Running HEC-RAS",
+    )
+
+    snap = parser.feed_lines(
+        [
+            "HEC-RAS - River Analysis System",
+            "Plan Name:     Unsteady Run with 2D 50ft Grid",
+            "Starting Time:   01Jan1900 2400",
+            "Ending Time:     02Jan1900 2400",
+            "Start Time: 02JAN1900 00:00:00",
+            "End Date: 03JAN1900 00:00:00",
+            "Simulation Window: 02JAN1900 12:00:00",
+            "Run Date: 02JAN1900 18:00:00",
+        ]
+    )
+
+    assert snap.stage == "Running HEC-RAS"
+    assert snap.sim_time == ""
+    assert snap.percent == pytest.approx(0.0)
+    assert snap.eta_seconds is None
+
+
+def test_hecras7_computed_stages_rows_progress_warmup_and_flood_filtering(
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock(start=10.0)
+    plan_file = tmp_path / "Junction.p01"
+    plan_file.write_text(
+        "Simulation Date=03SEP1998,0000,05SEP1998,2400\n",
+        encoding="utf-8",
+    )
+    bco_file = tmp_path / "Junction.bco01"
+
+    warmup_line = (
+        "COMPUTED STAGES AND DISCHARGES AT T =     -1.5833 HOURS -  9/ 2/1998 AT TIME   0:00:00"
+    )
+    t0_line = (
+        "COMPUTED STAGES AND DISCHARGES AT T =      0.0000 HOURS -  9/ 2/1998 AT TIME  24:00:00"
+    )
+    mid_line = (
+        "COMPUTED STAGES AND DISCHARGES AT T =     36.0000 HOURS -  9/ 4/1998 AT TIME  12:00:00"
+    )
+    end_line = (
+        "COMPUTED STAGES AND DISCHARGES AT T =     71.9167 HOURS -  9/ 5/1998 AT TIME  23:55:00"
+    )
+    muncie_line = (
+        "COMPUTED STAGES AND DISCHARGES AT T =     23.9972 HOURS -  1/ 2/1900 AT TIME  23:59:50"
+    )
+
+    # Frequent COMPUTED STAGES rows must not flood IPC or user log streams.
+    for row in (warmup_line, t0_line, mid_line, end_line, muncie_line):
+        assert is_relevant_bco_line(row) is False
+        assert is_notable_bco_line(row) is False
+
+    parser = ProgressParser(
+        is_steady=False,
+        plan_file=plan_file,
+        clock=clock,
+        initial_stage="Running HEC-RAS",
+    )
+
+    # Header + negative warmup hours keep progress at 0%.
+    snap = parser.feed_lines(
+        [
+            "Starting Time:   02Sep1998 2400",
+            "Ending Time:     05Sep1998 2400",
+            "Starting Unsteady Flow Computations",
+            warmup_line,
+        ]
+    )
+    assert snap.stage == "Unsteady Flow Simulation"
+    assert snap.sim_time == ""
+    assert snap.percent == pytest.approx(0.0)
+    assert snap.eta_seconds is None
+
+    # T = 0 (24:00:00 on 9/2/1998 == 03SEP1998 00:00:00) establishes sim_time cleanly.
+    snap = parser.feed_line(t0_line)
+    assert snap.sim_time == "02SEP1998 24:00:00"
+    assert snap.percent == pytest.approx(0.0)
+
+    # 36h / 72h == 50% with positive ETA after clock advances.
+    clock.advance(20.0)
+    snap = parser.feed_line(mid_line)
+    assert snap.sim_time == "04SEP1998 12:00:00"
+    assert snap.percent == pytest.approx(50.0)
+    assert snap.eta_seconds == pytest.approx(20.0)
+
+    # 71.9167h / 72h == 99.88% -> clamped at 99% pre-verify.
+    clock.advance(20.0)
+    snap = parser.feed_line(end_line)
+    assert snap.sim_time == "05SEP1998 23:55:00"
+    assert snap.percent == pytest.approx(99.0)
+
+    # Direct `.bco##` polling with notable_only=True extracts progress even though
+    # is_relevant_bco_line / is_notable_bco_line filter COMPUTED STAGES rows.
+    bco_file.write_text(
+        "\n".join(
+            [
+                "Starting Time:   02Sep1998 2400",
+                "Ending Time:     05Sep1998 2400",
+                "Starting Unsteady Flow Computations",
+                warmup_line,
+                t0_line,
+                mid_line,
+                end_line,
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    poll_parser = ProgressParser(
+        is_steady=False,
+        plan_file=plan_file,
+        clock=clock,
+        initial_stage="Running HEC-RAS",
+    )
+    notable_lines, poll_snap = poll_parser.poll_bco_file(
+        bco_file,
+        max_bytes=4096,
+        notable_only=True,
+    )
+    assert poll_snap.stage == "Unsteady Flow Simulation"
+    assert poll_snap.sim_time == "05SEP1998 23:55:00"
+    assert poll_snap.percent == pytest.approx(99.0)
+    assert all("COMPUTED STAGES" not in ln for ln in notable_lines)
+
+    # Also verify single-digit M/D/1900 format from Muncie `.bco03`.
+    muncie_parser = ProgressParser(
+        is_steady=False,
+        sim_window=SimulationWindow(
+            start=datetime(1900, 1, 2, 0, 0),
+            end=datetime(1900, 1, 3, 0, 0),
+        ),
+        initial_stage="Running HEC-RAS",
+    )
+    muncie_snap = muncie_parser.feed_line(muncie_line)
+    assert muncie_snap.stage == "Unsteady Flow Simulation"
+    assert muncie_snap.sim_time == "02JAN1900 23:59:50"
+    assert muncie_snap.percent == pytest.approx(99.0)
+
+    # First valid computed step directly after Geometry Preprocessor (without header)
+    # must transition to Unsteady Flow Simulation and reset geometry percentage,
+    # while negative warmup or corrupt rows stay in Geometry Preprocessor.
+    geom_fallback_parser = ProgressParser(
+        is_steady=False,
+        plan_file=plan_file,
+        clock=clock,
+        initial_stage="Running HEC-RAS",
+    )
+    geom_fallback_parser.feed_lines(
+        [
+            "Geometry Preprocessor 90%",
+            warmup_line,
+            "COMPUTED STAGES AND DISCHARGES AT T = 12.0000 HOURS - 99/99/1998 AT TIME 12:00:00",
+        ]
+    )
+    assert geom_fallback_parser.snapshot.stage == "Geometry Preprocessor"
+    assert geom_fallback_parser.snapshot.percent == pytest.approx(90.0)
+    fallback_snap = geom_fallback_parser.feed_line(mid_line)
+    assert fallback_snap.stage == "Unsteady Flow Simulation"
+    assert fallback_snap.sim_time == "04SEP1998 12:00:00"
+    assert fallback_snap.percent == pytest.approx(50.0)
+
+
+def test_windows_2d_native_status_line_prefers_in_window_timestamp_else_explicit_percent() -> None:
+    native_line = "Unsteady Flow Simulation 11FEB2099 02:57:00 90.4%"
+    assert is_relevant_bco_line(native_line) is True
+
+    # 1. Timestamp in window: timestamp-derived percent (2h57m / 6h = 49.17%) wins over 90.4%.
+    in_window_parser = ProgressParser(
+        is_steady=False,
+        sim_window=SimulationWindow(
+            start=datetime(2099, 2, 11, 0, 0),
+            end=datetime(2099, 2, 11, 6, 0),
+        ),
+        initial_stage="Running HEC-RAS",
+    )
+    snap_in = in_window_parser.feed_line(native_line)
+    assert snap_in.stage == "Unsteady Flow Simulation"
+    assert snap_in.sim_time == "11FEB2099 02:57:00"
+    assert snap_in.percent == pytest.approx((177.0 / 360.0) * 100.0, abs=0.05)
+
+    # 2. Timestamp out of window and no prior in-window timestamp: fall back to explicit %.
+    out_window_parser = ProgressParser(
+        is_steady=False,
+        sim_window=SimulationWindow(
+            start=datetime(1900, 1, 2, 0, 0),
+            end=datetime(1900, 1, 3, 0, 0),
+        ),
+        initial_stage="Running HEC-RAS",
+    )
+    # Invalid negative, >100%, and metric percentages remain rejected.
+    out_window_parser.feed_lines(
+        [
+            "Unsteady Flow Simulation 11FEB2099 02:57:00 -5.0%",
+            "Unsteady Flow Simulation 11FEB2099 02:57:00 125.0%",
+            "Volume accounting error 90.4%",
+        ]
+    )
+    assert out_window_parser.snapshot.percent == pytest.approx(0.0)
+
+    snap_out = out_window_parser.feed_line(native_line)
+    assert snap_out.stage == "Unsteady Flow Simulation"
+    assert snap_out.sim_time == ""
+    assert snap_out.percent == pytest.approx(90.4)
+
+    # Explicit 100.0% remains capped at 99.0% pre-verify.
+    snap_cap = out_window_parser.feed_line("Unsteady Flow Simulation 11FEB2099 03:16:00 100.0%")
+    assert snap_cap.percent == pytest.approx(99.0)
+
+    # 3. No simulation window: records both sim_time and explicit %.
+    no_window_parser = ProgressParser(
+        is_steady=False,
+        sim_window=None,
+        initial_stage="Running HEC-RAS",
+    )
+    snap_none = no_window_parser.feed_line(native_line)
+    assert snap_none.stage == "Unsteady Flow Simulation"
+    assert snap_none.sim_time == "11FEB2099 02:57:00"
+    assert snap_none.percent == pytest.approx(90.4)
+
+    # 4. Once an in-window timestamp establishes progress, an out-of-window explicit %
+    # must not override it.
+    mixed_parser = ProgressParser(
+        is_steady=False,
+        sim_window=SimulationWindow(
+            start=datetime(1900, 1, 2, 0, 0),
+            end=datetime(1900, 1, 3, 0, 0),
+        ),
+        initial_stage="Running HEC-RAS",
+    )
+    mixed_parser.feed_line("02JAN1900 12:00:00")
+    assert mixed_parser.snapshot.percent == pytest.approx(50.0)
+    snap_mixed = mixed_parser.feed_line(native_line)
+    assert snap_mixed.sim_time == "02JAN1900 12:00:00"
+    assert snap_mixed.percent == pytest.approx(50.0)
+
+
+def test_running_hecras_stage_monotonicity_and_no_sim_time_backslide() -> None:
+    window = SimulationWindow(
+        start=datetime(2024, 1, 1, 0, 0),
+        end=datetime(2024, 1, 2, 0, 0),
+    )
+    parser = ProgressParser(
+        is_steady=False,
+        sim_window=window,
+        initial_stage="Running HEC-RAS",
+    )
+
+    # Generic initial stage "Running HEC-RAS" promotes to Unsteady Flow Simulation on timestamp.
+    snap = parser.feed_line("01JAN2024 12:00:00")
+    assert snap.stage == "Unsteady Flow Simulation"
+    assert snap.sim_time == "01JAN2024 12:00:00"
+    assert snap.percent == pytest.approx(50.0)
+
+    # Out-of-order older timestamp must not backslide sim_time or percent.
+    snap = parser.feed_line("01JAN2024 06:00:00")
+    assert snap.sim_time == "01JAN2024 12:00:00"
+    assert snap.percent == pytest.approx(50.0)
+
+    # Out-of-order earlier stage line (Geometry Preprocessor) must not backslide stage or percent.
+    snap = parser.feed_line("Geometry Preprocessor 80%")
+    assert snap.stage == "Unsteady Flow Simulation"
+    assert snap.percent == pytest.approx(50.0)
+
+    # Advance to Post-Processor -> Verifying -> must never regress on late BCO or set_stage calls.
+    snap = parser.feed_line("Starting Post-Processor")
+    assert snap.stage == "Post-Processor"
+
+    snap = parser.feed_line("Unsteady Flow Simulation 01JAN2024 18:00:00 75.0%")
+    assert snap.stage == "Post-Processor"
+    assert snap.sim_time == "01JAN2024 12:00:00"
+    assert snap.percent == pytest.approx(50.0)
+
+    snap = parser.set_stage("Verifying")
+    assert snap.stage == "Verifying"
+
+    for stale_stage in (
+        "Preparing",
+        "Starting HEC-RAS",
+        "Running HEC-RAS",
+        "Geometry Preprocessor",
+        "Unsteady Flow Simulation",
+        "Post-Processor",
+        "Floodplain Mapping",
+    ):
+        assert parser.set_stage(stale_stage).stage == "Verifying"
+
+    snap = parser.feed_lines(
+        [
+            "Starting Geometry Preprocessor",
+            "Starting Unsteady Flow Computations",
+            "Starting Post-Processor",
+            "Starting Floodplain Mapping",
+        ]
+    )
+    assert snap.stage == "Verifying"
+
+    # Steady plans remain indeterminate even when fed HEC-RAS 7 / Windows 2D lines.
+    steady_parser = ProgressParser(is_steady=True, initial_stage="Running HEC-RAS")
+    steady_snap = steady_parser.feed_lines(
+        [
+            "Unsteady Flow Simulation 11FEB2099 02:57:00 90.4%",
+            "COMPUTED STAGES AND DISCHARGES AT T = 23.9972 HOURS - 1/ 2/1900 AT TIME 23:59:50",
+        ]
+    )
+    assert steady_snap.percent is None
+    assert steady_snap.eta_seconds is None
+
+
+def test_poll_bco_file_handles_windows_zero_byte_stat_size_bounded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan_file = tmp_path / "Active.p01"
+    plan_file.write_text(
+        "Simulation Date=01JAN1900,2400,02JAN1900,2400\n",
+        encoding="utf-8",
+    )
+    bco_file = tmp_path / "Active.bco01"
+    empty_bco = tmp_path / "Empty.bco01"
+    empty_bco.write_bytes(b"")
+
+    lines_content = [
+        "Starting Time:   01Jan1900 2400",
+        "Ending Time:     02Jan1900 2400",
+        "Starting Unsteady Flow Computations",
+        *[f"  {i:4d}  100.25  200.50  0.0001  -0.002" for i in range(40)],
+        "COMPUTED STAGES AND DISCHARGES AT T =     12.0000 HOURS -  1/ 2/1900 AT TIME  12:00:00",
+        "COMPUTED STAGES AND DISCHARGES AT T =     23.9972 HOURS -  1/ 2/1900 AT TIME  23:59:50",
+    ]
+    bco_file.write_text("\n".join(lines_content) + "\n", encoding="utf-8")
+
+    # Simulate Windows NTFS reporting st_size == 0 while the file is actively written.
+    real_stat = Path.stat
+
+    class _ZeroSizeStat:
+        def __init__(self, wrapped: object) -> None:
+            self._wrapped = wrapped
+            self.st_size = 0
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._wrapped, name)
+
+    def _fake_stat(self: Path, *args: object, **kwargs: object) -> object:
+        res = real_stat(self, *args, **kwargs)
+        if self == bco_file:
+            return _ZeroSizeStat(res)
+        return res
+
+    monkeypatch.setattr(Path, "stat", _fake_stat)
+    assert bco_file.stat().st_size == 0
+
+    parser = ProgressParser(
+        is_steady=False,
+        plan_file=plan_file,
+        initial_stage="Running HEC-RAS",
+    )
+    assert parser.has_unread_bco_bytes(bco_file) is True
+
+    ticks = 0
+    while parser.has_unread_bco_bytes(bco_file):
+        prev_offset = parser.bco_offset
+        _, snap = parser.poll_bco_file(bco_file, max_bytes=256, notable_only=True)
+        delta = parser.bco_offset - prev_offset
+        assert 0 < delta <= 256
+        ticks += 1
+
+    assert ticks > 3
+    assert parser.has_unread_bco_bytes(bco_file) is False
+    assert snap.stage == "Unsteady Flow Simulation"
+    assert snap.sim_time == "02JAN1900 23:59:50"
+    assert snap.percent == pytest.approx(99.0)
+
+    # Truly empty 0-byte file reports no unread bytes and polls cleanly.
+    empty_parser = ProgressParser(is_steady=False, plan_file=plan_file)
+    assert empty_parser.has_unread_bco_bytes(empty_bco) is False
+    empty_lines, empty_snap = empty_parser.poll_bco_file(empty_bco, max_bytes=256)
+    assert empty_lines == []
+    assert empty_parser.bco_offset == 0
+    assert empty_snap.percent == pytest.approx(0.0)

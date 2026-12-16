@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import os
 import re
 import time
 from collections.abc import Callable, Iterable
@@ -34,6 +35,22 @@ _MONTHS: dict[str, int] = {
     "DEC": 12,
 }
 
+_MONTH_NAMES: tuple[str, ...] = (
+    "",
+    "JAN",
+    "FEB",
+    "MAR",
+    "APR",
+    "MAY",
+    "JUN",
+    "JUL",
+    "AUG",
+    "SEP",
+    "OCT",
+    "NOV",
+    "DEC",
+)
+
 # Matches HEC-RAS date + time such as:
 #   "15SEP2024 12:00:00", "1JAN2024 0600", "02JAN2024  24:00", "15Sep2024 12:30:15"
 _SIM_TIMESTAMP_RE = re.compile(
@@ -43,13 +60,26 @@ _SIM_TIMESTAMP_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Matches recurring HEC-RAS 7 `.bco##` timestep rows such as:
+#   "COMPUTED STAGES AND DISCHARGES AT T =     23.9972 HOURS -  1/ 2/1900 AT TIME  23:59:50"
+#   "COMPUTED STAGES AND DISCHARGES AT T =     71.9167 HOURS -  9/ 5/1998 AT TIME  23:55:00"
+# Negative hours (e.g. "T = -1.5833 HOURS") indicate warmup and are ignored.
+_COMPUTED_STAGES_TIMESTAMP_RE = re.compile(
+    r"\bCOMPUTED\s+STAGES\s+AND\s+DISCHARGES\s+AT\s+T\s*=\s*"
+    r"(?P<hours>[+-]?\d+(?:\.\d+)?)\s+HOURS\s*-\s*"
+    r"(?P<month>\d{1,2})\s*/\s*(?P<day>\d{1,2})\s*/\s*(?P<year>\d{4})\s+"
+    r"AT\s+TIME\s+"
+    r"(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?\b",
+    re.IGNORECASE,
+)
+
 _DATE_ONLY_RE = re.compile(
     r"^(?P<day>\d{1,2})(?P<mon>JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)"
     r"(?P<year>\d{4})$",
     re.IGNORECASE,
 )
 
-_EXPLICIT_PERCENT_RE = re.compile(r"(?<!\w)(?P<pct>\d{1,3}(?:\.\d+)?)\s*%")
+_EXPLICIT_PERCENT_RE = re.compile(r"(?<![\w.])(?P<pct>[+-]?\d{1,3}(?:\.\d+)?)\s*%")
 
 # Lines containing these markers carry wall-clock metadata, not simulation timestamps.
 _WALL_CLOCK_MARKERS = (
@@ -63,6 +93,44 @@ _WALL_CLOCK_MARKERS = (
     "created",
     "wall clock",
     "system time",
+)
+
+# Lines containing these markers state configured plan/window metadata (such as
+# `.bco##` header `Starting Time:` / `Ending Time:`), not live simulation progress.
+_SIM_METADATA_TIMESTAMP_MARKERS = (
+    "starting time",
+    "ending time",
+    "start time",
+    "end time",
+    "start date",
+    "end date",
+    "simulation date",
+    "simulation window",
+    "time window",
+    "computation window",
+)
+
+_NON_PROGRESS_TIMESTAMP_MARKERS = _WALL_CLOCK_MARKERS + _SIM_METADATA_TIMESTAMP_MARKERS
+
+# Pipeline stage order used to prevent stage backsliding when native status
+# callbacks and `.bco##` file polling arrive out of order.
+_STAGE_RANKS: dict[str, int] = {
+    "Preparing": 0,
+    "Starting HEC-RAS": 1,
+    "Running HEC-RAS": 2,
+    "Geometry Preprocessor": 3,
+    "Unsteady Flow Simulation": 4,
+    "Steady Flow Simulation": 4,
+    "Post-Processor": 5,
+    "Floodplain Mapping": 6,
+    "Verifying": 7,
+    "Completed": 8,
+    "Failed": 8,
+    "Cancelled": 8,
+}
+
+_GENERIC_INITIAL_STAGES: frozenset[str] = frozenset(
+    {"Preparing", "Starting HEC-RAS", "Running HEC-RAS"}
 )
 
 # Lines containing these markers report hydraulic/system metrics in %, not progress %.
@@ -258,6 +326,62 @@ def parse_plan_simulation_window(plan_file: Path) -> SimulationWindow | None:
 _WARNING_LINE_RE = re.compile(r"\bwarning\b\s*[:\-]?", re.IGNORECASE)
 
 
+def _parse_computed_stages_timestamp(line: str) -> tuple[datetime, str] | None:
+    """Parse HEC-RAS 7 ``COMPUTED STAGES AND DISCHARGES AT T = ...`` timestamp rows.
+
+    Returns ``(parsed_datetime, formatted_sim_time)`` for non-negative elapsed
+    hours (``T >= 0``), or ``None`` for negative warmup hours or malformed rows.
+    """
+    match = _COMPUTED_STAGES_TIMESTAMP_RE.search(line)
+    if not match:
+        return None
+
+    try:
+        elapsed_hours = float(match.group("hours"))
+    except ValueError:
+        return None
+    if elapsed_hours < 0.0:
+        return None
+
+    month = int(match.group("month"))
+    day = int(match.group("day"))
+    year = int(match.group("year"))
+    hour = int(match.group("hour"))
+    minute = int(match.group("minute"))
+    second = int(match.group("second")) if match.group("second") is not None else 0
+
+    if not (1 <= month <= 12):
+        return None
+
+    try:
+        base_date = datetime(year, month, day)
+    except ValueError:
+        return None
+
+    if hour == 24 and minute == 0 and second == 0:
+        parsed_dt = base_date + timedelta(days=1)
+    elif 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59:
+        parsed_dt = base_date.replace(hour=hour, minute=minute, second=second)
+    else:
+        return None
+
+    formatted = (
+        f"{day:02d}{_MONTH_NAMES[month]}{year:04d} {hour:02d}:{minute:02d}:{second:02d}"
+    )
+    return parsed_dt, formatted
+
+
+def _get_live_file_size(bco_path: Path) -> int:
+    """Return the live byte size of ``bco_path`` by probing an open handle.
+
+    On Windows NTFS, ``stat().st_size`` can stay ``0`` (or stale) for an
+    actively written ``.bco##`` file until a handle is opened and queried.
+    """
+    with bco_path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        return handle.tell()
+
+
 def _has_stage_candidate(lower: str) -> bool:
     return (
         "steady" in lower
@@ -397,6 +521,8 @@ class ProgressParser:
         self._stage: str = initial_stage
         self._percent: float | None = None if is_steady else 0.0
         self._sim_time: str = ""
+        self._sim_datetime: datetime | None = None
+        self._sim_time_in_window: bool = False
         self._eta_seconds: float | None = None
         self._complete_process_seen: bool = False
         self._error_detected: bool = False
@@ -418,6 +544,11 @@ class ProgressParser:
             if not bco_path.is_file():
                 return False
             file_size = bco_path.stat().st_size
+            if file_size > self._bco_offset:
+                return True
+            # On Windows, stat().st_size can report 0 (or a stale size <= offset)
+            # on an actively written `.bco##` file until a handle is opened.
+            file_size = _get_live_file_size(bco_path)
             return file_size > self._bco_offset or (0 < file_size < self._bco_offset)
         except OSError:
             return False
@@ -449,11 +580,17 @@ class ProgressParser:
                 return
             lower = stripped.lower()
 
-        # 1. Detect stage transitions.
+        # 1. Detect stage transitions (monotonic; never backslide on out-of-order lines).
+        stale_stage_line = False
         if _has_stage_candidate(lower):
             for pattern, stage_name in _STAGE_PATTERNS:
                 if pattern.search(stripped):
-                    self._transition_stage(stage_name)
+                    cur_rank = _STAGE_RANKS.get(self._stage)
+                    new_rank = _STAGE_RANKS.get(stage_name)
+                    if cur_rank is not None and new_rank is not None and new_rank < cur_rank:
+                        stale_stage_line = True
+                    else:
+                        self._transition_stage(stage_name)
                     break
 
         # 2. Detect completion signal.
@@ -470,9 +607,11 @@ class ProgressParser:
                 self._error_message = stripped
 
         # 4. Extract progress (unsteady only; steady stays indeterminate).
-        if not self.is_steady:
+        if not self.is_steady and not stale_stage_line:
             updated_pct: float | None = None
-            if _HAS_DIGIT_RE.search(stripped) is not None and _has_month_candidate(lower):
+            if _HAS_DIGIT_RE.search(stripped) is not None and (
+                _has_month_candidate(lower) or "computed stages" in lower
+            ):
                 updated_pct = self._extract_simulation_timestamp_progress(
                     stripped, lower=lower
                 )
@@ -558,37 +697,52 @@ class ProgressParser:
 
         try:
             if bco_path.is_file():
-                file_size = bco_path.stat().st_size
-                if file_size < self._bco_offset:
-                    # File was recreated or truncated by a new run.
-                    self._bco_offset = 0
-                    self._bco_pending = ""
-                    self._bco_decoder.reset()
+                # Open the handle directly instead of trusting Path.stat().st_size,
+                # which Windows NTFS can report as 0 (or stale) while HEC-RAS holds
+                # the `.bco##` file open for writing.
+                with bco_path.open("rb") as handle:
+                    handle.seek(0, os.SEEK_END)
+                    file_size = handle.tell()
+                    if file_size < self._bco_offset:
+                        # File was recreated or truncated by a new run.
+                        self._bco_offset = 0
+                        self._bco_pending = ""
+                        self._bco_decoder.reset()
 
-                if flush or file_size > self._bco_offset:
                     chunk_limit = (
                         min(_BCO_STREAM_CHUNK_BYTES, max_bytes)
                         if max_bytes is not None
                         else _BCO_STREAM_CHUNK_BYTES
                     )
-                    # Even a final flush stops at this snapshot's EOF if a
-                    # lingering writer keeps appending to the file.
-                    remaining = file_size - self._bco_offset
-                    if not flush and max_bytes is not None:
-                        remaining = min(remaining, max_bytes)
+
+                    if file_size > self._bco_offset:
+                        # Even a final flush stops at this snapshot's EOF if a
+                        # lingering writer keeps appending to the file.
+                        remaining = file_size - self._bco_offset
+                        if not flush and max_bytes is not None:
+                            remaining = min(remaining, max_bytes)
+                    elif file_size == 0:
+                        # Bounded probe in case an active writer still reports 0
+                        # bytes at EOF until read; never tear through unbounded GBs.
+                        remaining = (
+                            max_bytes
+                            if max_bytes is not None
+                            else DEFAULT_BCO_POLL_MAX_BYTES
+                        )
+                    else:
+                        remaining = 0
 
                     if remaining > 0:
-                        with bco_path.open("rb") as handle:
-                            handle.seek(self._bco_offset)
-                            while remaining > 0:
-                                raw = handle.read(min(chunk_limit, remaining))
-                                if not raw:
-                                    break
-                                self._bco_offset += len(raw)
-                                remaining -= len(raw)
-                                _consume_decoded_text(
-                                    self._bco_decoder.decode(raw, final=False)
-                                )
+                        handle.seek(self._bco_offset)
+                        while remaining > 0:
+                            raw = handle.read(min(chunk_limit, remaining))
+                            if not raw:
+                                break
+                            self._bco_offset += len(raw)
+                            remaining -= len(raw)
+                            _consume_decoded_text(
+                                self._bco_decoder.decode(raw, final=False)
+                            )
         except OSError:
             pass
 
@@ -605,6 +759,17 @@ class ProgressParser:
 
     def _transition_stage(self, new_stage: str) -> None:
         prev_stage = self._stage
+        if new_stage == prev_stage:
+            return
+
+        prev_rank = _STAGE_RANKS.get(prev_stage)
+        new_rank = _STAGE_RANKS.get(new_stage)
+        if prev_rank is not None:
+            if new_rank is not None and new_rank <= prev_rank:
+                return
+            if new_rank is None and prev_rank >= _STAGE_RANKS["Verifying"]:
+                return
+
         self._stage = new_stage
 
         if new_stage == "Unsteady Flow Simulation" and prev_stage != new_stage:
@@ -615,40 +780,70 @@ class ProgressParser:
                 # progression starts cleanly from 0%.
                 self._percent = 0.0
                 self._sim_time = ""
+                self._sim_datetime = None
+                self._sim_time_in_window = False
 
     def _extract_simulation_timestamp_progress(
         self, line: str, *, lower: str | None = None
     ) -> float | None:
         low = line.lower() if lower is None else lower
-        if any(marker in low for marker in _WALL_CLOCK_MARKERS):
+        if any(marker in low for marker in _NON_PROGRESS_TIMESTAMP_MARKERS):
             return None
 
-        match = _SIM_TIMESTAMP_RE.search(line)
-        if not match:
-            return None
+        parsed_dt: datetime | None = None
+        formatted_sim_time = ""
+        is_computed_step = False
 
-        date_str = f"{match.group('day')}{match.group('mon')}{match.group('year')}"
-        time_str = match.group("time")
-        parsed_dt = parse_hecras_datetime(date_str, time_str)
+        if "computed stages" in low:
+            parsed_computed = _parse_computed_stages_timestamp(line)
+            if parsed_computed is not None:
+                parsed_dt, formatted_sim_time = parsed_computed
+                is_computed_step = True
+
+        if parsed_dt is None and _has_month_candidate(low):
+            match = _SIM_TIMESTAMP_RE.search(line)
+            if match:
+                date_str = f"{match.group('day')}{match.group('mon')}{match.group('year')}"
+                time_str = match.group("time")
+                parsed_dt = parse_hecras_datetime(date_str, time_str)
+                if parsed_dt is not None:
+                    formatted_sim_time = f"{date_str.upper()} {time_str}"
+
         if parsed_dt is None:
             return None
 
         if self.sim_window is None or self.sim_window.total_seconds <= 0:
-            # Record formatted sim time even if `.p##` window wasn't available.
-            self._sim_time = f"{date_str.upper()} {time_str}"
+            if is_computed_step and (
+                self._stage in _GENERIC_INITIAL_STAGES
+                or self._stage == "Geometry Preprocessor"
+            ):
+                self._transition_stage("Unsteady Flow Simulation")
+            # Record formatted sim time even if `.p##` window wasn't available,
+            # without backsliding on out-of-order lines.
+            if self._sim_datetime is None or parsed_dt >= self._sim_datetime:
+                self._sim_datetime = parsed_dt
+                self._sim_time = formatted_sim_time
             return None
 
-        # Guard against stray wall-clock timestamps that fall outside the plan's
-        # simulation window (allow 1-second tolerance at boundaries).
+        # Guard against stray wall-clock or mismatched timestamps that fall outside
+        # the plan's simulation window (allow 1-second tolerance at boundaries).
         if parsed_dt < self.sim_window.start - timedelta(seconds=1):
             return None
         if parsed_dt > self.sim_window.end + timedelta(seconds=1):
             return None
 
-        if self._stage in ("Preparing", "Starting HEC-RAS"):
+        if self._stage in _GENERIC_INITIAL_STAGES or (
+            is_computed_step and self._stage == "Geometry Preprocessor"
+        ):
             self._transition_stage("Unsteady Flow Simulation")
 
-        self._sim_time = f"{date_str.upper()} {time_str}"
+        # Prevent sim_time backsliding on out-of-order native/BCO interleaving.
+        if self._sim_datetime is not None and parsed_dt < self._sim_datetime:
+            return None
+
+        self._sim_datetime = parsed_dt
+        self._sim_time = formatted_sim_time
+        self._sim_time_in_window = True
         elapsed_sim = (parsed_dt - self.sim_window.start).total_seconds()
         raw_pct = (elapsed_sim / self.sim_window.total_seconds) * 100.0
         return max(0.0, min(99.0, raw_pct))
@@ -672,12 +867,12 @@ class ProgressParser:
         if not (0.0 <= value <= 100.0):
             return None
 
-        # When a simulation window is active during Unsteady Flow Simulation,
-        # prefer timestamp-derived progress unless no timestamp has been seen yet.
+        # When an in-window simulation timestamp has already established unsteady
+        # progress, prefer timestamp-derived progress over explicit percentages.
         if (
             self._stage == "Unsteady Flow Simulation"
             and self.sim_window is not None
-            and self._sim_time
+            and self._sim_time_in_window
         ):
             return None
 
