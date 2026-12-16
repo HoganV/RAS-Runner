@@ -681,7 +681,7 @@ def test_batch_config_generation_and_background_thread_worker_events(
         assert win.batch_progress_bar.format() == "3 / 3 done (1 failed)"
         assert win.export_csv_btn.isEnabled()
         assert win.export_md_btn.isEnabled()
-        assert "2 slot(s) ready" in win.worker_strip.summary_label.text()
+        assert "2 slots ready" in win.worker_strip.summary_label.text()
     finally:
         allow_finish.set()
         win.close()

@@ -289,7 +289,7 @@ class WorkerStrip(QWidget):
         )
         header.addWidget(self.heading_label)
 
-        self.summary_label = QLabel("2 slot(s) ready", self)
+        self.summary_label = QLabel("2 slots ready", self)
         self.summary_label.setObjectName("small")
         self.summary_label.setStyleSheet(f"color: {TOKENS.muted}; font-size: 12px;")
         self.summary_label.setToolTip("Click any worker tile to filter the run log.")
@@ -392,7 +392,8 @@ class WorkerStrip(QWidget):
     def _update_summary(self) -> None:
         total = len(self._cards)
         active = sum(1 for card in self._cards.values() if card._plan_number is not None)
-        base = f"{total} slot(s) ready" if active == 0 else f"{active} / {total} active"
+        slot_word = "slot" if total == 1 else "slots"
+        base = f"{total} {slot_word} ready" if active == 0 else f"{active} / {total} active"
         if self._selected_worker is not None:
             self.summary_label.setText(f"{base} · Filtering W{self._selected_worker}")
         else:

@@ -116,7 +116,8 @@ def _human_summary_text(
                 f"exceeded {max_wsel_warn:.3g} {unit}"
             )
         if qa.warning_count > 0:
-            reasons.append(f"{qa.warning_count} compute warning(s)")
+            warning_word = "warning" if qa.warning_count == 1 else "warnings"
+            reasons.append(f"{qa.warning_count} compute {warning_word}")
         if explicit:
             return explicit
         if reasons:
@@ -451,8 +452,9 @@ class PlanQaDialog(QDialog):
         msg_header.addWidget(msg_label)
 
         line_count = len(qa.compute_messages_tail)
+        line_word = "line" if line_count == 1 else "lines"
         count_hint = QLabel(
-            f"{line_count} line(s)" if line_count else "No messages recorded",
+            f"{line_count} {line_word}" if line_count else "No messages recorded",
             self,
         )
         count_hint.setObjectName("small")

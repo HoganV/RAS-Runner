@@ -300,7 +300,7 @@ def test_worker_strip_events_and_card_selection_toggle(qapp) -> None:
 
         strip.set_worker_count(3)
         assert strip.worker_ids() == [1, 2, 3]
-        assert "3 slot(s) ready" in strip.summary_label.text()
+        assert "3 slots ready" in strip.summary_label.text()
         assert strip._cards[1].elapsed_label.text() == "--:--"
 
         strip.apply_worker_event(
