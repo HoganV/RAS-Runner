@@ -231,6 +231,8 @@ _PATH_KEY_MARKERS: tuple[str, ...] = (
     "ic ",
 )
 
+_OBSERVED_SERIES_KEY = "observed time series"
+
 # Inert legacy HEC-GeoRAS provenance metadata keys allowed (with warning) ONLY in .g## files.
 # These are never read or written by headless HEC-RAS preprocessors or solvers.
 _INERT_GEOM_METADATA_KEYS: frozenset[str] = frozenset(
@@ -415,7 +417,12 @@ def _record_writable_dir(
     if not ref or ref.lower().startswith(("http://", "https://")):
         return
     is_output = "output" in key or "export" in key or key == "resultsfolder"
-    if not (is_output or "dss" in key or ref.casefold().endswith(".dss")):
+    if not (
+        is_output
+        or key == _OBSERVED_SERIES_KEY
+        or "dss" in key
+        or ref.casefold().endswith(".dss")
+    ):
         return
     relative = path.parent.relative_to(project_root).joinpath(*PureWindowsPath(ref).parts)
     parts = Path(os.path.normpath(relative)).parts
@@ -533,8 +540,39 @@ def _scan_key_value_model_file(
         if not key_cf:
             continue
 
-        # Parse HEC-RAS meteorological BC entries: "Met BC=<Category>|<SubKey>=<Value>"
-        if key_cf == "met bc" and "|" in value and "=" in value:
+        if key_cf == _OBSERVED_SERIES_KEY and "|" in value:
+            # The category and wrapper describe the series; only the field names a file.
+            category, _, field = value.partition("|")
+            sub_key, separator, sub_val = field.partition("=")
+            if (
+                not separator
+                or not category.strip()
+                or "=" in category
+                or not sub_key.strip()
+                or "|" in sub_key
+            ):
+                raise WorkspaceSafetyError(
+                    f"Malformed observed time series in {path.name}:{line_no} "
+                    f"({display_key}): {value.strip()!r}"
+                )
+            display_key = f"{display_key}={category.strip()}|{sub_key.strip()}"
+            field_key = " ".join(sub_key.casefold().split())
+            if "file" not in field_key and any(
+                marker in field_key for marker in _NON_PATH_KEY_MARKERS
+            ):
+                continue
+            if not any(marker in field_key for marker in _PATH_KEY_MARKERS):
+                continue
+            # Keep the wrapper key so observed files are always classified as inputs.
+            value = sub_val
+            filename = value.strip().strip("\"'").strip()
+            if filename.casefold().startswith(("http://", "https://")):
+                raise WorkspaceSafetyError(
+                    f"Unsafe path reference in {path.name}:{line_no} ({display_key}): "
+                    f"observed series requires a local file, got {filename!r}"
+                )
+        # Meteorological BC keys retain their category for external input matching.
+        elif key_cf == "met bc" and "|" in value and "=" in value:
             sub_key, sub_val = value.split("=", 1)
             display_key = f"{display_key}={sub_key.strip()}"
             key_cf = " ".join(sub_key.strip().casefold().split())
