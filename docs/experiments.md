@@ -6,6 +6,10 @@ select plans, and choose your local HEC-RAS version, **Working Copy** output, an
 batch settings before opening a tool. Each dialog manages its own settings and
 output folder.
 
+In each tool, use **Setup** to edit settings. **Start** opens **Progress and
+results** automatically, where you can follow the run and review the results.
+When the run ends, return to **Setup** to change settings for the next run.
+
 ## Multi-project batch queue
 
 The first row contains the current project and selected plans. **Add projects…**

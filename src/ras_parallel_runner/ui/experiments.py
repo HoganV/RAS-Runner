@@ -13,8 +13,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
-    QFormLayout,
-    QGroupBox,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -100,32 +100,41 @@ class ExperimentsDialog(QDialog):
         self._cancel_requested = False
         self.setWindowTitle(_TITLES[mode])
         self.setModal(True)
-        self.resize(940, 730)
 
         layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+        self.editor_group = QWidget()
+        self.tabs.addTab(self.editor_group, "Setup")
+        editor_layout = QVBoxLayout(self.editor_group)
+        editor_layout.setContentsMargins(0, 8, 0, 0)
+
         explanation = QLabel(
             _DESCRIPTIONS[mode]
             + " Each batch writes to its own working copy. Red CPU/RAM budgets block runs."
         )
         explanation.setWordWrap(True)
-        layout.addWidget(explanation)
+        editor_layout.addWidget(explanation)
         if mode != "queue":
             context = QLabel(
                 f"{config.project_prj.name}  |  Plans: {', '.join(config.selected_plans)}"
             )
             context.setTextFormat(Qt.TextFormat.PlainText)
             context.setWordWrap(True)
-            layout.addWidget(context)
+            editor_layout.addWidget(context)
 
-        self.editor_group = QGroupBox("Setup")
-        layout.addWidget(self.editor_group, 1)
-        editor_layout = QVBoxLayout(self.editor_group)
         if mode == "queue":
             self._setup_queue(editor_layout)
         elif mode == "benchmark":
             self._setup_benchmark(editor_layout)
         else:
             self._setup_sweep(editor_layout)
+        self.editor.setAccessibleName(f"{_TITLES[mode]} setup")
+        # The theme's form-field padding is too tall for an inline table editor.
+        self.editor.setStyleSheet(
+            "QTableWidget::item { padding: 0 6px; }"
+            "QLineEdit { min-height: 0; padding: 0 5px; }"
+        )
         self.output = QLineEdit(
             str(
                 config.dest_folder
@@ -141,25 +150,33 @@ class ExperimentsDialog(QDialog):
         output_row.addWidget(self._button("Browse…", self._choose_output))
         editor_layout.addLayout(output_row)
 
-        outcome = QGroupBox("Progress and results")
-        layout.addWidget(outcome, 1)
-        outcome_layout = QVBoxLayout(outcome)
-        self.status = QLabel("Ready.")
-        self.status.setTextFormat(Qt.TextFormat.PlainText)
-        self.status.setWordWrap(True)
-        outcome_layout.addWidget(self.status)
+        self.outcome = QWidget()
+        self.tabs.addTab(self.outcome, "Progress and results")
+        self.tabs.setTabEnabled(self.tabs.indexOf(self.outcome), False)
+        outcome_layout = QVBoxLayout(self.outcome)
+        outcome_layout.setContentsMargins(0, 0, 0, 0)
+        progress_row = QHBoxLayout()
         self.progress_bar = QProgressBar()
+        self.progress_bar.setAccessibleName("Experiment progress")
+        self.progress_bar.setTextVisible(False)
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
-        outcome_layout.addWidget(self.progress_bar)
+        progress_row.addWidget(self.progress_bar, 1)
+        self.progress_label = QLabel(self.outcome)
+        self.progress_label.ensurePolished()
+        self.progress_label.setMinimumHeight(self.progress_label.fontMetrics().height())
+        progress_row.addWidget(self.progress_label)
+        outcome_layout.addLayout(progress_row)
         self.summary = QLabel()
         self.summary.setTextFormat(Qt.TextFormat.PlainText)
         self.summary.setWordWrap(True)
+        self.summary.hide()
         outcome_layout.addWidget(self.summary)
         headers = ["Trial", "Result", "Verified plans", "Wall time", "Units"]
         if mode == "benchmark":
             headers.append("Speedup")
         self.results = self._table(headers)
+        self.results.setAccessibleName("Trial results")
         self.results.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.results.itemSelectionChanged.connect(self._show_details)
         self.results.cellDoubleClicked.connect(self._open_trial)
@@ -170,6 +187,10 @@ class ExperimentsDialog(QDialog):
         self.details.setPlaceholderText("Select a completed trial to see details.")
         outcome_layout.addWidget(self.details, 1)
 
+        self.status = QLabel("Ready.")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
         actions = QHBoxLayout()
         layout.addLayout(actions)
         self.open_output_button = self._button("Open output folder", self._open_output)
@@ -180,6 +201,7 @@ class ExperimentsDialog(QDialog):
         actions.addWidget(self.open_trial_button)
         actions.addStretch()
         self.start_button = self._button("Start", self._start)
+        self.start_button.setObjectName("primary")
         actions.addWidget(self.start_button)
         self.cancel_button = self._button("Cancel run", self._cancel)
         self.cancel_button.setEnabled(False)
@@ -189,6 +211,20 @@ class ExperimentsDialog(QDialog):
         if config.remote_profile is not None:
             self.status.setText("Select local execution in the main window to use experiments.")
             self.start_button.setEnabled(False)
+        self.tabs.currentChanged.connect(self._show_page_actions)
+        self._show_page_actions()
+
+        screen = parent.screen() if parent is not None else self.screen()
+        # Leave room for the native window frame within the usable desktop.
+        available = screen.availableGeometry().adjusted(16, 24, -16, -24)
+        self.resize(min(940, available.width()), min(730, available.height()))
+
+    def _show_page_actions(self) -> None:
+        in_setup = self.tabs.currentWidget() is self.editor_group
+        self.start_button.setVisible(in_setup)
+        self.cancel_button.setVisible(not in_setup)
+        self.open_output_button.setVisible(not in_setup)
+        self.open_trial_button.setVisible(not in_setup)
 
     @staticmethod
     def _button(text: str, callback) -> QPushButton:
@@ -218,7 +254,7 @@ class ExperimentsDialog(QDialog):
 
     def _setup_queue(self, layout: QVBoxLayout) -> None:
         self.editor = self._table(["Project (.prj)", "Plan numbers"])
-        layout.addWidget(self.editor)
+        layout.addWidget(self.editor, 1)
         self._append(
             self.editor,
             [
@@ -238,15 +274,18 @@ class ExperimentsDialog(QDialog):
 
     def _setup_benchmark(self, layout: QVBoxLayout) -> None:
         self.editor = self._table(["Workers", "Cores per worker"])
-        layout.addWidget(self.editor)
+        layout.addWidget(self.editor, 1)
         self._suggest_trials()
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
-        buttons.addWidget(self._button("Add trial", lambda: self._append(self.editor, ["1", "1"])))
+        buttons.addWidget(self._button("Add trial", self._add_trial))
         buttons.addWidget(self._button("Move up", lambda: self._move_row(-1)))
         buttons.addWidget(self._button("Move down", lambda: self._move_row(1)))
         buttons.addWidget(self._button("Remove", self._remove_row))
         buttons.addStretch()
+
+    def _add_trial(self) -> None:
+        self._select_editor_row(self._append(self.editor, ["1", "1"]))
 
     def _suggest_trials(self) -> None:
         config = self._config
@@ -264,7 +303,7 @@ class ExperimentsDialog(QDialog):
                 self._append(self.editor, [str(workers), str(cores)])
 
     def _setup_sweep(self, layout: QVBoxLayout) -> None:
-        form = QFormLayout()
+        form = QGridLayout()
         layout.addLayout(form)
         self.seed = QLineEdit("42")
         self.samples = QSpinBox()
@@ -274,11 +313,20 @@ class ExperimentsDialog(QDialog):
         self.units.addItem("Not needed (no length parameters)", None)
         self.units.addItem("Meters (m)", "m")
         self.units.addItem("Feet (ft)", "ft")
-        form.addRow("Random seed:", self.seed)
-        form.addRow("Samples:", self.samples)
-        form.addRow("Tolerance units:", self.units)
+        fields = (
+            ("Random seed:", self.seed),
+            ("Samples:", self.samples),
+            ("Tolerance units:", self.units),
+        )
+        for column, (text, field) in enumerate(fields):
+            label = QLabel(text)
+            label.setBuddy(field)
+            form.addWidget(label, 0, column)
+            form.addWidget(field, 1, column)
+        form.setColumnStretch(0, 1)
+        form.setColumnStretch(2, 1)
         self.editor = self._table(["Exact plan option", "Minimum", "Maximum"])
-        layout.addWidget(self.editor)
+        layout.addWidget(self.editor, 1)
         self._append_parameter("UNET D2 Theta", "0.6", "1.0")
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
@@ -293,11 +341,20 @@ class ExperimentsDialog(QDialog):
     ) -> None:
         row = self._append(self.editor, ["", low, high])
         key_picker = QComboBox()
+        key_picker.setAccessibleName("Exact plan option")
         key_picker.addItems(SWEEP_PARAMETERS)
         key_picker.setCurrentText(key)
         self.editor.setCellWidget(row, 0, key_picker)
+        # Leave room for the full themed combo box and the table's grid line.
+        self.editor.setRowHeight(
+            row, max(self.editor.rowHeight(row), key_picker.sizeHint().height() + 1)
+        )
         key_picker.installEventFilter(self)
+        self._select_editor_row(row)
+
+    def _select_editor_row(self, row: int) -> None:
         self.editor.selectRow(row)
+        self.editor.scrollToItem(self.editor.item(row, 0))
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if event.type() == QEvent.Type.FocusIn and isinstance(watched, QComboBox):
@@ -322,14 +379,16 @@ class ExperimentsDialog(QDialog):
             second = self.editor.takeItem(target, column)
             self.editor.setItem(source, column, second)
             self.editor.setItem(target, column, first)
-        self.editor.selectRow(target)
+        self._select_editor_row(target)
 
     def _add_projects(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
             self, "Add HEC-RAS projects", str(self._config.project_prj.parent), "HEC-RAS (*.prj)"
         )
         for name in files:
-            self.editor.selectRow(self._append(self.editor, [name, "*"]))
+            self._append(self.editor, [name, "*"])
+        if files:
+            self._select_editor_row(self.editor.rowCount() - 1)
 
     def _replace_project(self) -> None:
         row = self.editor.currentRow()
@@ -435,7 +494,11 @@ class ExperimentsDialog(QDialog):
 
     @Slot()
     def _start(self) -> None:
-        if self._thread is not None:
+        if (
+            self._thread is not None
+            or self.tabs.currentWidget() is not self.editor_group
+            or not self.start_button.isEnabled()
+        ):
             return
         try:
             output = self.output.text().strip()
@@ -467,14 +530,18 @@ class ExperimentsDialog(QDialog):
         self.results.setRowCount(0)
         self.details.clear()
         self.summary.clear()
+        self.summary.hide()
+        self.progress_label.clear()
         self.progress_bar.setRange(0, 0)
         self.status.setText("Checking paths and hardware budget…")
-        self.editor_group.setEnabled(False)
         self.start_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
         self.close_button.setEnabled(False)
         self.open_output_button.setEnabled(False)
         self.open_trial_button.setEnabled(False)
+        self.tabs.setTabEnabled(self.tabs.indexOf(self.outcome), True)
+        self.tabs.setCurrentWidget(self.outcome)
+        self.tabs.setTabEnabled(self.tabs.indexOf(self.editor_group), False)
         thread.start()
 
     @Slot()
@@ -491,8 +558,7 @@ class ExperimentsDialog(QDialog):
             return
         if update.result is not None:
             self._completed += 1
-            self.progress_bar.setRange(0, update.total)
-            self.progress_bar.setValue(self._completed)
+            self._show_completed_progress(self._completed, update.total)
             self._add_result(update.result)
         if not self._cancel_requested and update.index >= self._completed:
             self.status.setText(update.message)
@@ -504,7 +570,7 @@ class ExperimentsDialog(QDialog):
             return
         self._thread = None
         self._report = thread.report
-        self.editor_group.setEnabled(True)
+        self.tabs.setTabEnabled(self.tabs.indexOf(self.editor_group), True)
         self.start_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
         self.close_button.setEnabled(True)
@@ -512,6 +578,7 @@ class ExperimentsDialog(QDialog):
         if report is None:
             self.progress_bar.setRange(0, 1)
             self.progress_bar.setValue(0)
+            self.progress_label.clear()
             self.status.setText(thread.error or "Experiment stopped before a report was written.")
         else:
             self._present_report(report)
@@ -519,8 +586,8 @@ class ExperimentsDialog(QDialog):
 
     def _present_report(self, report: ExperimentReport) -> None:
         self.results.setRowCount(0)
-        self.progress_bar.setRange(0, len(report.trials))
-        self.progress_bar.setValue(sum(row.state != "not_run" for row in report.trials))
+        completed = sum(row.state != "not_run" for row in report.trials)
+        self._show_completed_progress(completed, len(report.trials))
         for trial in report.trials:
             self._add_result(trial)
         self.open_output_button.setEnabled(True)
@@ -539,8 +606,16 @@ class ExperimentsDialog(QDialog):
             self.summary.setText(
                 "No recommendation: at least two verified comparable trials are needed."
             )
+        self.summary.setVisible(bool(self.summary.text()))
         first_issue = next((row.index - 1 for row in report.trials if row.state == "failed"), 0)
         self.results.selectRow(first_issue)
+        if item := self.results.item(first_issue, 0):
+            self.results.scrollToItem(item)
+
+    def _show_completed_progress(self, completed: int, total: int) -> None:
+        self.progress_bar.setRange(0, max(1, total))
+        self.progress_bar.setValue(completed)
+        self.progress_label.setText(f"{completed} / {total} completed" if total else "")
 
     def _add_result(self, trial: TrialResult) -> None:
         wall = "—" if trial.elapsed_seconds is None else f"{trial.elapsed_seconds:.2f} s"

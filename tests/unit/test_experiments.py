@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from PySide6.QtWidgets import QPushButton, QWidget
 
 from ras_parallel_runner.engine.experiments import (
     BenchmarkTrial,
@@ -24,6 +25,7 @@ from ras_parallel_runner.engine.hardware import HardwareInfo
 from ras_parallel_runner.engine.manifest import retry_plans
 from ras_parallel_runner.engine.scheduler import BatchScheduler
 from ras_parallel_runner.models import BatchConfig, OutputMode, PlanDescriptor
+from ras_parallel_runner.ui.design import apply_design
 from ras_parallel_runner.ui.engine_adapter import EngineServices
 from ras_parallel_runner.ui.experiments import ExperimentsDialog
 
@@ -490,50 +492,133 @@ def _wait_until(qapp, condition, timeout=8):
     assert condition()
 
 
-@pytest.mark.gui
-@pytest.mark.parametrize("mode", ["queue", "benchmark", "sweep"])
-def test_dialog_runs_each_mode_offscreen(qapp, setup, mode):
+@pytest.fixture
+def open_experiment(qapp, setup):
     config, output, services = setup
-    _add_theta(config.project_prj, "01")
-    _add_theta(config.project_prj, "02")
-    dialog = ExperimentsDialog(config, services=services, mode=mode)
-    dialog.output.setText(str(output))
-    if mode == "sweep":
-        dialog.samples.setValue(2)
-    dialog.show()
-    dialog.start_button.click()
-    try:
-        _wait_until(qapp, lambda: dialog._thread is None)
-        assert "batches verified" in dialog.status.text(), dialog.status.text()
-        assert dialog.open_output_button.isEnabled()
-        assert dialog.results.rowCount() >= 1
-        assert dialog.results.item(0, 1).text() == "verified"
-        assert dialog.open_trial_button.isEnabled()
-    finally:
+    parent = QWidget()
+    apply_design(parent)
+    dialog = None
+
+    def open_dialog(mode, *, compact=False):
+        nonlocal dialog
+        dialog = ExperimentsDialog(config, services=services, mode=mode, parent=parent)
+        dialog.output.setText(str(output))
+        if compact:
+            dialog.resize(800, 580)
+        dialog.show()
+        qapp.processEvents()
+        return dialog
+
+    yield open_dialog
+
+    if dialog is not None:
         dialog.cancel_button.click()
         _wait_until(qapp, lambda: dialog._thread is None)
         dialog.close()
+    parent.close()
+
+
+def _row_is_fully_visible(table, row):
+    rect = table.visualItemRect(table.item(row, 0))
+    return table.isVisible() and rect.isValid() and table.viewport().rect().contains(rect)
 
 
 @pytest.mark.gui
-def test_dialog_close_and_escape_are_guarded_during_cancel(qapp, setup):
-    config, output, services = setup
-    services.solver.block = True
-    dialog = ExperimentsDialog(config, services=services, mode="queue")
-    dialog.output.setText(str(output))
-    dialog.show()
+@pytest.mark.parametrize("compact", [False, True], ids=["default", "compact"])
+@pytest.mark.parametrize(("mode", "compact_rows"), [("benchmark", 4), ("queue", 4), ("sweep", 3)])
+def test_themed_setup_fits_rows_and_actions(qapp, open_experiment, compact, mode, compact_rows):
+    dialog = open_experiment(mode, compact=compact)
+    table = dialog.editor
+    for row in range(table.rowCount(), 5):
+        if mode == "sweep":
+            dialog._append_parameter(_THETA, "0.65", "0.8")
+        else:
+            values = ["1", str(row + 1)] if mode == "benchmark" else [f"Model{row}.prj", "01"]
+            dialog._append(table, values)
+    table.scrollToTop()
+    qapp.processEvents()
+    if compact:
+        assert dialog.width() <= 800 and dialog.height() <= 580
+    visible = sum(_row_is_fully_visible(table, row) for row in range(table.rowCount()))
+    assert visible >= (compact_rows if compact else 5), f"{table.viewport().height()} px viewport"
+    actions = dialog.editor_group.findChildren(QPushButton)
+    for button in (*actions, dialog.start_button, dialog.close_button):
+        area = button.visibleRegion().boundingRect()
+        assert area.width() >= button.minimumSizeHint().width(), button.text()
+        assert area.height() >= button.minimumSizeHint().height(), button.text()
+
+
+@pytest.mark.gui
+def test_add_trial_reveals_and_selects_new_row_in_overflowing_setup(qapp, open_experiment):
+    dialog = open_experiment("benchmark", compact=True)
+    table = dialog.editor
+    for _ in range(20):
+        dialog._append(table, ["1", "1"])
+    new_row = table.rowCount()
+    assert not _row_is_fully_visible(table, new_row - 1)
+    add = next(b for b in dialog.editor_group.findChildren(QPushButton) if b.text() == "Add trial")
+    add.click()
+    qapp.processEvents()
+    assert table.rowCount() == new_row + 1
+    assert [index.row() for index in table.selectionModel().selectedRows()] == [new_row]
+    assert _row_is_fully_visible(table, new_row)
+
+
+@pytest.mark.gui
+def test_invalid_trial_edit_keeps_validation_visible_in_setup(setup, open_experiment):
+    _, output, services = setup
+    dialog = open_experiment("benchmark", compact=True)
+    dialog.editor.item(0, 1).setText("not a number")
     dialog.start_button.click()
-    try:
-        _wait_until(qapp, services.solver.started.is_set)
-        assert not dialog.close()
-        dialog.reject()
-        assert dialog.isVisible()
-        assert not dialog.editor_group.isEnabled()
-        dialog.cancel_button.click()
-        _wait_until(qapp, lambda: dialog._thread is None)
-        assert "Cancelled" in dialog.status.text()
-        assert dialog.editor_group.isEnabled()
-    finally:
-        dialog.cancel_button.click()
-        _wait_until(qapp, lambda: dialog._thread is None)
-        assert dialog.close()
+    assert dialog.tabs.currentWidget() is dialog.editor_group
+    assert not dialog.status.visibleRegion().isEmpty()
+    assert "whole numbers" in dialog.status.text()
+    assert dialog._thread is None and not services.batches and not output.exists()
+
+
+@pytest.mark.gui
+@pytest.mark.parametrize("mode", ["queue", "benchmark", "sweep"])
+def test_dialog_runs_each_mode_offscreen(qapp, setup, open_experiment, mode):
+    config, _, _ = setup
+    _add_theta(config.project_prj, "01")
+    _add_theta(config.project_prj, "02")
+    dialog = open_experiment(mode, compact=True)
+    if mode == "sweep":
+        dialog.samples.setValue(2)
+    elif mode == "queue":
+        dialog._append(dialog.editor, [str(config.project_prj), "02"])
+    dialog.start_button.click()
+
+    assert dialog.tabs.currentWidget() is dialog.outcome
+    _wait_until(qapp, lambda: dialog._thread is None)
+    assert "batches verified" in dialog.status.text(), dialog.status.text()
+    assert dialog.open_output_button.isEnabled()
+    assert dialog.open_trial_button.isEnabled()
+    for row in (0, 1):
+        assert _row_is_fully_visible(dialog.results, row)
+        assert dialog.results.item(row, 1).text() == "verified"
+    assert dialog.details.isVisible() and "WSEL error" in dialog.details.toPlainText()
+
+    assert dialog.tabs.isTabEnabled(dialog.tabs.indexOf(dialog.editor_group))
+    dialog.tabs.setCurrentWidget(dialog.editor_group)
+    qapp.processEvents()
+    assert dialog.editor.isVisible() and dialog.editor.isEnabled()
+    assert dialog.status.isVisible()
+
+
+@pytest.mark.gui
+def test_dialog_close_and_escape_are_guarded_during_cancel(qapp, setup, open_experiment):
+    _, _, services = setup
+    services.solver.block = True
+    dialog = open_experiment("queue", compact=True)
+    dialog.start_button.click()
+    _wait_until(qapp, services.solver.started.is_set)
+    assert not dialog.close()
+    dialog.reject()
+    assert dialog.isVisible()
+    assert not dialog.editor_group.isEnabled()
+    dialog.cancel_button.click()
+    _wait_until(qapp, lambda: dialog._thread is None)
+    assert "Cancelled" in dialog.status.text()
+    assert dialog.editor_group.isEnabled()
+    assert dialog.close()

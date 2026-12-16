@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -295,6 +296,13 @@ class PlanQaDialog(QDialog):
         self.title_label.setWordWrap(True)
         title_col.addWidget(self.title_label)
 
+        # Reserve wrapped title space for Summary, where the content can scroll.
+        compact_title = _MiddleElidingLabel(self.title_label.text(), self)
+        compact_title.setObjectName("sectionTitle")
+        compact_title.setToolTip(f"<p>{escape(self.title_label.text())}</p>")
+        compact_title.hide()
+        title_col.addWidget(compact_title)
+
         geom_tag = format_component_tag("g", desc.geometry_number)
         flow_tag = flow_component_tag(desc)
         cores_lbl = (
@@ -341,14 +349,35 @@ class PlanQaDialog(QDialog):
 
         layout.addLayout(header_row)
 
-        # Prominent semantic summary callout (wraps and scrolls cleanly for long errors)
+        self.tabs = QTabWidget(self)
+        summary_scroll = QScrollArea(self.tabs)
+        summary_scroll.setWidgetResizable(True)
+        summary_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        summary_scroll.setAccessibleName("QA summary")
+        summary_tab = QWidget(summary_scroll)
+        summary_layout = QVBoxLayout(summary_tab)
+        summary_layout.setContentsMargins(0, 8, 0, 0)
+        summary_layout.setSpacing(10)
+        summary_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        summary_scroll.setWidget(summary_tab)
+        self.tabs.addTab(summary_scroll, "Summary")
+        layout.addWidget(self.tabs, 1)
+
+        def update_heading(index: int) -> None:
+            is_summary = self.tabs.widget(index) is summary_scroll
+            self.title_label.setVisible(is_summary)
+            compact_title.setVisible(not is_summary)
+
+        self.tabs.currentChanged.connect(update_heading)
+
+        # Keep the complete diagnostic with the scrollable summary.
         detail_text = _human_summary_text(
             job,
             is_metric=is_metric,
             max_vol_warn=max_vol_warn,
             max_wsel_warn=max_wsel_warn,
         )
-        callout = QFrame(self)
+        callout = QFrame(summary_tab)
         callout.setObjectName("qaCallout")
         callout.setStyleSheet(
             f"QFrame#qaCallout {{"
@@ -367,40 +396,21 @@ class PlanQaDialog(QDialog):
             callout_icon.setPixmap(callout_pm)
             callout_layout.addWidget(callout_icon, 0, Qt.AlignmentFlag.AlignTop)
 
-        summary_scroll = QScrollArea(callout)
-        summary_scroll.setWidgetResizable(True)
-        summary_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        summary_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        summary_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-
-        self.summary_label = QLabel(detail_text, summary_scroll)
+        self.summary_label = QLabel(detail_text, callout)
         self.summary_label.setTextFormat(Qt.TextFormat.PlainText)
         self.summary_label.setWordWrap(True)
         self.summary_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
         )
         self.summary_label.setStyleSheet(
             f"color: {st_fg}; font-size: 13px; font-weight: 500; background: transparent;"
         )
-        summary_scroll.setWidget(self.summary_label)
-
-        # Keep short summaries compact, show 2-4 line warnings cleanly, and scroll very long errors.
-        estimated_lines = max(1, detail_text.count("\n") + (len(detail_text) // 84) + 1)
-        scroll_height = min(92, max(24, estimated_lines * 19 + 6))
-        summary_scroll.setFixedHeight(scroll_height)
-        callout_layout.addWidget(summary_scroll, 1)
-        layout.addWidget(callout)
-
-        self.tabs = QTabWidget(self)
-        summary_tab = QWidget(self.tabs)
-        summary_layout = QVBoxLayout(summary_tab)
-        summary_layout.setContentsMargins(0, 8, 0, 0)
-        summary_layout.setSpacing(10)
-        self.tabs.addTab(summary_tab, "Summary")
-        layout.addWidget(self.tabs, 1)
+        callout_layout.addWidget(self.summary_label, 1)
+        summary_layout.addWidget(callout)
 
         # Organized Hydraulic QA & Runtime metrics card
-        metrics_card = QFrame(self)
+        metrics_card = QFrame(summary_tab)
         metrics_card.setObjectName("surface")
         metrics_vbox = QVBoxLayout(metrics_card)
         metrics_vbox.setContentsMargins(14, 12, 14, 12)
@@ -501,11 +511,12 @@ class PlanQaDialog(QDialog):
         summary_layout.addWidget(metrics_card)
 
         # Diagnostic files & workspaces card
-        files_card = QFrame(self)
+        files_card = QFrame(summary_tab)
         files_card.setObjectName("surface")
         files_layout = QVBoxLayout(files_card)
         files_layout.setContentsMargins(14, 10, 14, 10)
         files_layout.setSpacing(8)
+        files_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
 
         files_title = QLabel("Files & Workspaces", files_card)
         files_title.setObjectName("fieldLabel")
@@ -531,7 +542,7 @@ class PlanQaDialog(QDialog):
         msg_header.setContentsMargins(2, 2, 0, 0)
         msg_header.setSpacing(8)
 
-        msg_label = QLabel("Compute Messages", self)
+        msg_label = QLabel("Compute Messages", summary_tab)
         msg_label.setObjectName("fieldLabel")
         msg_header.addWidget(msg_label)
 
@@ -539,13 +550,13 @@ class PlanQaDialog(QDialog):
         line_word = "line" if line_count == 1 else "lines"
         count_hint = QLabel(
             f"{line_count} {line_word}" if line_count else "No messages recorded",
-            self,
+            summary_tab,
         )
         count_hint.setObjectName("small")
         msg_header.addWidget(count_hint)
         msg_header.addStretch(1)
 
-        self.copy_msgs_btn = QPushButton("Copy Messages", self)
+        self.copy_msgs_btn = QPushButton("Copy Messages", summary_tab)
         self.copy_msgs_btn.setObjectName("secondary")
         copy_icon = icon("log", color=t.muted, size=15)
         if not copy_icon.isNull():
@@ -555,12 +566,13 @@ class PlanQaDialog(QDialog):
         msg_header.addWidget(self.copy_msgs_btn)
         summary_layout.addLayout(msg_header)
 
-        self.messages_edit = QPlainTextEdit(self)
+        self.messages_edit = QPlainTextEdit(summary_tab)
         self.messages_edit.setObjectName("qaMessages")
         self.messages_edit.setReadOnly(True)
         self.messages_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.messages_edit.setFont(make_font(pixel_size=12, monospace=True))
         self.messages_edit.setAccessibleName("Plan compute messages tail")
+        self.messages_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.messages_edit.setMinimumHeight(110)
         self.messages_edit.setStyleSheet(
             f"QPlainTextEdit#qaMessages {{"
@@ -615,15 +627,26 @@ class PlanQaDialog(QDialog):
         )
         available = self._hdf_path is not None or self._retained_log_dir is not None
         self.load_details_btn.setEnabled(available)
+        status_scroll = self._details_status_scroll = QScrollArea(page)
+        status_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        status_scroll.setWidgetResizable(True)
+        status_scroll.setAccessibleName("Plan details status and notes")
         self.details_status = QLabel(
             "Load the full log and hydraulic details from disk."
             if available else "No HDF or retained failed worker is available for this plan.",
-            page,
+            status_scroll,
         )
         self.details_status.setTextFormat(Qt.TextFormat.PlainText)
         self.details_status.setWordWrap(True)
-        self.details_status.setMaximumHeight(72)
-        layout.addWidget(self.details_status)
+        self.details_status.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.details_status.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        # Notes have their own viewport so longer diagnostics cannot squeeze the results.
+        status_scroll.setFixedHeight(2 * self.details_status.fontMetrics().lineSpacing())
+        status_scroll.setWidget(self.details_status)
+        layout.addWidget(status_scroll)
 
         detail_views = QTabWidget(page)
         layout.addWidget(detail_views, 1)
@@ -790,6 +813,7 @@ class PlanQaDialog(QDialog):
         self.details_status.setText(text)
         tooltip = escape(text).replace("\n", "<br>")
         self.details_status.setToolTip(f"<p>{tooltip}</p>")
+        self._details_status_scroll.verticalScrollBar().setValue(0)
 
     def _show_log_page(self, page: int) -> None:
         pages = max(1, (len(self._full_log) + _LOG_PAGE_CHARS - 1) // _LOG_PAGE_CHARS)
@@ -851,6 +875,7 @@ class PlanQaDialog(QDialog):
         row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(10)
+        row.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
 
         icon_name = "file" if is_file_hint else "folder"
         pm = pixmap(icon_name, color=t.muted if path is not None else t.disabled_fg, size=16)
