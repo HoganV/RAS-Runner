@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.unit.test_hdf_qa import _write_unsteady_hdf
 
 from ras_parallel_runner.engine.qa_details import load_qa_details
 from ras_parallel_runner.engine.scheduler import BatchScheduler
@@ -22,6 +21,8 @@ from ras_parallel_runner.models import (
     PlanQaMetrics,
     PlanState,
 )
+
+from .test_hdf_qa import _write_unsteady_hdf
 
 _OMP_182 = "OMP: Warning #182: OMP_PLACES: ignored because KMP_AFFINITY has been defined"
 
