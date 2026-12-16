@@ -52,7 +52,8 @@ Adjust RAM per worker to an observed peak. Amber indicates logical-core use or
 tight memory; red requires confirmation. Prefer short local NTFS paths outside
 OneDrive or SharePoint.
 
-**Advanced settings** controls QA thresholds, per-plan timeouts, checksums and
+**Advanced settings** controls QA thresholds (with WSEL warning thresholds
+configurable to four decimal places), per-plan timeouts, checksums and
 CPU affinity. Local **OS-balanced** (`disable_omp`) disables OpenMP pinning by
 overriding Intel `KMP_AFFINITY`. **Disjoint** pinning assigns each worker a
 separate set of physical cores (preferring performance cores, excluding SMT
@@ -75,7 +76,11 @@ solver.
   staging falls back to private copies and uses more scratch disk space.
 - **Automatic cleanup & transient lock retries:** Completed or cancelled worker
   slots, `_model_seed`, `_geom_cache`, and the empty scratch run directory are
-  removed automatically using bounded retries for transient Windows file locks.
+  removed automatically using bounded retries for transient Windows file locks
+  (for example, brief waits while endpoint security scans newly created files).
+  Unlocked sibling files and folders are still removed while locked items are
+  retried; if retries expire, check **Run log** for the exact paths still
+  locked, and leave any recovery data alone.
 - **Retention & recovery exceptions:** A scratch run directory stays on disk
   when needed for diagnostics, recovery, or provenance:
   - **Keep failed worker folders** (under **More options**) moves failed slots
@@ -144,10 +149,11 @@ retire when their current jobs finish. **Stop after current** drains active
 plans. **Cancel all now** terminates local worker trees. An already-started
 publication finishes. Closing the window during execution requires a choice.
 
-Double-click a result and open **Full Details** for compute messages, runtime
-breakdown and available hydraulic diagnostics. QA displays the plan-level WSEL
-error with extra decimal places, and when available **Full Details** shows a
-separately labeled 2D cell max WSEL error (HEC-RAS plan summary can report zero
+Double-click a result, open **Full Details**, and click **Load Details** for
+compute messages, runtime breakdown and available hydraulic diagnostics. QA
+displays the plan-level WSEL error with extra decimal places, and when available
+**Runtime & Diagnostics** shows a separately labeled 2D cell max WSEL error with
+its 2D flow area, cell ID and timestamp (HEC-RAS plan summary can report zero
 while a 2D cell max error is nonzero). This separate cell diagnostic is
 informational only and does not change plan summary QA status or warning
 thresholds. Default warning limits are 1% absolute volume error and 0.10 ft /
@@ -161,8 +167,9 @@ are shown as unavailable. Failure diagnostics may include a retained worker unde
 `_failed_workers`, preserved alongside `_pending_copyback` recovery artifacts
 during scratch cleanup. Right-click the plan to open that folder.
 
-From **Results**, use **Open in HEC-RAS** to open the completed local project
-with the selected HEC-RAS installation (**Open Output Folder** remains
+From **Results**, use **Open in HEC-RAS** to launch the HEC-RAS executable used
+for that batch on the working-copy project, or on the source project when all
+plans were Smart Skipped or run in-place (**Open Output Folder** remains
 available; Smart Skip records may still reference original source HDFs), or
 export a CSV, Markdown QA report or JSON snapshot. To resume, open the same
 project, press **Ctrl+Shift+M**, select its manifest and review the incomplete
