@@ -202,6 +202,51 @@ def test_unsteady_2d_progress_stages_wallclock_guard_and_eta_smoothing() -> None
     assert snap.eta_seconds == pytest.approx(0.0)
 
 
+def test_unsteady_bco_burst_does_not_seed_eta(tmp_path: Path) -> None:
+    clock = _FakeClock()
+    window = SimulationWindow(datetime(2024, 1, 1), datetime(2024, 1, 2))
+    parser = ProgressParser(sim_window=window, clock=clock, ema_alpha=0.5)
+    bco_file = tmp_path / "Model.bco01"
+
+    parser.feed_line("Geometry Preprocessor 80%")
+    clock.advance(20.0)
+    parser.feed_line("Starting Unsteady Flow Computations")
+    clock.advance(0.01)
+    bco_file.write_text(
+        "COMPUTED STAGES AND DISCHARGES AT T = 1.5 HOURS - 1/ 1/2024 AT TIME 01:30:00\n"
+        "COMPUTED STAGES AND DISCHARGES AT T = 2.0 HOURS - 1/ 1/2024 AT TIME 02:00:00\n",
+        encoding="utf-8",
+    )
+    _, snap = parser.poll_bco_file(bco_file, notable_only=True)
+    assert snap.stage == "Unsteady Flow Simulation"
+    assert snap.percent == pytest.approx(2 / 24 * 100)
+    assert snap.sim_time == "01JAN2024 02:00:00"
+    assert snap.eta_seconds is None
+
+    clock.advance(1.0)
+    with bco_file.open("a", encoding="utf-8") as handle:
+        handle.write(
+            "COMPUTED STAGES AND DISCHARGES AT T = 6.0 HOURS - 1/ 1/2024 AT TIME 06:00:00\n"
+        )
+    _, snap = parser.poll_bco_file(bco_file, notable_only=True)
+    assert snap.percent == pytest.approx(25.0)
+    assert snap.eta_seconds == pytest.approx(3.03)
+
+
+def test_unsteady_explicit_percent_fallback_uses_elapsed_eta_guard() -> None:
+    clock = _FakeClock()
+    parser = ProgressParser(clock=clock)
+    parser.feed_line("Starting Unsteady Flow Computations")
+
+    clock.advance(0.5)
+    snap = parser.feed_line("Unsteady Flow Simulation 25%")
+    assert (snap.percent, snap.sim_time, snap.eta_seconds) == (25.0, "", None)
+
+    clock.advance(0.5)
+    snap = parser.feed_line("Unsteady Flow Simulation 50%")
+    assert (snap.percent, snap.sim_time, snap.eta_seconds) == (50.0, "", 1.0)
+
+
 @pytest.mark.parametrize("is_steady", [False, True])
 def test_geometry_progress_returns_to_busy_without_fresh_substep_percent(is_steady: bool) -> None:
     clock = _FakeClock()

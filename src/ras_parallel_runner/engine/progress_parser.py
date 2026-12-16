@@ -493,7 +493,8 @@ class ProgressParser:
     """Incremental parser for HEC-RAS callback messages and `.bco##` compute logs.
 
     Tracks active stage, simulation timestamp, clamped progress (0..99
-    during live execution), and EMA-smoothed ETA once progress reaches 5%.
+    during live execution), and EMA-smoothed ETA once progress reaches 5%
+    with at least one second of elapsed wall time in the unsteady stage.
     Geometry reports only fresh sub-step percentages, without a simulation clock or ETA.
     Steady flow simulation remains indeterminate.
     """
@@ -961,13 +962,11 @@ class ProgressParser:
 
         if clamped >= 5.0:
             now = self._clock()
-            ref_start = (
-                self._sim_stage_started_at
-                if self._stage == "Unsteady Flow Simulation"
-                else self._started_at
-            )
+            is_unsteady_stage = self._stage == "Unsteady Flow Simulation"
+            ref_start = self._sim_stage_started_at if is_unsteady_stage else self._started_at
             elapsed_wall = max(0.0, now - ref_start)
-            if elapsed_wall > 0.0:
+            # Buffered .bco rows can advance progress almost instantly at stage entry.
+            if elapsed_wall > 0.0 and (not is_unsteady_stage or elapsed_wall >= 1.0):
                 raw_eta = (elapsed_wall / clamped) * (100.0 - clamped)
                 if self._eta_seconds is None:
                     self._eta_seconds = max(0.0, raw_eta)
