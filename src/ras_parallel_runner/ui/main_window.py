@@ -425,6 +425,12 @@ class MainWindow(QMainWindow):
         self.project_browse_btn.clicked.connect(self._browse_project_in_dialog)
         self.project_reload_btn.clicked.connect(self._reload_from_project_dialog)
         self.project_dialog.load_btn.clicked.connect(self._accept_project_dialog)
+        self.project_dialog.recent_project_selected.connect(self._open_recent_from_project_dialog)
+        self.project_dialog.clear_recent_projects_requested.connect(
+            self.welcome_page.clear_recent_projects
+        )
+        self.welcome_page.recent_projects_changed.connect(self.project_dialog.set_recent_projects)
+        self.project_dialog.set_recent_projects(self.welcome_page.recent_projects())
 
         self.log_console = LogConsole(parent=self)
         self.log_dialog = RunLogDialog(self.log_console, parent=self)
@@ -903,6 +909,11 @@ class MainWindow(QMainWindow):
         self._refresh_tcu_status()
         self._update_controls_state()
 
+    def _default_project_browse_dir(self) -> str:
+        if self._loaded_prj_path is not None:
+            return str(self._loaded_prj_path.parent)
+        return self.welcome_page.most_recent_local_dir()
+
     def _open_project_dialog(self) -> None:
         if self._is_running or self._is_loading:
             return
@@ -911,6 +922,7 @@ class MainWindow(QMainWindow):
         prev_warnings = list(self._current_warnings)
         prev_warnings_is_error = self._current_warnings_is_error
 
+        self.project_dialog.set_recent_projects(self.welcome_page.recent_projects())
         if self._loaded_prj_path is not None and not self._project_path_dirty:
             self.project_edit.setText(str(self._loaded_prj_path))
         result = self.project_dialog.exec()
@@ -923,7 +935,7 @@ class MainWindow(QMainWindow):
     def _browse_project_in_dialog(self) -> None:
         if self._is_running:
             return
-        start_dir = str(self._loaded_prj_path.parent) if self._loaded_prj_path else ""
+        start_dir = self._default_project_browse_dir()
         path_str, _ = QFileDialog.getOpenFileName(
             self.project_dialog,
             "Open HEC-RAS Project",
@@ -934,6 +946,13 @@ class MainWindow(QMainWindow):
             self.project_edit.setText(path_str)
             self.project_dialog.accept()
             self.load_project_async(Path(path_str))
+
+    def _open_recent_from_project_dialog(self, path: object) -> None:
+        if self._is_running or self._is_loading or not isinstance(path, Path):
+            return
+        self.project_edit.setText(str(path))
+        self.project_dialog.accept()
+        self.load_project_async(path)
 
     def _accept_project_dialog(self) -> None:
         raw = self.project_edit.text().strip()
@@ -1034,7 +1053,7 @@ class MainWindow(QMainWindow):
     def _browse_project(self) -> None:
         if self._is_running:
             return
-        start_dir = str(self._loaded_prj_path.parent) if self._loaded_prj_path else ""
+        start_dir = self._default_project_browse_dir()
         path_str, _ = QFileDialog.getOpenFileName(
             self,
             "Open HEC-RAS Project",

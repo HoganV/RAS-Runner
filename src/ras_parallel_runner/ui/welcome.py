@@ -16,13 +16,15 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from ras_parallel_runner.ui.icons import icon
-from ras_parallel_runner.ui.workflow_layout import ElidingLabel
+from ras_parallel_runner.ui.workflow_layout import (
+    RECENT_PROJECTS_STYLESHEET,
+    RecentProjectRow,
+)
 
 _SETTINGS_ORG = "RASParallelRunner"
 _SETTINGS_APP = "RAS Parallel Runner"
@@ -32,7 +34,6 @@ _DROP_HINT = "or drop a .prj file here"
 
 # Palette tokens aligned with ui.design (intentional light theme)
 _MUTED = "#526B7B"
-_TEAL = "#00766F"
 
 _WELCOME_STYLESHEET = """
 QWidget#welcomeRoot,
@@ -83,77 +84,7 @@ QLabel#welcomeNoticeLabel[tone="guidance"] {
     color: #7A5210;
     font-size: 13px;
 }
-
-QPushButton#quiet[welcomeRole="clearRecents"] {
-    font-size: 12px;
-    min-height: 26px;
-    padding: 0px 8px;
-}
-
-QFrame#surface[welcomeRole="recentList"] {
-    background-color: #FFFFFF;
-    border: 1px solid #DCE5EB;
-    border-radius: 10px;
-}
-
-QPushButton#recentProjectRow {
-    background-color: transparent;
-    border: none;
-    border-radius: 0px;
-    text-align: left;
-    padding: 0px;
-    min-height: 36px;
-}
-
-QPushButton#recentProjectRow:hover {
-    background-color: #F4F8FA;
-    border: none;
-}
-
-QPushButton#recentProjectRow:pressed {
-    background-color: #EAF2F5;
-    border: none;
-}
-
-QPushButton#recentProjectRow:focus {
-    background-color: #F0F7F7;
-    border: none;
-    outline: none;
-}
-
-QPushButton#recentProjectRow:disabled {
-    background-color: transparent;
-    border: none;
-}
-
-QPushButton#recentProjectRow[rowPos="first"] {
-    border-top-left-radius: 9px;
-    border-top-right-radius: 9px;
-}
-
-QPushButton#recentProjectRow[rowPos="last"] {
-    border-bottom-left-radius: 9px;
-    border-bottom-right-radius: 9px;
-}
-
-QPushButton#recentProjectRow[rowPos="only"] {
-    border-radius: 9px;
-}
-
-QFrame#recentRowDivider {
-    background-color: #EEF3F6;
-    border: none;
-    max-height: 1px;
-    min-height: 1px;
-}
-
-QLabel#recentProjectName {
-    color: #142D43;
-    font-size: 13px;
-    font-weight: 600;
-    background: transparent;
-}
-"""
+""" + RECENT_PROJECTS_STYLESHEET
 
 
 def _is_test_runtime() -> bool:
@@ -190,50 +121,15 @@ def _is_persistable_recent_lexical(path: Path) -> bool:
     return not _is_temp_path_lexical(path)
 
 
-class _RecentProjectRow(QPushButton):
-    """Single-click recent project item with file icon, elided path, and chevron."""
+def _is_local_path_lexical(path: Path) -> bool:
+    """Return True for absolute non-UNC paths without probing the filesystem or network."""
+    raw = str(path).strip()
+    if not raw or raw.startswith(("\\\\", "//")):
+        return False
+    return path.is_absolute()
 
-    project_selected = Signal(object)
 
-    def __init__(self, path: Path, *, row_position: str, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._path = path
-        self.setObjectName("recentProjectRow")
-        self.setProperty("rowPos", row_position)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setToolTip(str(path))
-        self.setAccessibleName(f"Open recent project {path}")
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 4, 14, 4)
-        layout.setSpacing(12)
-
-        badge = QLabel(self)
-        badge.setPixmap(icon("file", color=_TEAL, size=16).pixmap(QSize(16, 16)))
-        badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        for text, role, stretch in (
-            (path.name, "recentProjectName", 2),
-            (str(path.parent), "muted", 3),
-        ):
-            label = ElidingLabel(text, self, elide_mode=Qt.TextElideMode.ElideMiddle)
-            label.setObjectName(role)
-            label.setTextFormat(Qt.TextFormat.PlainText)
-            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            layout.addWidget(label, stretch)
-
-        chevron = QLabel(self)
-        chevron.setPixmap(icon("chevron-right", color="#7B91A0", size=16).pixmap(QSize(16, 16)))
-        chevron.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        layout.addWidget(chevron, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self.clicked.connect(self._emit_selected)
-
-    def _emit_selected(self) -> None:
-        self.project_selected.emit(self._path)
+_RecentProjectRow = RecentProjectRow
 
 
 class WelcomePage(QWidget):
@@ -241,6 +137,7 @@ class WelcomePage(QWidget):
 
     browse_requested = Signal()
     project_requested = Signal(object)
+    recent_projects_changed = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -269,6 +166,21 @@ class WelcomePage(QWidget):
         )
         self._hardware_row.show()
 
+    def recent_projects(self) -> list[Path]:
+        """Return currently remembered recent project paths in MRU order."""
+        return list(self._recent_projects)
+
+    def most_recent_local_dir(self) -> str:
+        """Return parent directory of the most recent local (non-UNC) project, lexically."""
+        for candidate in self._recent_projects:
+            if _is_local_path_lexical(candidate):
+                return str(candidate.parent)
+        return ""
+
+    def clear_recent_projects(self) -> None:
+        """Clear all remembered recent project paths."""
+        self._clear_recent_projects()
+
     def remember_project(self, path: Path) -> None:
         """Record a successfully loaded HEC-RAS project path in recent projects."""
         project_path = Path(os.path.normpath(str(path)))
@@ -288,6 +200,7 @@ class WelcomePage(QWidget):
         self._recent_projects = updated
         self._persist_recent_projects()
         self._refresh_recent_section()
+        self.recent_projects_changed.emit(list(self._recent_projects))
 
     def set_loading(self, loading: bool) -> None:
         """Toggle busy state while a project is being loaded."""
@@ -574,6 +487,7 @@ class WelcomePage(QWidget):
         if not _is_test_runtime():
             self._settings().remove(_RECENT_PROJECTS_KEY)
         self._refresh_recent_section()
+        self.recent_projects_changed.emit([])
 
     def _refresh_recent_section(self) -> None:
         while self._recent_list_layout.count():

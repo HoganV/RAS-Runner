@@ -15,8 +15,9 @@ for:
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSize, Qt
+from PySide6.QtCore import QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QFontMetrics, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -768,8 +769,136 @@ class EngineSettingsDialog(QDialog):
         root.addLayout(btn_row)
 
 
+RECENT_PROJECTS_STYLESHEET = """
+QPushButton#quiet[welcomeRole="clearRecents"] {
+    font-size: 12px;
+    min-height: 26px;
+    padding: 0px 8px;
+}
+
+QFrame#surface[welcomeRole="recentList"] {
+    background-color: #FFFFFF;
+    border: 1px solid #DCE5EB;
+    border-radius: 10px;
+}
+
+QPushButton#recentProjectRow {
+    background-color: transparent;
+    border: none;
+    border-radius: 0px;
+    text-align: left;
+    padding: 0px;
+    min-height: 36px;
+}
+
+QPushButton#recentProjectRow:hover {
+    background-color: #F4F8FA;
+    border: none;
+}
+
+QPushButton#recentProjectRow:pressed {
+    background-color: #EAF2F5;
+    border: none;
+}
+
+QPushButton#recentProjectRow:focus {
+    background-color: #F0F7F7;
+    border: none;
+    outline: none;
+}
+
+QPushButton#recentProjectRow:disabled {
+    background-color: transparent;
+    border: none;
+}
+
+QPushButton#recentProjectRow[rowPos="first"] {
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+}
+
+QPushButton#recentProjectRow[rowPos="last"] {
+    border-bottom-left-radius: 9px;
+    border-bottom-right-radius: 9px;
+}
+
+QPushButton#recentProjectRow[rowPos="only"] {
+    border-radius: 9px;
+}
+
+QFrame#recentRowDivider {
+    background-color: #EEF3F6;
+    border: none;
+    max-height: 1px;
+    min-height: 1px;
+}
+
+QLabel#recentProjectName {
+    color: #142D43;
+    font-size: 13px;
+    font-weight: 600;
+    background: transparent;
+}
+"""
+
+
+class RecentProjectRow(QPushButton):
+    """Single-click recent project item with file icon, elided path, and chevron."""
+
+    project_selected = Signal(object)
+
+    def __init__(self, path: Path, *, row_position: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._path = path
+        self.setObjectName("recentProjectRow")
+        self.setProperty("rowPos", row_position)
+        self.setAutoDefault(False)
+        self.setDefault(False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setToolTip(str(path))
+        self.setAccessibleName(f"Open recent project {path}")
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 4, 14, 4)
+        layout.setSpacing(12)
+
+        badge = QLabel(self)
+        badge.setPixmap(icon("file", color=TOKENS.accent, size=16).pixmap(QSize(16, 16)))
+        badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        for text, role, stretch in (
+            (path.name, "recentProjectName", 2),
+            (str(path.parent), "muted", 3),
+        ):
+            label = ElidingLabel(text, self, elide_mode=Qt.TextElideMode.ElideMiddle)
+            label.setObjectName(role)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            layout.addWidget(label, stretch)
+
+        chevron = QLabel(self)
+        chevron.setPixmap(icon("chevron-right", color="#7B91A0", size=16).pixmap(QSize(16, 16)))
+        chevron.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(chevron, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.clicked.connect(self._emit_selected)
+
+    @property
+    def project_path(self) -> Path:
+        return self._path
+
+    def _emit_selected(self) -> None:
+        self.project_selected.emit(self._path)
+
+
 class ProjectDialog(QDialog):
-    """Compact project file switcher holding ``project_edit`` and reload action."""
+    """Compact project file switcher holding ``project_edit``, recents, and reload action."""
+
+    recent_project_selected = Signal(object)
+    clear_recent_projects_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -811,6 +940,44 @@ class ProjectDialog(QDialog):
         field_row.addWidget(self.project_browse_btn)
         root.addLayout(field_row)
 
+        self._recent_rows: list[RecentProjectRow] = []
+        self._recent_section = QWidget(self)
+        self._recent_section.setStyleSheet(RECENT_PROJECTS_STYLESHEET)
+        recent_layout = QVBoxLayout(self._recent_section)
+        recent_layout.setContentsMargins(0, 2, 0, 0)
+        recent_layout.setSpacing(4)
+
+        recent_header = QHBoxLayout()
+        recent_header.setContentsMargins(2, 0, 2, 0)
+        recent_header.setSpacing(6)
+
+        recent_heading = QLabel("Recent projects", self._recent_section)
+        recent_heading.setObjectName("fieldLabel")
+        recent_header.addWidget(recent_heading, 0, Qt.AlignmentFlag.AlignVCenter)
+        recent_header.addStretch(1)
+
+        self.clear_recents_btn = QPushButton("Clear list", self._recent_section)
+        self.clear_recents_btn.setObjectName("quiet")
+        self.clear_recents_btn.setProperty("welcomeRole", "clearRecents")
+        self.clear_recents_btn.setAutoDefault(False)
+        self.clear_recents_btn.setDefault(False)
+        self.clear_recents_btn.setAccessibleName("Clear recent projects")
+        self.clear_recents_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_recents_btn.clicked.connect(self.clear_recent_projects_requested.emit)
+        recent_header.addWidget(self.clear_recents_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        recent_layout.addLayout(recent_header)
+
+        self._recent_list_frame = QFrame(self._recent_section)
+        self._recent_list_frame.setObjectName("surface")
+        self._recent_list_frame.setProperty("welcomeRole", "recentList")
+        self._recent_list_layout = QVBoxLayout(self._recent_list_frame)
+        self._recent_list_layout.setContentsMargins(0, 0, 0, 0)
+        self._recent_list_layout.setSpacing(0)
+        recent_layout.addWidget(self._recent_list_frame)
+
+        self._recent_section.setVisible(False)
+        root.addWidget(self._recent_section)
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
@@ -837,6 +1004,43 @@ class ProjectDialog(QDialog):
         btn_row.addWidget(self.load_btn)
 
         root.addLayout(btn_row)
+
+    def recent_project_rows(self) -> list[RecentProjectRow]:
+        return list(self._recent_rows)
+
+    def set_recent_projects(self, paths: Sequence[Path]) -> None:
+        while self._recent_list_layout.count():
+            item = self._recent_list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+        self._recent_rows.clear()
+
+        entries = list(paths)
+        self._recent_section.setVisible(bool(entries))
+
+        total = len(entries)
+        for index, path in enumerate(entries):
+            if total == 1:
+                row_pos = "only"
+            elif index == 0:
+                row_pos = "first"
+            elif index == total - 1:
+                row_pos = "last"
+            else:
+                row_pos = "middle"
+
+            row = RecentProjectRow(path, row_position=row_pos, parent=self._recent_list_frame)
+            row.project_selected.connect(self.recent_project_selected.emit)
+            self._recent_list_layout.addWidget(row)
+            self._recent_rows.append(row)
+
+            if index < total - 1:
+                divider = QFrame(self._recent_list_frame)
+                divider.setObjectName("recentRowDivider")
+                self._recent_list_layout.addWidget(divider)
 
 
 class WarningsDialog(QDialog):
