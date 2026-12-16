@@ -133,6 +133,9 @@ _GENERIC_INITIAL_STAGES: frozenset[str] = frozenset(
     {"Preparing", "Starting HEC-RAS", "Running HEC-RAS"}
 )
 
+# Native geometry sub-bars can stick at their last value while other work continues.
+_GEOMETRY_PROGRESS_FRESH_SECONDS = 3.0
+
 # Lines containing these markers report hydraulic/system metrics in %, not progress %.
 _NON_PROGRESS_PERCENT_MARKERS = (
     "error",
@@ -195,6 +198,7 @@ _STAGE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _COMPLETE_PROCESS_RE = re.compile(r"\bcomplete\s+process\b", re.IGNORECASE)
+_GEOMETRY_DONE_RE = re.compile(r"\b(?:finished|complete|completed|done)\b", re.IGNORECASE)
 
 _ERROR_LINE_RE = re.compile(
     r"(?:\berror\b\s*[:\-]"
@@ -488,9 +492,10 @@ def classify_bco_log_level(line: str) -> str:
 class ProgressParser:
     """Incremental parser for HEC-RAS callback messages and `.bco##` compute logs.
 
-    Tracks active stage, simulation timestamp, clamped progress percentage (0..99
+    Tracks active stage, simulation timestamp, clamped progress (0..99
     during live execution), and EMA-smoothed ETA once progress reaches 5%.
-    For steady plans, progress remains indeterminate (`percent=None`, `eta_seconds=None`).
+    Geometry reports only fresh sub-step percentages, without a simulation clock or ETA.
+    Steady flow simulation remains indeterminate.
     """
 
     def __init__(
@@ -519,7 +524,10 @@ class ProgressParser:
         self._sim_stage_started_at: float = now
 
         self._stage: str = initial_stage
-        self._percent: float | None = None if is_steady else 0.0
+        self._percent: float | None = (
+            None if is_steady or initial_stage == "Geometry Preprocessor" else 0.0
+        )
+        self._geometry_percent_until = now
         self._sim_time: str = ""
         self._sim_datetime: datetime | None = None
         self._sim_time_in_window: bool = False
@@ -556,9 +564,16 @@ class ProgressParser:
     @property
     def snapshot(self) -> ProgressSnapshot:
         """Return an immutable snapshot of the current progress state."""
+        percent = self._percent
+        if percent is not None and self._stage == "Geometry Preprocessor":
+            # Keep the underlying sub-step value for change detection, but never
+            # publish a value that can round to 100% on the live display.
+            percent = (
+                min(99.0, percent) if self._clock() < self._geometry_percent_until else None
+            )
         return ProgressSnapshot(
             stage=self._stage,
-            percent=self._percent,
+            percent=percent,
             sim_time=self._sim_time,
             eta_seconds=self._eta_seconds,
             complete_process_seen=self._complete_process_seen,
@@ -582,21 +597,26 @@ class ProgressParser:
 
         # 1. Detect stage transitions (monotonic; never backslide on out-of-order lines).
         stale_stage_line = False
+        geometry_match = None
         if _has_stage_candidate(lower):
             for pattern, stage_name in _STAGE_PATTERNS:
-                if pattern.search(stripped):
+                if match := pattern.search(stripped):
                     cur_rank = _STAGE_RANKS.get(self._stage)
                     new_rank = _STAGE_RANKS.get(stage_name)
                     if cur_rank is not None and new_rank is not None and new_rank < cur_rank:
                         stale_stage_line = True
                     else:
                         self._transition_stage(stage_name)
+                        if stage_name == "Geometry Preprocessor":
+                            geometry_match = match
                     break
 
         # 2. Detect completion signal.
         if "complete" in lower and _COMPLETE_PROCESS_RE.search(stripped):
             self._complete_process_seen = True
-            if not self.is_steady and self._percent is not None:
+            if self._stage == "Geometry Preprocessor":
+                self._percent = None
+            elif not self.is_steady and self._percent is not None:
                 self._percent = max(self._percent, 99.0)
                 self._eta_seconds = 0.0
 
@@ -606,7 +626,10 @@ class ProgressParser:
             if not self._error_message:
                 self._error_message = stripped
 
-        # 4. Extract progress (unsteady only; steady stays indeterminate).
+        # 4. Extract geometry sub-step or unsteady simulation progress.
+        if geometry_match is not None and self._stage == "Geometry Preprocessor":
+            self._apply_geometry_progress(stripped, geometry_match)
+            return
         if not self.is_steady and not stale_stage_line:
             updated_pct: float | None = None
             if _HAS_DIGIT_RE.search(stripped) is not None and (
@@ -615,6 +638,8 @@ class ProgressParser:
                 updated_pct = self._extract_simulation_timestamp_progress(
                     stripped, lower=lower
                 )
+            if self._stage == "Geometry Preprocessor":
+                return
             if updated_pct is None and "%" in stripped:
                 updated_pct = self._extract_explicit_percent(stripped, lower=lower)
 
@@ -772,6 +797,15 @@ class ProgressParser:
 
         self._stage = new_stage
 
+        if prev_stage == "Geometry Preprocessor":
+            self._percent = None
+        if new_stage == "Geometry Preprocessor":
+            self._percent = None
+            self._sim_time = ""
+            self._sim_datetime = None
+            self._sim_time_in_window = False
+            self._eta_seconds = None
+
         if new_stage == "Unsteady Flow Simulation" and prev_stage != new_stage:
             self._sim_stage_started_at = self._clock()
             self._eta_seconds = None
@@ -799,6 +833,11 @@ class ProgressParser:
             if parsed_computed is not None:
                 parsed_dt, formatted_sim_time = parsed_computed
                 is_computed_step = True
+
+        # Only a computed timestep can advance directly from geometry without a
+        # simulation stage announcement. Other timestamps may be geometry metadata.
+        if self._stage == "Geometry Preprocessor" and not is_computed_step:
+            return None
 
         if parsed_dt is None and _has_month_candidate(low):
             match = _SIM_TIMESTAMP_RE.search(line)
@@ -852,6 +891,28 @@ class ProgressParser:
         elapsed_sim = (parsed_dt - self.sim_window.start).total_seconds()
         raw_pct = (elapsed_sim / self.sim_window.total_seconds) * 100.0
         return max(0.0, min(99.0, raw_pct))
+
+    def _apply_geometry_progress(self, line: str, stage_match: re.Match[str]) -> None:
+        """Accept an explicit geometry sub-step percentage or a stage-only sample."""
+        # Require the percentage to describe the geometry step itself, not a
+        # hydraulic metric that happens to be reported on a geometry line.
+        suffix = line[stage_match.end() :]
+        match = _EXPLICIT_PERCENT_RE.search(suffix)
+        if (
+            stage_match.start() == 0
+            and match is not None
+            and not suffix[: match.start()].strip(" \t.:")
+            and suffix[match.end() :].strip().lower() in ("", "complete")
+        ):
+            value = float(match.group("pct"))
+            if value in (0.0, 100.0):
+                self._percent = None
+            elif 0.0 < value < 100.0 and value != self._percent:
+                # Sub-steps have independent bars. A later one can restart lower.
+                self._percent = value
+                self._geometry_percent_until = self._clock() + _GEOMETRY_PROGRESS_FRESH_SECONDS
+        elif line.lower() == "geometry preprocessor" or _GEOMETRY_DONE_RE.search(line):
+            self._percent = None
 
     def _extract_explicit_percent(
         self, line: str, *, lower: str | None = None

@@ -202,6 +202,49 @@ def test_unsteady_2d_progress_stages_wallclock_guard_and_eta_smoothing() -> None
     assert snap.eta_seconds == pytest.approx(0.0)
 
 
+@pytest.mark.parametrize("is_steady", [False, True])
+def test_geometry_progress_returns_to_busy_without_fresh_substep_percent(is_steady: bool) -> None:
+    clock = _FakeClock()
+    window = SimulationWindow(datetime(2024, 1, 1), datetime(2024, 1, 2))
+    parser = ProgressParser(sim_window=window, clock=clock, is_steady=is_steady)
+    clock.advance(10)
+    parser.feed_line("Running 60%")
+
+    for line in (
+        "Starting Geometry Preprocessor",
+        "Geometry Preprocessor 0.0%",
+        "Geometry Preprocessor 100.0%",
+        "Geometry Preprocessor mesh slope 23.0%",
+        "75.0%",
+        "01JAN2024 06:00:00",
+        "Starting Time: 01JAN2024 2400",
+        "COMPUTED STAGES AND DISCHARGES AT T = -1.0 HOURS - 1/ 1/2024 AT TIME 06:00:00",
+    ):
+        snap = parser.feed_line(line)
+        assert (snap.stage, snap.percent, snap.sim_time, snap.eta_seconds) == (
+            "Geometry Preprocessor",
+            None,
+            "",
+            None,
+        )
+
+    for percent in (93.0, 95.1, 51.0, 99.0):
+        snap = parser.feed_line(f"Geometry Preprocessor {percent}%")
+        assert (snap.percent, snap.sim_time, snap.eta_seconds) == (percent, "", None)
+
+    clock.advance(2.0)
+    assert parser.feed_line("Geometry Preprocessor 99.0%").percent == 99.0
+    clock.advance(2.0)
+    assert parser.snapshot.percent is None
+    assert parser.feed_line("Geometry Preprocessor 99.0%").percent is None
+    assert parser.feed_line("Geometry Preprocessor 99.1%").percent == 99.0
+    assert parser.feed_line("Geometry Preprocessor").percent is None
+    assert parser.feed_line("Geometry Preprocessor 60.0%").percent == 60.0
+    assert parser.feed_line("Geometry Preprocessor 100.0%").percent is None
+    assert parser.feed_line("Geometry Preprocessor 30.0%").percent == 30.0
+    assert parser.feed_line("Finished Geometry Preprocessor").percent is None
+
+
 def test_mixed_1d2d_divergence_and_error_detection() -> None:
     parser = ProgressParser(is_steady=False)
 

@@ -729,7 +729,19 @@ def test_hidden_stage_frame_is_skipped_without_wm_gettext() -> None:
     assert backend.wm_gettext_calls == []
 
 
-def test_geometry_preprocessor_supports_txtgeomprog_and_txthtabprog() -> None:
+@pytest.mark.parametrize(
+    ("geom", "htab_ident", "htab", "expected"),
+    [
+        ("1.0", "txtHtabProg", ".678", "Geometry Preprocessor 67.8%"),
+        ("0.0", "txtHtabProg", "0.0", "Geometry Preprocessor"),
+        ("1.0", "txtHtabProg", "1.0", "Geometry Preprocessor"),
+        ("1.0", "txtUnetProg", ".678", "Geometry Preprocessor"),
+        (".9999", "txtHtabProg", "0.0", "Geometry Preprocessor 99.9%"),
+    ],
+)
+def test_geometry_preprocessor_supports_txtgeomprog_and_txthtabprog(
+    geom: str, htab_ident: str, htab: str, expected: str
+) -> None:
     backend = _FakeWin32Backend()
     backend.add_top(
         _FakeWindow(
@@ -758,7 +770,7 @@ def test_geometry_preprocessor_supports_txtgeomprog_and_txthtabprog() -> None:
             window_text="txtGeomProg",
             visible=False,
             parent_hwnd=200,
-            wm_gettext="1.0",
+            wm_gettext=geom,
         ),
     )
     backend.add_child(
@@ -767,10 +779,10 @@ def test_geometry_preprocessor_supports_txtgeomprog_and_txthtabprog() -> None:
             hwnd=202,
             pid=4242,
             class_name="ThunderRT6TextBox",
-            window_text="txtHtabProg",
+            window_text=htab_ident,
             visible=False,
             parent_hwnd=200,
-            wm_gettext=" .678",
+            wm_gettext=htab,
         ),
     )
 
@@ -780,7 +792,7 @@ def test_geometry_preprocessor_supports_txtgeomprog_and_txthtabprog() -> None:
         backend=backend,
         pid_verifier=lambda _p, _c: True,
     )
-    assert line == "Geometry Preprocessor 67.8%"
+    assert line == expected
 
 
 def test_multi_frame_dialog_prefers_concrete_active_stage_over_downstream_static_status() -> None:

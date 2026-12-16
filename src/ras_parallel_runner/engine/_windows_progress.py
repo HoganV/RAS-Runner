@@ -488,17 +488,19 @@ def _resolve_progress_fraction(stage: str, progress_values: dict[str, float]) ->
     if stage == "Unsteady Flow Simulation" and "txtunetprog" in progress_values:
         return progress_values["txtunetprog"]
 
-    # Geometry Preprocessor may contain both txtGeomProg and txtHtabProg;
-    # prefer an actively advancing sub-step (HTAB over Geom), then completed HTAB/Geom.
-    preferred = ("txthtabprog", "txtgeomprog") if stage == "Geometry Preprocessor" else ()
-    ordered = [progress_values[k] for k in preferred if k in progress_values] + [
-        v for k, v in progress_values.items() if k not in preferred
-    ]
-    for val in ordered:
+    if stage == "Geometry Preprocessor":
+        # Only these geometry controls can describe its sub-steps. A completed
+        # bar still helps rank the frame, but is not a live stage percentage.
+        geometry_values = [
+            progress_values[key] for key in ("txthtabprog", "txtgeomprog") if key in progress_values
+        ]
+        return next(
+            (value for value in geometry_values if 0.0 < value < 1.0),
+            max(geometry_values, default=None),
+        )
+
+    for val in progress_values.values():
         if 0.0 < val < 1.0:
-            return val
-    for key in preferred:
-        if (val := progress_values.get(key)) is not None and val >= 1.0:
             return val
     return next(iter(progress_values.values()))
 
@@ -650,6 +652,11 @@ def _format_stage_line(evidence: _StageEvidence) -> str:
 
     # Steady flow progress is always indeterminate.
     if stage == "Steady Flow Simulation":
+        return stage
+    if stage == "Geometry Preprocessor":
+        fraction = evidence.progress_fraction
+        if evidence.rank == 3 and fraction is not None:
+            return f"{stage} {min(99.9, fraction * 100.0):.1f}%"
         return stage
 
     parts: list[str] = [stage]
