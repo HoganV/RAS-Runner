@@ -1279,6 +1279,8 @@ class BatchScheduler:
             self._workspace.close()
         except Exception as exc:
             self._log("ERROR", f"Workspace close failed: {exc}")
+        for warning in getattr(self._workspace, "cleanup_warnings", ()):
+            self._log("WARNING", warning)
 
     def _write_manifest(self) -> None:
         """Queue a consistent snapshot without making queue controls wait for HDF hashes."""

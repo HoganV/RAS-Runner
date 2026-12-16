@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -57,13 +58,15 @@ from ras_parallel_runner.engine.external_inputs import ExternalInputs
 from ras_parallel_runner.models.config import BatchConfig, OutputMode
 from ras_parallel_runner.models.plan import PlanDescriptor
 
+logger = logging.getLogger(__name__)
+
 _DISK_HEADROOM_FACTOR = 1.25
 _LOW_DISK_MARGIN_BYTES = 5 * 1024**3  # 5 GiB warning threshold
 _MAX_SCAN_DEPTH = 64
 _LONG_PATH_WARN_CHARS = 180
 _STAGED_PATH_WARN_CHARS = 220
-_CLOSE_RMDIR_RETRIES = 5
-_CLOSE_RMDIR_RETRY_DELAY = 0.1
+_CLOSE_RMDIR_RETRIES = 10
+_CLOSE_RMDIR_RETRY_DELAY = 0.05
 
 _PLAN_NUM_RE = re.compile(r"^\d{2}$")
 _SHORT_RAS_ID_RE = re.compile(r"^[pguqfs]\d{2}$", re.IGNORECASE)
@@ -659,6 +662,17 @@ def _rename_with_retries(
     raise last_exc
 
 
+def _has_dir_entries(path: Path) -> bool:
+    """Return True only when *path* is a readable non-link directory with entries."""
+    try:
+        if is_link_or_junction(path):
+            return False
+        with os.scandir(path) as it:
+            return next(it, None) is not None
+    except OSError:
+        return False
+
+
 class WorkspaceManager:
     """Manages isolated per-worker HEC-RAS workspaces and safe output consolidation."""
 
@@ -697,6 +711,7 @@ class WorkspaceManager:
         self._retained_dirs: list[Path] = []
         self._preserved_slots: list[Path] = []
         self._orphan_slots: list[Path] = []
+        self.cleanup_warnings: list[str] = []
 
     @property
     def destination(self) -> Path:
@@ -928,20 +943,29 @@ class WorkspaceManager:
             if created_run_dir is not None and os.path.lexists(created_run_dir):
                 try:
                     safe_rmtree(created_run_dir)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    self._warn_cleanup(
+                        f"Prepare rollback failed to remove scratch run directory "
+                        f"{created_run_dir}: {exc}"
+                    )
             if created_dest is not None and os.path.lexists(created_dest):
                 try:
                     safe_rmtree(created_dest)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    self._warn_cleanup(
+                        f"Prepare rollback failed to remove destination directory "
+                        f"{created_dest}: {exc}"
+                    )
             elif dest_preexisted:
                 for child in created_dest_children:
                     if os.path.lexists(child):
                         try:
                             safe_rmtree(child)
-                        except OSError:
-                            pass
+                        except OSError as exc:
+                            self._warn_cleanup(
+                                f"Prepare rollback failed to remove destination entry "
+                                f"{child}: {exc}"
+                            )
             raise
 
         with self._state_lock:
@@ -996,6 +1020,9 @@ class WorkspaceManager:
                 with self._state_lock:
                     self._orphan_slots.append(previous_slot.slot_dir)
                 raise
+            if os.path.lexists(previous_slot.slot_dir):
+                with self._state_lock:
+                    self._orphan_slots.append(previous_slot.slot_dir)
 
         check_unlinked(run_dir)
         check_unlinked(seed_dir)
@@ -1080,6 +1107,10 @@ class WorkspaceManager:
             except OSError:
                 with self._state_lock:
                     self._orphan_slots.append(slot_dir)
+            else:
+                if os.path.lexists(slot_dir):
+                    with self._state_lock:
+                        self._orphan_slots.append(slot_dir)
             raise
 
         with self._state_lock:
@@ -1295,6 +1326,9 @@ class WorkspaceManager:
             with self._state_lock:
                 self._orphan_slots.append(slot.slot_dir)
             raise
+        if os.path.lexists(slot.slot_dir):
+            with self._state_lock:
+                self._orphan_slots.append(slot.slot_dir)
 
     def reset_slot(self, worker_id: int) -> None:
         """Park a successful slot after discarding all private and modified entries."""
@@ -1307,8 +1341,14 @@ class WorkspaceManager:
             try:
                 links = self._scrub_slot(slot)
             except OSError:
-                self._orphan_slots.append(slot.slot_dir)
-                raise
+                try:
+                    safe_rmtree(slot.slot_dir)
+                except OSError:
+                    self._orphan_slots.append(slot.slot_dir)
+                    raise
+                if os.path.lexists(slot.slot_dir):
+                    self._orphan_slots.append(slot.slot_dir)
+                return
             self._parked_slots[worker_id] = _ActiveSlot(
                 slot.slot_dir, slot.plan_number, slot.geometry_number, frozenset(links)
             )
@@ -1316,6 +1356,7 @@ class WorkspaceManager:
     def _scrub_slot(self, slot: _ActiveSlot) -> set[str]:
         check_unlinked(slot.slot_dir)
         preserved: set[str] = set()
+        first_error: OSError | None = None
         for child in slot.slot_dir.iterdir():
             if child.name in slot.static_links and is_link_or_junction(child):
                 target = self._static_root / child.name
@@ -1326,12 +1367,20 @@ class WorkspaceManager:
                 ):
                     preserved.add(child.name)
                     continue
-            safe_rmtree(child)
+            try:
+                safe_rmtree(child)
+            except OSError as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
         return preserved
 
     def close(self) -> None:
         """Remove owned seed and parked slots; preserve active and recoverable work."""
         with self._state_lock:
+            if self._closed:
+                self.cleanup_warnings.clear()
             self._closed = True
             run_dir = self._run_dir
             parked_slots = tuple(self._parked_slots.values())
@@ -1352,20 +1401,31 @@ class WorkspaceManager:
 
         try:
             check_unlinked(run_dir)
-        except OSError:
+        except OSError as exc:
+            self._warn_cleanup(
+                f"Skipped scratch run cleanup for unsafe path {run_dir}: {exc}"
+            )
             return
+
+        parked_errors: dict[Path, OSError] = {}
+        parked_dirs: set[Path] = set()
         for slot in parked_slots:
+            parked_dirs.add(slot.slot_dir)
             try:
                 safe_rmtree(slot.slot_dir)
-            except OSError:
+            except OSError as exc:
+                parked_errors[slot.slot_dir] = exc
                 orphan_slots.append(slot.slot_dir)
-        if seed_dir is not None and not (
-            self._in_place and self._use_junctions and has_non_orphan_holders
-        ):
-            self._remove_seed(seed_dir)
+            else:
+                if os.path.lexists(slot.slot_dir):
+                    orphan_slots.append(slot.slot_dir)
+
+        preserve_seed_static = self._in_place and self._use_junctions and has_non_orphan_holders
+        if seed_dir is not None:
+            self._remove_seed(seed_dir, preserve_static=preserve_seed_static)
 
         remaining_orphans: list[Path] = []
-        for slot_dir in orphan_slots:
+        for slot_dir in dict.fromkeys(orphan_slots):
             if not os.path.lexists(slot_dir):
                 continue
             if (
@@ -1376,19 +1436,35 @@ class WorkspaceManager:
             ):
                 remaining_orphans.append(slot_dir)
                 continue
-            if not rmdir_empty_with_retries(
+            removed = not _has_dir_entries(slot_dir) and rmdir_empty_with_retries(
                 slot_dir,
                 retries=_CLOSE_RMDIR_RETRIES,
                 retry_delay=_CLOSE_RMDIR_RETRY_DELAY,
-            ):
+            )
+            if not removed and os.path.lexists(slot_dir):
                 remaining_orphans.append(slot_dir)
+                if slot_dir in parked_errors:
+                    self._warn_cleanup(
+                        f"Failed to remove parked worker directory {slot_dir}: "
+                        f"{parked_errors[slot_dir]}"
+                    )
+                elif slot_dir in parked_dirs:
+                    self._warn_cleanup(
+                        f"Parked worker directory remained after cleanup: {slot_dir}"
+                    )
+                else:
+                    self._warn_cleanup(
+                        f"Scratch worker directory remained after cleanup: {slot_dir}"
+                    )
 
+        seed_remains = seed_dir is not None and os.path.lexists(seed_dir)
         with self._state_lock:
             snapshot_set = set(orphan_slots)
             concurrent_additions = [p for p in self._orphan_slots if p not in snapshot_set]
             self._orphan_slots = remaining_orphans + concurrent_additions
             has_blockers = (
                 has_non_orphan_holders
+                or seed_remains
                 or bool(self._orphan_slots)
                 or bool(self._active_slots or self._preserved_slots or self._retained_dirs)
             )
@@ -1408,18 +1484,80 @@ class WorkspaceManager:
             except OSError:
                 # Non-empty (retained failures, preserved slots, or orphan work): leave intact.
                 pass
-        else:
-            rmdir_empty_with_retries(
+        elif os.path.lexists(run_dir):
+            removed = not _has_dir_entries(run_dir) and rmdir_empty_with_retries(
                 run_dir,
                 retries=_CLOSE_RMDIR_RETRIES,
                 retry_delay=_CLOSE_RMDIR_RETRY_DELAY,
             )
+            if not removed and os.path.lexists(run_dir):
+                self._warn_cleanup(f"Scratch run directory remained after cleanup: {run_dir}")
 
-    def _remove_seed(self, seed_dir: Path) -> None:
+    def _warn_cleanup(self, message: str) -> None:
+        with self._state_lock:
+            self.cleanup_warnings.append(message)
+        logger.warning("%s", message)
+
+    def _remove_seed(self, seed_dir: Path, *, preserve_static: bool = False) -> None:
+        if not os.path.lexists(seed_dir):
+            return
+        if preserve_static:
+            try:
+                check_unlinked(seed_dir)
+                children = list(seed_dir.iterdir())
+            except OSError as exc:
+                self._warn_cleanup(f"Failed to inspect scratch seed directory {seed_dir}: {exc}")
+                return
+            static_cf = {name.casefold() for name in self._static_dir_names}
+            for child in children:
+                if child.name.casefold() in static_cf:
+                    continue
+                err: OSError | None = None
+                try:
+                    safe_rmtree(child)
+                except OSError as exc:
+                    err = exc
+                if (
+                    os.path.lexists(child)
+                    and not is_link_or_junction(child)
+                    and child.is_dir()
+                    and not _has_dir_entries(child)
+                ):
+                    rmdir_empty_with_retries(
+                        child,
+                        retries=_CLOSE_RMDIR_RETRIES,
+                        retry_delay=_CLOSE_RMDIR_RETRY_DELAY,
+                    )
+                if os.path.lexists(child):
+                    if err is not None:
+                        self._warn_cleanup(
+                            f"Failed to remove private seed entry {child}: {err}"
+                        )
+                    else:
+                        self._warn_cleanup(f"Private seed entry remained after cleanup: {child}")
+            return
+
+        err = None
         try:
             safe_rmtree(seed_dir)
-        except OSError:
-            pass
+        except OSError as exc:
+            err = exc
+        if (
+            os.path.lexists(seed_dir)
+            and not is_link_or_junction(seed_dir)
+            and seed_dir.is_dir()
+            and not _has_dir_entries(seed_dir)
+        ):
+            rmdir_empty_with_retries(
+                seed_dir,
+                retries=_CLOSE_RMDIR_RETRIES,
+                retry_delay=_CLOSE_RMDIR_RETRY_DELAY,
+            )
+        if os.path.lexists(seed_dir):
+            if err is not None:
+                self._warn_cleanup(f"Failed to remove scratch seed directory {seed_dir}: {err}")
+            else:
+                self._warn_cleanup(f"Scratch seed directory remained after cleanup: {seed_dir}")
 
     # ------------------------------------------------------------------
     # Internal preflight & seeding helpers
