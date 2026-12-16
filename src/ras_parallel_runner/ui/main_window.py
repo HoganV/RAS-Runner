@@ -7,28 +7,32 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QModelIndex,
+    QObject,
+    QPersistentModelIndex,
+    QPoint,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QComboBox,
+    QDialog,
     QFileDialog,
-    QFrame,
-    QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
-    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
-    QProgressBar,
     QPushButton,
-    QSplitter,
     QStackedWidget,
     QStatusBar,
     QTableView,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -39,6 +43,7 @@ from ras_parallel_runner.models import (
     BatchFinishedEvent,
     LogEvent,
     OutputMode,
+    PlanDescriptor,
     PlanFinishedEvent,
     PlanJob,
     PlanProgressEvent,
@@ -47,6 +52,7 @@ from ras_parallel_runner.models import (
     QueueOrder,
     WorkerStatusEvent,
 )
+from ras_parallel_runner.ui.design import TOKENS, apply_design
 from ras_parallel_runner.ui.engine_adapter import (
     EngineServices,
     HardwareInfoLike,
@@ -58,19 +64,38 @@ from ras_parallel_runner.ui.formatting import (
     format_duration,
     is_terminal_state,
 )
+from ras_parallel_runner.ui.icons import icon
 from ras_parallel_runner.ui.log_console import LogConsole
 from ras_parallel_runner.ui.plan_table_model import (
+    SORT_ROLE,
     PlanFilterProxyModel,
     PlanTableModel,
-    ProgressBarDelegate,
 )
-from ras_parallel_runner.ui.qa_dialog import PlanQaDialog
+from ras_parallel_runner.ui.plan_view import configure_plan_table
+from ras_parallel_runner.ui.qa_dialog import PlanQaDialog, _resolve_hdf_display
 from ras_parallel_runner.ui.resource_panel import ResourcePanel
 from ras_parallel_runner.ui.tcu_dialog import TcuStatusDialog
-from ras_parallel_runner.ui.theme import badge_stylesheet, current_theme
+from ras_parallel_runner.ui.welcome import WelcomePage
 from ras_parallel_runner.ui.worker_strip import WorkerStrip
+from ras_parallel_runner.ui.workflow_layout import (
+    EngineSettingsDialog,
+    ProjectDialog,
+    RunLogDialog,
+    SetupStagePage,
+    TableStagePage,
+    WarningsDialog,
+    build_footer_divider,
+)
+from ras_parallel_runner.ui.workflow_shell import WorkflowShell
 
 logger = logging.getLogger(__name__)
+
+_STAGE_TO_FOOTER_INDEX: dict[str, int] = {
+    "plans": 0,
+    "setup": 1,
+    "monitor": 2,
+    "results": 3,
+}
 
 
 def _is_filesystem_root(path: Path) -> bool:
@@ -86,6 +111,36 @@ def _safe_resolve(path: Path) -> Path:
         return path.resolve()
     except OSError:
         return path
+
+
+def _plural(count: int, singular: str, plural: str | None = None) -> str:
+    word = singular if count == 1 else (plural or f"{singular}s")
+    return f"{count} {word}"
+
+
+class _SortablePlanFilterProxyModel(PlanFilterProxyModel):
+    """PlanFilterProxyModel with Python-aware SORT_ROLE comparison for tuple keys."""
+
+    def lessThan(  # noqa: N802
+        self,
+        source_left: QModelIndex | QPersistentModelIndex,
+        source_right: QModelIndex | QPersistentModelIndex,
+    ) -> bool:
+        model = self.sourceModel()
+        if model is None:
+            return super().lessThan(source_left, source_right)
+        left_val = model.data(source_left, SORT_ROLE)
+        right_val = model.data(source_right, SORT_ROLE)
+        if left_val is None and right_val is None:
+            return False
+        if left_val is None:
+            return True
+        if right_val is None:
+            return False
+        try:
+            return bool(left_val < right_val)
+        except TypeError:
+            return str(left_val) < str(right_val)
 
 
 class _EngineEventBridge(QObject):
@@ -109,6 +164,9 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__(parent)
         self._services: EngineServices = services if services is not None else EngineServices()
+        self._remember_recent_projects: bool = services is None
+
+        self._stage: str = "welcome"
         self._hardware_info: HardwareInfoLike | None = None
         self._installations: list[RasInstallationLike] = []
         self._tcu_accepted: bool = False
@@ -119,6 +177,8 @@ class MainWindow(QMainWindow):
         self._project_path_dirty: bool = False
         self._load_generation: int = 0
         self._is_loading: bool = False
+        self._current_warnings: list[str] = []
+        self._current_warnings_is_error: bool = False
 
         self._run_generation: int = 0
         self._is_running: bool = False
@@ -138,8 +198,11 @@ class MainWindow(QMainWindow):
         self._last_batch_config: BatchConfig | None = None
 
         self.setWindowTitle(f"RAS Parallel Runner v{__version__}")
-        self.resize(1220, 820)
         self.setMinimumSize(960, 640)
+        self.resize(1220, 820)
+
+        # Apply the desktop design system before creating child widgets.
+        apply_design(self)
 
         self._bridge = _EngineEventBridge(self)
         self._bridge.project_loaded.connect(
@@ -162,519 +225,504 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.setInterval(1000)
         self._elapsed_timer.timeout.connect(self._on_elapsed_tick)
 
-        self._build_menus()
         self._build_ui()
+        self._build_actions_and_menu()
 
+        # Keep statusBar() contract intact while hiding the legacy bottom chrome visually.
         status_bar = QStatusBar(self)
         status_bar.showMessage("Ready")
+        status_bar.hide()
         self.setStatusBar(status_bar)
 
         self._init_hardware_and_installations()
-        self._update_controls_state()
-        # Preserve exact initial status message contract expected by smoke tests.
+        self._set_stage("welcome")
         self.statusBar().showMessage("Ready")
 
     # ------------------------------------------------------------------
     # UI Construction
     # ------------------------------------------------------------------
-    def _build_menus(self) -> None:
-        menu_bar = self.menuBar()
-
-        file_menu = menu_bar.addMenu("&File")
-        self.act_open = QAction("&Open Project (.prj)...", self)
-        self.act_open.setShortcut(QKeySequence.StandardKey.Open)
-        self.act_open.triggered.connect(self._browse_project)
-        file_menu.addAction(self.act_open)
-
-        self.act_reload = QAction("&Reload Project", self)
-        self.act_reload.setShortcut(QKeySequence("F5"))
-        self.act_reload.triggered.connect(self.reload_project)
-        file_menu.addAction(self.act_reload)
-
-        file_menu.addSeparator()
-
-        self.act_retry_manifest = QAction("Load Previous &Manifest (Retry / Export)...", self)
-        self.act_retry_manifest.setShortcut(QKeySequence("Ctrl+Shift+M"))
-        self.act_retry_manifest.triggered.connect(self._browse_manifest_for_retry)
-        file_menu.addAction(self.act_retry_manifest)
-
-        self.act_export_csv = QAction("Export Manifest as &CSV...", self)
-        self.act_export_csv.triggered.connect(self._prompt_export_csv)
-        file_menu.addAction(self.act_export_csv)
-
-        self.act_export_md = QAction("Export Manifest as &Markdown...", self)
-        self.act_export_md.triggered.connect(self._prompt_export_markdown)
-        file_menu.addAction(self.act_export_md)
-
-        file_menu.addSeparator()
-
-        self.act_exit = QAction("E&xit", self)
-        self.act_exit.setShortcut(QKeySequence("Ctrl+Q"))
-        self.act_exit.triggered.connect(self.close)
-        file_menu.addAction(self.act_exit)
-
-        run_menu = menu_bar.addMenu("&Run")
-        self.act_run = QAction("&Run Selected Plans", self)
-        self.act_run.setShortcut(QKeySequence("Ctrl+R"))
-        self.act_run.triggered.connect(self.start_run)
-        run_menu.addAction(self.act_run)
-
-        self.act_stop = QAction("&Stop After Current", self)
-        self.act_stop.setShortcut(QKeySequence("Ctrl+."))
-        self.act_stop.triggered.connect(self.stop_after_current)
-        run_menu.addAction(self.act_stop)
-
-        self.act_cancel = QAction("&Cancel All Now", self)
-        self.act_cancel.setShortcut(QKeySequence("Ctrl+Shift+C"))
-        self.act_cancel.triggered.connect(self.cancel_all)
-        run_menu.addAction(self.act_cancel)
-
-        run_menu.addSeparator()
-
-        self.act_settings = QAction("QA &Thresholds && Advanced Settings...", self)
-        self.act_settings.triggered.connect(self._open_advanced_settings)
-        run_menu.addAction(self.act_settings)
-
-        view_menu = menu_bar.addMenu("&View")
-        self.act_focus_plan_filter = QAction("Filter &Plans", self)
-        self.act_focus_plan_filter.setShortcut(QKeySequence("Ctrl+F"))
-        self.act_focus_plan_filter.triggered.connect(self._focus_plan_filter)
-        view_menu.addAction(self.act_focus_plan_filter)
-
-        self.act_focus_log_search = QAction("Search &Logs", self)
-        self.act_focus_log_search.setShortcut(QKeySequence("Ctrl+L"))
-        self.act_focus_log_search.triggered.connect(self._focus_log_search)
-        view_menu.addAction(self.act_focus_log_search)
-
     def _build_ui(self) -> None:
-        central = QWidget(self)
-        main_layout = QVBoxLayout(central)
-        main_layout.setContentsMargins(10, 8, 10, 8)
-        main_layout.setSpacing(8)
+        self.shell = WorkflowShell(self)
+        self.setCentralWidget(self.shell)
 
-        # 1. Project & Engine Header Frame
-        main_layout.addWidget(self._build_header_frame(central))
+        self.shell.project_btn.clicked.connect(self._open_project_dialog)
+        self.shell.engine_btn.clicked.connect(self._open_engine_dialog)
+        self.shell.step_requested.connect(self._on_step_requested)
 
-        # 2. Project / Path Warnings Banner (hidden until warnings exist)
-        theme = current_theme(self)
-        self.warnings_banner = QFrame(central)
-        self.warnings_banner.setFrameShape(QFrame.Shape.StyledPanel)
-        self.warnings_banner.setStyleSheet(
-            f"QFrame {{ background-color: {theme.badge_warn_bg}; "
-            f"border: 1px solid {theme.badge_warn_border}; border-radius: 4px; }}"
-        )
-        warn_layout = QHBoxLayout(self.warnings_banner)
-        warn_layout.setContentsMargins(10, 5, 10, 5)
-        self.warnings_label = QLabel(self.warnings_banner)
-        self.warnings_label.setWordWrap(True)
-        self.warnings_label.setStyleSheet(
-            f"color: {theme.badge_warn_fg}; border: none; font-size: 12px;"
-        )
-        self.warnings_label.setAccessibleName("Project preflight warnings")
-        warn_layout.addWidget(self.warnings_label, 1)
-        self.warnings_banner.setVisible(False)
-        main_layout.addWidget(self.warnings_banner)
+        # 1. Welcome stage
+        self.welcome_page = WelcomePage(self.shell.body)
+        self.welcome_page.browse_requested.connect(self._browse_project)
+        self.welcome_page.project_requested.connect(self.load_project_async)
+        self.shell.body.addWidget(self.welcome_page)
 
-        # 3. Main Vertical Splitter: Upper (Plans) vs Lower (Workers + Logs)
-        #    with Resource/Action bar cleanly positioned in the upper/lower structure.
-        self.main_splitter = QSplitter(Qt.Orientation.Vertical, central)
-        self.main_splitter.setChildrenCollapsible(False)
-
-        # Upper pane: Plan Selection Toolbar + Plan Table + Resource Panel + Action Bar
-        upper_pane = QWidget(self.main_splitter)
-        upper_layout = QVBoxLayout(upper_pane)
-        upper_layout.setContentsMargins(0, 0, 0, 0)
-        upper_layout.setSpacing(6)
-
-        upper_layout.addLayout(self._build_selection_toolbar(upper_pane))
-        upper_layout.addWidget(self._build_plan_area(upper_pane), 1)
-
-        self.resource_panel = ResourcePanel(upper_pane)
-        self.resource_panel.settings_changed.connect(self._on_resource_settings_changed)
-        self.resource_panel.workers_changed.connect(self._on_workers_count_changed)
-        self.resource_panel.thresholds_changed.connect(self._on_thresholds_changed)
-        upper_layout.addWidget(self.resource_panel)
-
-        upper_layout.addWidget(self._build_action_bar(upper_pane))
-        self.main_splitter.addWidget(upper_pane)
-
-        # Lower pane: Worker Status Strip + Bounded Searchable Log Console
-        lower_pane = QWidget(self.main_splitter)
-        lower_layout = QVBoxLayout(lower_pane)
-        lower_layout.setContentsMargins(0, 2, 0, 0)
-        lower_layout.setSpacing(6)
-
-        self.worker_strip = WorkerStrip(lower_pane)
-        self.worker_strip.worker_selected.connect(self._on_worker_card_selected)
-        lower_layout.addWidget(self.worker_strip)
-
-        self.log_console = LogConsole(parent=lower_pane)
-        lower_layout.addWidget(self.log_console, 1)
-
-        self.main_splitter.addWidget(lower_pane)
-        self.main_splitter.setStretchFactor(0, 3)
-        self.main_splitter.setStretchFactor(1, 2)
-        self.main_splitter.setSizes([470, 240])
-
-        main_layout.addWidget(self.main_splitter, 1)
-        self.setCentralWidget(central)
-
-    def _build_header_frame(self, parent: QWidget) -> QFrame:
-        frame = QFrame(parent)
-        frame.setFrameShape(QFrame.Shape.StyledPanel)
-        grid = QGridLayout(frame)
-        grid.setContentsMargins(10, 7, 10, 7)
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(5)
-
-        # Row 0: Project .prj picker
-        prj_lbl = QLabel("&Project (.prj):", frame)
-        self.project_edit = QLineEdit(frame)
-        self.project_edit.setPlaceholderText("Select a HEC-RAS project (.prj) file...")
-        self.project_edit.setAccessibleName("HEC-RAS project file path")
-        self.project_edit.textEdited.connect(self._on_project_path_edited)
-        self.project_edit.returnPressed.connect(self.reload_project)
-        prj_lbl.setBuddy(self.project_edit)
-
-        self.project_browse_btn = QPushButton("Browse...", frame)
-        self.project_browse_btn.setAccessibleName("Browse for HEC-RAS project file")
-        self.project_browse_btn.clicked.connect(self._browse_project)
-
-        self.project_reload_btn = QPushButton("Reload", frame)
-        self.project_reload_btn.setAccessibleName("Reload HEC-RAS project")
-        self.project_reload_btn.clicked.connect(self.reload_project)
-
-        theme = current_theme(self)
-        self.unit_badge = QLabel("Units: --", frame)
-        self.unit_badge.setStyleSheet(
-            badge_stylesheet(
-                fg=theme.badge_neutral_fg,
-                bg=theme.badge_neutral_bg,
-                border=theme.badge_neutral_border,
-            )
-        )
-        self.unit_badge.setAccessibleName("Project unit system")
-
-        grid.addWidget(prj_lbl, 0, 0)
-        grid.addWidget(self.project_edit, 0, 1, 1, 3)
-        grid.addWidget(self.project_browse_btn, 0, 4)
-        grid.addWidget(self.project_reload_btn, 0, 5)
-        grid.addWidget(self.unit_badge, 0, 6)
-
-        # Row 1: HEC-RAS installation + TCU status + Working Copy mode badge
-        ras_lbl = QLabel("&HEC-RAS:", frame)
-        self.ras_combo = QComboBox(frame)
-        self.ras_combo.setMinimumWidth(260)
-        self.ras_combo.setAccessibleName("HEC-RAS installation selector")
-        self.ras_combo.currentIndexChanged.connect(self._on_installation_changed)
-        ras_lbl.setBuddy(self.ras_combo)
-
-        self.ras_browse_btn = QPushButton("Browse Ras.exe...", frame)
-        self.ras_browse_btn.setAccessibleName("Browse for custom Ras.exe installation")
-        self.ras_browse_btn.clicked.connect(self._browse_ras_exe)
-
-        self.tcu_badge = QPushButton("TCU: --", frame)
-        self.tcu_badge.setAccessibleName("HEC-RAS Terms and Conditions status")
-        self.tcu_badge.setToolTip("Click to view TCU preflight details or re-check status")
-        self.tcu_badge.clicked.connect(self._open_tcu_dialog)
-
-        self.output_mode_badge = QLabel("Output: Working Copy (Source Protected)", frame)
-        self.output_mode_badge.setToolTip(
-            "First release writes consolidated outputs to a sibling working copy only; "
-            "the source project folder is never modified."
-        )
-        self.output_mode_badge.setStyleSheet(
-            badge_stylesheet(
-                fg=theme.badge_info_fg,
-                bg=theme.badge_info_bg,
-                border=theme.badge_info_border,
-            )
-        )
-
-        grid.addWidget(ras_lbl, 1, 0)
-        grid.addWidget(self.ras_combo, 1, 1)
-        grid.addWidget(self.ras_browse_btn, 1, 2)
-        grid.addWidget(self.tcu_badge, 1, 3)
-        grid.addWidget(self.output_mode_badge, 1, 4, 1, 3)
-        grid.setColumnStretch(1, 1)
-
-        return frame
-
-    def _build_selection_toolbar(self, parent: QWidget) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(6)
-
-        row.addWidget(QLabel("Select:", parent))
-
-        self.select_all_btn = QPushButton("All", parent)
-        self.select_all_btn.clicked.connect(lambda: self.plan_model.select_all())
-        row.addWidget(self.select_all_btn)
-
-        self.select_none_btn = QPushButton("None", parent)
-        self.select_none_btn.clicked.connect(lambda: self.plan_model.select_none())
-        row.addWidget(self.select_none_btn)
-
-        self.select_stale_btn = QPushButton("Stale / Missing", parent)
-        self.select_stale_btn.clicked.connect(
-            lambda: self.plan_model.select_stale_or_missing()
-        )
-        row.addWidget(self.select_stale_btn)
-
-        self.select_failed_btn = QPushButton("Failed", parent)
-        self.select_failed_btn.clicked.connect(lambda: self.plan_model.select_failed())
-        row.addWidget(self.select_failed_btn)
-
-        self.retry_manifest_btn = QPushButton("Retry Manifest...", parent)
-        self.retry_manifest_btn.setToolTip(
-            "Load a previous run_manifest.json to select incomplete/failed plans for retry"
-        )
-        self.retry_manifest_btn.clicked.connect(self._browse_manifest_for_retry)
-        row.addWidget(self.retry_manifest_btn)
-
-        theme = current_theme(self)
-        self.selection_count_label = QLabel("Selected: 0 / 0", parent)
-        self.selection_count_label.setStyleSheet(
-            f"font-weight: 600; color: {theme.text_primary}; padding: 0 6px;"
-        )
-        self.selection_count_label.setAccessibleName("Selected plan count")
-        row.addWidget(self.selection_count_label)
-
-        row.addStretch(1)
-
-        filter_lbl = QLabel("&Filter:", parent)
-        self.plan_filter_edit = QLineEdit(parent)
-        self.plan_filter_edit.setPlaceholderText("Plan, title, geom, flow... (Ctrl+F)")
-        self.plan_filter_edit.setClearButtonEnabled(True)
-        self.plan_filter_edit.setMinimumWidth(180)
-        self.plan_filter_edit.setAccessibleName("Filter plans by text")
-        filter_lbl.setBuddy(self.plan_filter_edit)
-        row.addWidget(filter_lbl)
-        row.addWidget(self.plan_filter_edit)
-
-        self.status_filter_combo = QComboBox(parent)
-        self.status_filter_combo.addItem("All Statuses", "all")
-        self.status_filter_combo.addItem("Selected Only", "selected")
-        self.status_filter_combo.addItem("Active / Queued", "active")
-        self.status_filter_combo.addItem("Completed", "completed")
-        self.status_filter_combo.addItem("Warnings / Failed", "issues")
-        self.status_filter_combo.addItem("Stale / Missing", "stale_missing")
-        self.status_filter_combo.setAccessibleName("Filter plans by status")
-        row.addWidget(self.status_filter_combo)
-
-        order_lbl = QLabel("O&rder:", parent)
-        self.queue_order_combo = QComboBox(parent)
-        self.queue_order_combo.addItem("Table Order (FIFO)", QueueOrder.TABLE_ORDER)
-        self.queue_order_combo.addItem("Longest First (LPT)", QueueOrder.LONGEST_FIRST)
-        self.queue_order_combo.addItem("Shortest First", QueueOrder.SHORTEST_FIRST)
-        self.queue_order_combo.setAccessibleName("Plan execution queue order")
-        order_lbl.setBuddy(self.queue_order_combo)
-        row.addWidget(order_lbl)
-        row.addWidget(self.queue_order_combo)
-
-        return row
-
-    def _build_plan_area(self, parent: QWidget) -> QStackedWidget:
-        self.plan_stack = QStackedWidget(parent)
-
-        # Page 0: Empty state before a project is loaded
-        empty_frame = QFrame(self.plan_stack)
-        empty_frame.setFrameShape(QFrame.Shape.StyledPanel)
-        empty_layout = QVBoxLayout(empty_frame)
-        empty_layout.setContentsMargins(24, 24, 24, 24)
-        empty_layout.addStretch(1)
-
-        theme = current_theme(self)
-        self.empty_title_label = QLabel("No HEC-RAS project loaded", empty_frame)
-        self.empty_title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_title_label.setStyleSheet(
-            f"font-size: 15px; font-weight: 600; color: {theme.text_primary};"
-        )
-        empty_layout.addWidget(self.empty_title_label)
-
-        self.empty_subtitle_label = QLabel(
-            "Open a HEC-RAS .prj file (Ctrl+O) to inspect plans, check existing HDF status, "
-            "and run selected plans concurrently in an isolated Working Copy.",
-            empty_frame,
-        )
-        self.empty_subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_subtitle_label.setWordWrap(True)
-        self.empty_subtitle_label.setStyleSheet(f"color: {theme.text_muted};")
-        empty_layout.addWidget(self.empty_subtitle_label)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch(1)
-        self.empty_open_btn = QPushButton("Open HEC-RAS Project (.prj)...", empty_frame)
-        self.empty_open_btn.clicked.connect(self._browse_project)
-        btn_row.addWidget(self.empty_open_btn)
-        btn_row.addStretch(1)
-        empty_layout.addLayout(btn_row)
-        empty_layout.addStretch(1)
-
-        self.plan_stack.addWidget(empty_frame)
-
-        # Page 1: Plan table + empty-filter notification bar
-        table_container = QWidget(self.plan_stack)
-        table_layout = QVBoxLayout(table_container)
-        table_layout.setContentsMargins(0, 0, 0, 0)
-        table_layout.setSpacing(4)
-
+        # 2. Shared Plan Table / Worker Strip / Monitor / Results stage page
         self.plan_model = PlanTableModel(self)
-        self.plan_proxy = PlanFilterProxyModel(self)
+        self.plan_proxy = _SortablePlanFilterProxyModel(self)
         self.plan_proxy.setSourceModel(self.plan_model)
 
-        self.plan_table = QTableView(table_container)
+        self.plan_table = QTableView(self.shell.body)
         self.plan_table.setModel(self.plan_proxy)
-        self.plan_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.plan_table.setAccessibleName("HEC-RAS plans table")
         self.plan_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.plan_table.setAlternatingRowColors(True)
-        self.plan_table.setSortingEnabled(True)
-        self.plan_table.verticalHeader().setVisible(False)
-        self.plan_table.verticalHeader().setDefaultSectionSize(26)
         self.plan_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.plan_table.setAccessibleName("HEC-RAS plan execution table")
-        self.plan_table.setAccessibleDescription(
-            "Press Space to toggle plan selection; double-click or press Enter for QA details."
-        )
-        self.plan_table.setItemDelegateForColumn(
-            PlanTableModel.COL_PROGRESS, ProgressBarDelegate(self.plan_table)
-        )
+        self.plan_table.doubleClicked.connect(self._on_table_double_clicked)
+        self.plan_table.customContextMenuRequested.connect(self._on_table_context_menu)
         self.plan_table.installEventFilter(self)
+        configure_plan_table(self.plan_table, "plans")
+        self.plan_table.setSortingEnabled(True)
+        self.plan_table.sortByColumn(PlanTableModel.COL_PLAN, Qt.SortOrder.AscendingOrder)
+        self.plan_table.horizontalHeader().sortIndicatorChanged.connect(
+            self._on_plan_sort_changed
+        )
 
-        header = self.plan_table.horizontalHeader()
-        header.setStretchLastSection(False)
-        header.setSectionResizeMode(
-            PlanTableModel.COL_PLAN, QHeaderView.ResizeMode.ResizeToContents
-        )
-        header.setSectionResizeMode(PlanTableModel.COL_TITLE, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(
-            PlanTableModel.COL_GEOM, QHeaderView.ResizeMode.ResizeToContents
-        )
-        header.setSectionResizeMode(
-            PlanTableModel.COL_FLOW, QHeaderView.ResizeMode.ResizeToContents
-        )
-        header.setSectionResizeMode(
-            PlanTableModel.COL_TYPE, QHeaderView.ResizeMode.ResizeToContents
-        )
-        header.setSectionResizeMode(
-            PlanTableModel.COL_EXISTING, QHeaderView.ResizeMode.ResizeToContents
-        )
-        header.setSectionResizeMode(
-            PlanTableModel.COL_STATUS, QHeaderView.ResizeMode.ResizeToContents
-        )
-        header.setSectionResizeMode(PlanTableModel.COL_PROGRESS, QHeaderView.ResizeMode.Interactive)
-        header.setSectionResizeMode(
-            PlanTableModel.COL_ELAPSED, QHeaderView.ResizeMode.ResizeToContents
-        )
-        header.setSectionResizeMode(PlanTableModel.COL_QA, QHeaderView.ResizeMode.Interactive)
-        self.plan_table.setColumnWidth(PlanTableModel.COL_PROGRESS, 155)
-        self.plan_table.setColumnWidth(PlanTableModel.COL_QA, 115)
+        self.worker_strip = WorkerStrip(self.shell.body)
+        self.worker_strip.worker_selected.connect(self._on_worker_card_selected)
 
-        table_layout.addWidget(self.plan_table, 1)
+        self.table_page = TableStagePage(self.plan_table, self.worker_strip, self.shell.body)
+        self.shell.body.addWidget(self.table_page)
 
-        self.empty_filter_bar = QFrame(table_container)
-        self.empty_filter_bar.setFrameShape(QFrame.Shape.StyledPanel)
-        self.empty_filter_bar.setStyleSheet(
-            f"QFrame {{ background-color: {theme.surface_bg}; "
-            f"border: 1px solid {theme.surface_border}; border-radius: 4px; }}"
+        # Expose key sub-widgets directly on MainWindow for clear contracts.
+        self.plan_stack = self.table_page.plan_stack
+        self.empty_title_label = self.table_page.empty_title_label
+        self.empty_subtitle_label = self.table_page.empty_subtitle_label
+        self.empty_filter_bar = self.table_page.empty_filter_bar
+        self.clear_filter_btn = self.table_page.clear_filter_btn
+        self.unit_badge = self.table_page.unit_badge
+        self.plans_reload_btn = self.table_page.plans_reload_btn
+        self.select_all_btn = self.table_page.select_all_btn
+        self.select_none_btn = self.table_page.select_none_btn
+        self.select_more_btn = self.table_page.select_more_btn
+        self.plan_filter_edit = self.table_page.plan_filter_edit
+        self.status_filter_combo = self.table_page.status_filter_combo
+        self.warnings_banner = self.table_page.warnings_notice
+        self.warnings_label = self.table_page.warnings_label
+        self.batch_progress_bar = self.table_page.batch_progress_bar
+        self.batch_elapsed_label = self.table_page.elapsed_label
+        self.log_btn = self.table_page.log_btn
+        self.open_dest_btn = self.table_page.open_dest_btn
+        self.qa_details_btn = self.table_page.qa_details_btn
+        self.export_csv_btn = self.table_page.export_csv_btn
+        self.export_md_btn = self.table_page.export_md_btn
+        self.retry_failed_btn = self.table_page.retry_failed_btn
+        self.retry_manifest_btn = self.table_page.retry_manifest_btn
+
+        # Programmatic helper buttons matching More-menu shortcuts without toolbar clutter.
+        self.select_stale_btn = QPushButton("Stale / Missing", self.table_page)
+        self.select_stale_btn.setVisible(False)
+        self.select_stale_btn.clicked.connect(lambda: self.plan_model.select_stale_or_missing())
+
+        self.select_failed_btn = QPushButton("Failed", self.table_page)
+        self.select_failed_btn.setVisible(False)
+        self.select_failed_btn.clicked.connect(lambda: self.plan_model.select_failed())
+
+        # Wire Plans / Monitor / Results page controls.
+        self.plans_reload_btn.clicked.connect(self.reload_project)
+        self.select_all_btn.clicked.connect(lambda: self.plan_model.select_all())
+        self.select_none_btn.clicked.connect(lambda: self.plan_model.select_none())
+        self.table_page.act_select_stale.triggered.connect(
+            lambda: self.plan_model.select_stale_or_missing()
         )
-        ef_layout = QHBoxLayout(self.empty_filter_bar)
-        ef_layout.setContentsMargins(10, 4, 10, 4)
-        self.empty_filter_label = QLabel(
-            "No plans match the current filter.", self.empty_filter_bar
+        self.table_page.act_select_failed.triggered.connect(
+            lambda: self.plan_model.select_failed()
         )
-        self.empty_filter_label.setStyleSheet(f"color: {theme.text_secondary}; border: none;")
-        ef_layout.addWidget(self.empty_filter_label, 1)
-        self.clear_filter_btn = QPushButton("Clear Filter", self.empty_filter_bar)
+        self.table_page.act_select_unsteady.triggered.connect(self._select_unsteady_plans)
+        self.table_page.act_select_steady.triggered.connect(self._select_steady_plans)
+        self.table_page.act_select_from_manifest.triggered.connect(
+            self._browse_manifest_for_retry
+        )
+        self.table_page.warnings_details_btn.clicked.connect(self._open_warnings_dialog)
         self.clear_filter_btn.clicked.connect(self._clear_plan_filters)
-        ef_layout.addWidget(self.clear_filter_btn)
-        self.empty_filter_bar.setVisible(False)
-        table_layout.addWidget(self.empty_filter_bar)
+        self.log_btn.clicked.connect(self.open_log_dialog)
+        self.open_dest_btn.clicked.connect(self._open_results_dest_folder)
+        self.qa_details_btn.clicked.connect(self._open_selected_qa_dialog)
+        self.export_csv_btn.clicked.connect(self._prompt_export_csv)
+        self.export_md_btn.clicked.connect(self._prompt_export_markdown)
+        self.retry_failed_btn.clicked.connect(self._retry_failed_plans)
+        self.retry_manifest_btn.clicked.connect(self._browse_manifest_for_retry)
 
-        self.plan_stack.addWidget(table_container)
-        self.plan_stack.setCurrentIndex(0)
-
-        # Wire table & filter signals
         self.plan_model.selection_changed.connect(self._on_selection_changed)
         self.plan_filter_edit.textChanged.connect(self._on_plan_filter_changed)
         self.status_filter_combo.currentIndexChanged.connect(self._on_plan_filter_changed)
-        self.plan_table.doubleClicked.connect(self._on_table_double_clicked)
-        self.plan_table.customContextMenuRequested.connect(self._on_table_context_menu)
 
-        return self.plan_stack
+        # 3. Setup stage
+        self.resource_panel = ResourcePanel(self.shell.body)
+        self.resource_panel.settings_changed.connect(self._on_resource_settings_changed)
+        self.resource_panel.workers_changed.connect(self._on_workers_count_changed)
+        self.resource_panel.thresholds_changed.connect(self._on_thresholds_changed)
+        self.queue_order_combo = self.resource_panel.queue_order_combo
 
-    def _build_action_bar(self, parent: QWidget) -> QFrame:
-        frame = QFrame(parent)
-        frame.setFrameShape(QFrame.Shape.StyledPanel)
-        row = QHBoxLayout(frame)
-        row.setContentsMargins(10, 6, 10, 6)
-        row.setSpacing(8)
+        self.setup_page = SetupStagePage(self.resource_panel, self.shell.body)
+        self.setup_page.fix_tcu_btn.clicked.connect(self._open_engine_dialog)
+        self.shell.body.addWidget(self.setup_page)
 
-        theme = current_theme(self)
-        self.run_btn = QPushButton("Run Selected (0)", frame)
+        # 4. Stage-managed footer bar
+        self._build_footer()
+
+        # 5. Secondary modal & nonmodal dialogs (HEC-RAS settings, project switcher, run log)
+        self.engine_dialog = EngineSettingsDialog(self)
+        self.ras_combo = self.engine_dialog.ras_combo
+        self.ras_browse_btn = self.engine_dialog.ras_browse_btn
+        self.tcu_badge = self.engine_dialog.tcu_badge
+        self.ras_combo.currentIndexChanged.connect(self._on_installation_changed)
+        self.ras_browse_btn.clicked.connect(self._browse_ras_exe)
+        self.tcu_badge.clicked.connect(self._open_tcu_dialog)
+
+        self.project_dialog = ProjectDialog(self)
+        self.project_edit = self.project_dialog.project_edit
+        self.project_browse_btn = self.project_dialog.project_browse_btn
+        self.project_reload_btn = self.project_dialog.reload_btn
+        self.project_edit.textEdited.connect(self._on_project_path_edited)
+        self.project_edit.returnPressed.connect(self._accept_project_dialog)
+        self.project_browse_btn.clicked.connect(self._browse_project_in_dialog)
+        self.project_reload_btn.clicked.connect(self._reload_from_project_dialog)
+        self.project_dialog.load_btn.clicked.connect(self._accept_project_dialog)
+
+        self.log_console = LogConsole(parent=self)
+        self.log_dialog = RunLogDialog(self.log_console, parent=self)
+
+    def _build_footer(self) -> None:
+        self._footer_stack = QStackedWidget(self.shell.footer)
+        self.shell.footer_layout.addWidget(self._footer_stack, 1)
+
+        # Footer page 0: Plans
+        plans_footer = QWidget(self._footer_stack)
+        pf_layout = QHBoxLayout(plans_footer)
+        pf_layout.setContentsMargins(0, 0, 0, 0)
+        pf_layout.setSpacing(12)
+
+        self.selection_count_label = QLabel("Selected: 0 / 0", plans_footer)
+        self.selection_count_label.setObjectName("fieldLabel")
+        pf_layout.addWidget(self.selection_count_label)
+
+        self._plans_footer_hint = QLabel("Select at least one plan to continue", plans_footer)
+        self._plans_footer_hint.setObjectName("muted")
+        self._plans_footer_hint.setVisible(False)
+        pf_layout.addWidget(self._plans_footer_hint)
+
+        pf_layout.addStretch(1)
+
+        self.setup_btn = QPushButton("Continue to run setup", plans_footer)
+        self.setup_btn.setObjectName("primary")
+        self.setup_btn.setAccessibleName("Continue to run setup")
+        self.setup_btn.setIcon(icon("arrow-right", color="#ffffff", size=15))
+        self.setup_btn.setIconSize(QSize(15, 15))
+        self.setup_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.setup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setup_btn.clicked.connect(self._go_to_setup)
+        pf_layout.addWidget(self.setup_btn)
+        self._footer_stack.addWidget(plans_footer)
+
+        # Footer page 1: Setup
+        setup_footer = QWidget(self._footer_stack)
+        sf_layout = QHBoxLayout(setup_footer)
+        sf_layout.setContentsMargins(0, 0, 0, 0)
+        sf_layout.setSpacing(12)
+
+        self.back_btn = QPushButton("Back to plans", setup_footer)
+        self.back_btn.setObjectName("secondary")
+        self.back_btn.setAccessibleName("Back to plan selection")
+        self.back_btn.setIcon(icon("arrow-left", color=TOKENS.muted, size=15))
+        self.back_btn.setIconSize(QSize(15, 15))
+        self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.back_btn.clicked.connect(self._back_to_plans)
+        sf_layout.addWidget(self.back_btn)
+
+        sf_layout.addStretch(1)
+
+        self.run_btn = QPushButton("Run Selected (0)", setup_footer)
+        self.run_btn.setObjectName("primary")
         self.run_btn.setAccessibleName("Run selected HEC-RAS plans")
-        self.run_btn.setStyleSheet(
-            "QPushButton { font-weight: 700; padding: 5px 14px; }"
-            f"QPushButton:enabled {{ background-color: {theme.primary_btn_bg}; "
-            f"color: {theme.primary_btn_fg}; border-radius: 4px; }}"
-            f"QPushButton:enabled:hover {{ background-color: {theme.primary_btn_hover}; }}"
-        )
+        self.run_btn.setIcon(icon("play", color="#ffffff", size=15))
+        self.run_btn.setIconSize(QSize(15, 15))
+        self.run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.run_btn.clicked.connect(self.start_run)
-        row.addWidget(self.run_btn)
+        sf_layout.addWidget(self.run_btn)
+        self._footer_stack.addWidget(setup_footer)
 
-        self.stop_btn = QPushButton("Stop After Current", frame)
-        self.stop_btn.setAccessibleName("Stop queue after currently running plans finish")
+        # Footer page 2: Monitor
+        monitor_footer = QWidget(self._footer_stack)
+        mf_layout = QHBoxLayout(monitor_footer)
+        mf_layout.setContentsMargins(0, 0, 0, 0)
+        mf_layout.setSpacing(12)
+
+        self._monitor_footer_status = QLabel("Batch running...", monitor_footer)
+        self._monitor_footer_status.setObjectName("muted")
+        mf_layout.addWidget(self._monitor_footer_status)
+
+        mf_layout.addStretch(1)
+
+        self.stop_btn = QPushButton("Stop after current", monitor_footer)
+        self.stop_btn.setObjectName("secondary")
+        self.stop_btn.setAccessibleName("Stop batch after currently running plans finish")
         self.stop_btn.setToolTip(
-            "Stop dispatching new queued plans while letting active workers finish cleanly"
+            "Let active workers finish their current plans, then stop without starting more."
         )
+        self.stop_btn.setIcon(icon("stop", color=TOKENS.muted, size=15))
+        self.stop_btn.setIconSize(QSize(15, 15))
+        self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_btn.clicked.connect(self.stop_after_current)
-        row.addWidget(self.stop_btn)
+        mf_layout.addWidget(self.stop_btn)
 
-        self.cancel_btn = QPushButton("Cancel All", frame)
-        self.cancel_btn.setAccessibleName("Cancel all active HEC-RAS plans immediately")
-        self.cancel_btn.setToolTip("Immediately cancel all running plans and stop the batch")
+        mf_layout.addWidget(build_footer_divider(monitor_footer))
+
+        self.cancel_btn = QPushButton("Cancel all now", monitor_footer)
+        self.cancel_btn.setObjectName("danger")
+        self.cancel_btn.setAccessibleName("Cancel all active HEC-RAS runs immediately")
+        self.cancel_btn.setToolTip("Terminate all active HEC-RAS processes immediately.")
+        self.cancel_btn.setIcon(icon("close", color="#ffffff", size=15))
+        self.cancel_btn.setIconSize(QSize(15, 15))
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_btn.clicked.connect(self.cancel_all)
-        row.addWidget(self.cancel_btn)
+        mf_layout.addWidget(self.cancel_btn)
+        self._footer_stack.addWidget(monitor_footer)
 
-        self.batch_progress_bar = QProgressBar(frame)
-        self.batch_progress_bar.setRange(0, 100)
-        self.batch_progress_bar.setValue(0)
-        self.batch_progress_bar.setMinimumWidth(120)
-        self.batch_progress_bar.setMaximumHeight(18)
-        self.batch_progress_bar.setFormat("Idle")
-        self.batch_progress_bar.setAccessibleName("Overall batch progress")
-        row.addWidget(self.batch_progress_bar, 1)
+        # Footer page 3: Results
+        results_footer = QWidget(self._footer_stack)
+        rf_layout = QHBoxLayout(results_footer)
+        rf_layout.setContentsMargins(0, 0, 0, 0)
+        rf_layout.setSpacing(12)
 
-        self.batch_elapsed_label = QLabel("Elapsed: --:--", frame)
-        self.batch_elapsed_label.setStyleSheet(f"font-weight: 600; color: {theme.text_secondary};")
-        self.batch_elapsed_label.setAccessibleName("Batch elapsed time")
-        row.addWidget(self.batch_elapsed_label)
+        self._results_footer_status = QLabel("", results_footer)
+        self._results_footer_status.setObjectName("muted")
+        rf_layout.addWidget(self._results_footer_status)
 
-        self.export_csv_btn = QPushButton("Export CSV...", frame)
-        self.export_csv_btn.setAccessibleName("Export run manifest summary to CSV")
-        self.export_csv_btn.clicked.connect(self._prompt_export_csv)
-        row.addWidget(self.export_csv_btn)
+        rf_layout.addStretch(1)
 
-        self.export_md_btn = QPushButton("Export Markdown...", frame)
-        self.export_md_btn.setAccessibleName("Export run manifest QA report to Markdown")
-        self.export_md_btn.clicked.connect(self._prompt_export_markdown)
-        row.addWidget(self.export_md_btn)
+        self.next_batch_btn = QPushButton("Select plans for next batch", results_footer)
+        self.next_batch_btn.setObjectName("primary")
+        self.next_batch_btn.setAccessibleName("Return to plan selection for next batch")
+        self.next_batch_btn.setIcon(icon("arrow-left", color="#ffffff", size=15))
+        self.next_batch_btn.setIconSize(QSize(15, 15))
+        self.next_batch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.next_batch_btn.clicked.connect(self._return_to_plans_from_results)
+        rf_layout.addWidget(self.next_batch_btn)
+        self._footer_stack.addWidget(results_footer)
 
-        return frame
+    def _build_actions_and_menu(self) -> None:
+        menu = QMenu(self)
+
+        self.act_open = QAction("Open Project (.prj)...", self)
+        self.act_open.setShortcut(QKeySequence.StandardKey.Open)
+        self.act_open.triggered.connect(self._browse_project)
+        menu.addAction(self.act_open)
+
+        self.act_reload = QAction("Reload Project", self)
+        self.act_reload.setShortcut(QKeySequence("F5"))
+        self.act_reload.triggered.connect(self.reload_project)
+        menu.addAction(self.act_reload)
+
+        self.act_engine_settings = QAction("HEC-RAS Installation Settings...", self)
+        self.act_engine_settings.triggered.connect(self._open_engine_dialog)
+        menu.addAction(self.act_engine_settings)
+
+        menu.addSeparator()
+
+        self.act_retry_manifest = QAction("Load Previous Manifest (Retry / Export)...", self)
+        self.act_retry_manifest.setShortcut(QKeySequence("Ctrl+Shift+M"))
+        self.act_retry_manifest.triggered.connect(self._browse_manifest_for_retry)
+        menu.addAction(self.act_retry_manifest)
+
+        self.act_export_csv = QAction("Export Manifest as CSV...", self)
+        self.act_export_csv.triggered.connect(self._prompt_export_csv)
+        menu.addAction(self.act_export_csv)
+
+        self.act_export_md = QAction("Export Manifest as Markdown...", self)
+        self.act_export_md.triggered.connect(self._prompt_export_markdown)
+        menu.addAction(self.act_export_md)
+
+        menu.addSeparator()
+
+        self.act_run = QAction("Run Selected Plans", self)
+        self.act_run.setShortcut(QKeySequence("Ctrl+R"))
+        self.act_run.triggered.connect(self._on_run_action_triggered)
+        menu.addAction(self.act_run)
+
+        self.act_stop = QAction("Stop After Current", self)
+        self.act_stop.setShortcut(QKeySequence("Ctrl+."))
+        self.act_stop.triggered.connect(self.stop_after_current)
+        menu.addAction(self.act_stop)
+
+        self.act_cancel = QAction("Cancel All Now", self)
+        self.act_cancel.setShortcut(QKeySequence("Ctrl+Shift+C"))
+        self.act_cancel.triggered.connect(self.cancel_all)
+        menu.addAction(self.act_cancel)
+
+        menu.addSeparator()
+
+        self.act_settings = QAction("QA Thresholds && Advanced Settings...", self)
+        self.act_settings.triggered.connect(self._open_advanced_settings)
+        menu.addAction(self.act_settings)
+
+        self.act_focus_plan_filter = QAction("Filter Plans", self)
+        self.act_focus_plan_filter.setShortcut(QKeySequence("Ctrl+F"))
+        self.act_focus_plan_filter.triggered.connect(self._focus_plan_filter)
+        menu.addAction(self.act_focus_plan_filter)
+
+        self.act_focus_log_search = QAction("View Run Log / Search Logs", self)
+        self.act_focus_log_search.setShortcut(QKeySequence("Ctrl+L"))
+        self.act_focus_log_search.triggered.connect(self._focus_log_search)
+        menu.addAction(self.act_focus_log_search)
+
+        menu.addSeparator()
+
+        self.act_exit = QAction("Exit", self)
+        self.act_exit.setShortcut(QKeySequence("Ctrl+Q"))
+        self.act_exit.triggered.connect(self.close)
+        menu.addAction(self.act_exit)
+
+        self._app_menu = menu
+        self.shell.menu_btn.setMenu(menu)
+
+        # Register shortcuts on the window so they fire without a menu bar.
+        for action in (
+            self.act_open,
+            self.act_reload,
+            self.act_retry_manifest,
+            self.act_run,
+            self.act_stop,
+            self.act_cancel,
+            self.act_focus_plan_filter,
+            self.act_focus_log_search,
+            self.act_exit,
+        ):
+            self.addAction(action)
 
     # ------------------------------------------------------------------
-    # Keyboard / Accessibility Event Filter
+    # Stage Transitions & Navigation
     # ------------------------------------------------------------------
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+    def _set_stage(self, stage: str) -> None:
+        if stage not in {"welcome", "plans", "setup", "monitor", "results"}:
+            return
+        prev_stage = self._stage
+        self._stage = stage
+        self.shell.set_stage(stage)
+
+        if stage == "welcome":
+            self.shell.body.setCurrentWidget(self.welcome_page)
+        elif stage == "setup":
+            self.shell.body.setCurrentWidget(self.setup_page)
+            selected = self._ordered_selected_descriptors()
+            self.resource_panel.set_selection(selected)
+            proj_name = (
+                self._loaded_prj_path.name if self._loaded_prj_path is not None else "project"
+            )
+            self.setup_page.page_subtitle.setText(
+                f"Choose how to run {_plural(len(selected), 'plan')} from {proj_name}."
+            )
+            self._refresh_budget()
+        else:
+            self.shell.body.setCurrentWidget(self.table_page)
+            self.table_page.set_stage(stage)
+            configure_plan_table(self.plan_table, stage)
+            self._refresh_table_page_subtitle(stage)
+
+        footer_idx = _STAGE_TO_FOOTER_INDEX.get(stage)
+        if footer_idx is not None:
+            self._footer_stack.setCurrentIndex(footer_idx)
+
+        if stage in {"monitor", "results"}:
+            # Show strictly the executed/selected subset regardless of leftover Plans filters.
+            self.plan_proxy.set_text_filter("")
+            self.plan_proxy.set_status_filter("selected")
+            self.empty_filter_bar.setVisible(False)
+            if stage == "results":
+                self._refresh_results_summary()
+        elif stage == "plans":
+            if prev_stage == "results":
+                self._clear_plan_filters()
+            else:
+                self._on_plan_filter_changed()
+            self._refresh_warnings_banner(
+                self._current_warnings, is_error=self._current_warnings_is_error
+            )
+
+        self._update_controls_state()
+
+    def _refresh_table_page_subtitle(self, stage: str) -> None:
+        if stage == "plans" and self._loaded_prj_path is not None:
+            self.table_page.page_subtitle.setText(str(self._loaded_prj_path))
+        elif stage == "monitor" and self._last_batch_config is not None:
+            cfg = self._last_batch_config
+            self.table_page.page_subtitle.setText(
+                f"{_plural(cfg.max_workers, 'worker')} × "
+                f"{_plural(cfg.num_cores, 'core')} per plan → {cfg.dest_folder}"
+            )
+        elif stage == "results" and self._last_batch_config is not None:
+            self.table_page.page_subtitle.setText(
+                f"Output folder: {self._last_batch_config.dest_folder}"
+            )
+        else:
+            self.table_page.page_subtitle.setText("")
+
+    def _select_unsteady_plans(self) -> None:
+        if self._snapshot is None:
+            return
+        ids = [p.plan_number for p in self._snapshot.plans if not p.is_steady]
+        self.plan_model.select_plan_numbers(ids)
+
+    def _select_steady_plans(self) -> None:
+        if self._snapshot is None:
+            return
+        ids = [p.plan_number for p in self._snapshot.plans if p.is_steady]
+        self.plan_model.select_plan_numbers(ids)
+
+    def _on_step_requested(self, step_id: str) -> None:
+        if self._is_running or self._is_loading:
+            return
+        if step_id == "plans":
+            if self._stage == "results":
+                self._return_to_plans_from_results()
+            elif self._snapshot is not None and self._stage == "setup":
+                self._set_stage("plans")
+        elif step_id == "setup":
+            if self._can_enter_setup() and self._stage in {"plans", "results"}:
+                self._set_stage("setup")
+
+    def _can_enter_setup(self) -> bool:
+        return (
+            not self._is_running
+            and not self._is_loading
+            and self._snapshot is not None
+            and not self._project_path_dirty
+            and bool(self.plan_model.selected_plan_numbers())
+        )
+
+    def _go_to_setup(self) -> None:
+        if self._can_enter_setup():
+            self._set_stage("setup")
+
+    def _back_to_plans(self) -> None:
+        if not self._is_running and not self._is_loading and self._snapshot is not None:
+            self._set_stage("plans")
+
+    def _return_to_plans_from_results(self) -> None:
+        if self._is_running or self._is_loading or self._snapshot is None:
+            return
+        dest = self.resource_panel.dest_folder()
+        if dest is not None and dest.exists():
+            self.resource_panel.regenerate_sibling_dest()
+        self._set_stage("plans")
+
+    def _on_run_action_triggered(self) -> None:
+        """Keyboard shortcut / menu guard: launch only from the Setup stage."""
+        if self._stage != "setup":
+            return
+        self.start_run()
+
+    # ------------------------------------------------------------------
+    # Event Filter (Keyboard Accessibility on Plan Table)
+    # ------------------------------------------------------------------
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
         if watched is self.plan_table and event.type() == QEvent.Type.KeyPress:
-            key_event = event
-            if isinstance(key_event, QKeyEvent):
-                if key_event.key() == Qt.Key.Key_Space:
-                    idx = self.plan_table.currentIndex()
-                    if idx.isValid():
-                        src = self.plan_proxy.mapToSource(idx)
-                        self.plan_model.toggle_row(src.row())
-                        return True
-                if key_event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
+            if isinstance(event, QKeyEvent):
+                if event.key() in {Qt.Key.Key_Space, Qt.Key.Key_Select}:
+                    if self._stage == "plans" and not self._is_running:
+                        idx = self.plan_table.currentIndex()
+                        if idx.isValid():
+                            source_idx = self.plan_proxy.mapToSource(idx)
+                            self.plan_model.toggle_row(source_idx.row())
+                    return True
+                if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
                     idx = self.plan_table.currentIndex()
                     if idx.isValid():
                         self._on_table_double_clicked(idx)
@@ -682,7 +730,7 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     # ------------------------------------------------------------------
-    # Hardware & HEC-RAS Discovery
+    # Hardware & HEC-RAS Discovery / Dialogs
     # ------------------------------------------------------------------
     def _init_hardware_and_installations(self) -> None:
         try:
@@ -726,21 +774,15 @@ class MainWindow(QMainWindow):
         self._update_controls_state()
 
     def _refresh_tcu_status(self) -> None:
-        theme = current_theme(self)
         inst = self.selected_installation()
         if inst is None:
             self._tcu_accepted = False
             self._tcu_message = "No HEC-RAS installation selected."
             self.tcu_badge.setText("No HEC-RAS")
             self.tcu_badge.setToolTip(self._tcu_message)
-            self.tcu_badge.setStyleSheet(
-                badge_stylesheet(
-                    fg=theme.badge_neutral_fg,
-                    bg=theme.badge_neutral_bg,
-                    border=theme.badge_neutral_border,
-                    padding="3px 8px",
-                )
-            )
+            self.tcu_badge.setStyleSheet("")
+            self.engine_dialog.tcu_detail_label.setText(self._tcu_message)
+            self.shell.set_engine("", False, self._tcu_message)
             return
 
         try:
@@ -753,30 +795,85 @@ class MainWindow(QMainWindow):
         if self._tcu_accepted:
             self.tcu_badge.setText("● TCU OK")
             self.tcu_badge.setStyleSheet(
-                badge_stylesheet(
-                    fg=theme.badge_ok_fg,
-                    bg=theme.badge_ok_bg,
-                    border=theme.badge_ok_border,
-                    padding="3px 8px",
-                )
+                f"QPushButton {{ background-color: {TOKENS.success_bg}; "
+                f"color: {TOKENS.success_fg}; "
+                f"border: 1px solid {TOKENS.success_border}; border-radius: 6px; "
+                f"padding: 4px 10px; font-weight: 600; }}"
             )
         else:
             self.tcu_badge.setText("▲ TCU Required")
             self.tcu_badge.setStyleSheet(
-                badge_stylesheet(
-                    fg=theme.badge_err_fg,
-                    bg=theme.badge_err_bg,
-                    border=theme.badge_err_border,
-                    padding="3px 8px",
-                )
+                f"QPushButton {{ background-color: {TOKENS.danger_bg}; color: {TOKENS.danger_fg}; "
+                f"border: 1px solid {TOKENS.danger_border}; border-radius: 6px; "
+                f"padding: 4px 10px; font-weight: 600; }}"
             )
         self.tcu_badge.setToolTip(self._tcu_message)
+        self.engine_dialog.tcu_detail_label.setText(self._tcu_message)
+        self.shell.set_engine(
+            inst.version,
+            self._tcu_accepted,
+            f"HEC-RAS {inst.version} ({inst.exe}) — {self._tcu_message}",
+        )
+
+    def _open_engine_dialog(self) -> None:
+        if self._is_running or self._is_loading:
+            return
+        self._refresh_tcu_status()
+        self.engine_dialog.exec()
+        self._refresh_tcu_status()
+        self._update_controls_state()
+
+    def _open_project_dialog(self) -> None:
+        if self._is_running or self._is_loading:
+            return
+        prev_text = self.project_edit.text()
+        prev_dirty = self._project_path_dirty
+        prev_warnings = list(self._current_warnings)
+        prev_warnings_is_error = self._current_warnings_is_error
+
+        if self._loaded_prj_path is not None and not self._project_path_dirty:
+            self.project_edit.setText(str(self._loaded_prj_path))
+        result = self.project_dialog.exec()
+        if result != QDialog.DialogCode.Accepted:
+            self.project_edit.setText(prev_text)
+            self._project_path_dirty = prev_dirty
+            self._refresh_warnings_banner(prev_warnings, is_error=prev_warnings_is_error)
+            self._update_controls_state()
+
+    def _browse_project_in_dialog(self) -> None:
+        if self._is_running:
+            return
+        start_dir = str(self._loaded_prj_path.parent) if self._loaded_prj_path else ""
+        path_str, _ = QFileDialog.getOpenFileName(
+            self.project_dialog,
+            "Open HEC-RAS Project",
+            start_dir,
+            "HEC-RAS Project (*.prj);;All Files (*)",
+        )
+        if path_str:
+            self.project_edit.setText(path_str)
+            self.project_dialog.accept()
+            self.load_project_async(Path(path_str))
+
+    def _accept_project_dialog(self) -> None:
+        raw = self.project_edit.text().strip()
+        if not raw:
+            return
+        self.project_dialog.accept()
+        self.load_project_async(Path(raw))
+
+    def _reload_from_project_dialog(self) -> None:
+        if self._loaded_prj_path is None:
+            return
+        self.project_dialog.accept()
+        self.load_project_async(self._loaded_prj_path)
 
     def _browse_ras_exe(self) -> None:
         if self._is_running:
             return
+        parent = self.engine_dialog if self.engine_dialog.isVisible() else self
         path_str, _ = QFileDialog.getOpenFileName(
-            self,
+            parent,
             "Select HEC-RAS Executable (Ras.exe)",
             "",
             "HEC-RAS Executable (Ras.exe);;Executables (*.exe);;All Files (*)",
@@ -832,6 +929,25 @@ class MainWindow(QMainWindow):
         self._refresh_tcu_status()
         self._update_controls_state()
 
+    def _open_warnings_dialog(self) -> None:
+        if not self._current_warnings:
+            return
+        title = (
+            "Project Load Error"
+            if self._current_warnings_is_error
+            else "Project Preflight Warnings"
+        )
+        dialog = WarningsDialog(title, self._current_warnings, parent=self)
+        dialog.exec()
+
+    def open_log_dialog(self, *, focus_search: bool = False) -> None:
+        """Show and raise the nonmodal run log dialog."""
+        self.log_dialog.show()
+        self.log_dialog.raise_()
+        self.log_dialog.activateWindow()
+        if focus_search:
+            self.log_console.focus_search()
+
     # ------------------------------------------------------------------
     # Async Project Loading & Stale Path Guard
     # ------------------------------------------------------------------
@@ -870,9 +986,13 @@ class MainWindow(QMainWindow):
             self._load_generation += 1
             self._is_loading = False
             self._project_path_dirty = True
-            self._refresh_warnings_banner(
-                [f"Project file does not exist: {project_prj}"]
-            )
+            err_msg = f"Project file does not exist: {project_prj}"
+            self._refresh_warnings_banner([err_msg], is_error=True)
+            if self._stage == "welcome":
+                self.welcome_page.set_loading(False)
+                self.welcome_page.show_error(err_msg)
+            elif self._stage in {"setup", "results"}:
+                self._set_stage("plans")
             self.statusBar().showMessage(f"Project file not found: {project_prj}")
             self._update_controls_state()
             return
@@ -887,6 +1007,8 @@ class MainWindow(QMainWindow):
         inst = self.selected_installation()
         ras_exe = inst.exe if inst is not None else None
 
+        if self._stage == "welcome":
+            self.welcome_page.set_loading(True)
         self.statusBar().showMessage(f"Loading project {project_prj.name}...")
         self._update_controls_state()
 
@@ -905,7 +1027,7 @@ class MainWindow(QMainWindow):
 
     def _on_project_loaded(self, generation: int, snapshot: ProjectSnapshotLike) -> None:
         if generation != self._load_generation:
-            return  # Stale load completed after a newer load was requested.
+            return
         prev_prj = self._loaded_prj_path
         self._is_loading = False
         self._snapshot = snapshot
@@ -913,6 +1035,11 @@ class MainWindow(QMainWindow):
         self._project_path_dirty = False
         if prev_prj is not None and _safe_resolve(prev_prj) != _safe_resolve(snapshot.project_prj):
             self._last_manifest_path = None
+            self._last_batch_config = None
+
+        self.welcome_page.set_loading(False)
+        if self._remember_recent_projects:
+            self.welcome_page.remember_project(snapshot.project_prj)
 
         self._batch_started_at = None
         self._batch_total_plans = 0
@@ -928,6 +1055,7 @@ class MainWindow(QMainWindow):
         self.batch_elapsed_label.setText("Elapsed: --:--")
 
         self.project_edit.setText(str(snapshot.project_prj))
+        self.shell.set_project(snapshot.project_prj)
         unit_text = "SI Metric (m)" if snapshot.is_metric else "US Customary (ft)"
         self.unit_badge.setText(f"Units: {unit_text}")
 
@@ -941,6 +1069,7 @@ class MainWindow(QMainWindow):
             max_vol_warn=adv.max_vol_error_pct_warn,
             max_wsel_warn=adv.max_wsel_error_warn,
         )
+        self.resource_panel.set_selection(self._ordered_selected_descriptors())
 
         if snapshot.plans:
             self.plan_stack.setCurrentIndex(1)
@@ -951,18 +1080,21 @@ class MainWindow(QMainWindow):
             )
             self.plan_stack.setCurrentIndex(0)
 
-        self._refresh_warnings_banner(list(snapshot.warnings))
+        self._clear_plan_filters()
+        self._refresh_warnings_banner(list(snapshot.warnings), is_error=False)
+        self._set_stage("plans")
         self._update_empty_filter_banner()
+
         self.log_console.append_info(
-            f"Loaded {snapshot.project_prj.name}: {len(snapshot.plans)} plan(s) ({unit_text})."
+            f"Loaded {snapshot.project_prj.name}: "
+            f"{_plural(len(snapshot.plans), 'plan')} ({unit_text})."
         )
         for warning in snapshot.warnings:
             self.log_console.append_info(f"Preflight warning: {warning}", level="WARNING")
 
         self.statusBar().showMessage(
-            f"Loaded {snapshot.project_prj.name} ({len(snapshot.plans)} plans)"
+            f"Loaded {snapshot.project_prj.name} ({_plural(len(snapshot.plans), 'plan')})"
         )
-        self._update_controls_state()
 
     def _on_project_load_failed(self, generation: int, error_msg: str) -> None:
         if generation != self._load_generation:
@@ -972,70 +1104,137 @@ class MainWindow(QMainWindow):
         self._project_path_dirty = (
             self._loaded_prj_path is None or current_text != str(self._loaded_prj_path)
         )
+        self.welcome_page.set_loading(False)
+        if self._stage == "welcome":
+            self.welcome_page.show_error(f"Failed to load project: {error_msg}")
         self.log_console.append_info(f"Project load failed: {error_msg}", level="ERROR")
         self.statusBar().showMessage("Project load failed")
-        self._refresh_warnings_banner([f"Failed to load project: {error_msg}"])
-        self._update_controls_state()
+        self._refresh_warnings_banner([f"Failed to load project: {error_msg}"], is_error=True)
+        if self._stage in {"setup", "results"}:
+            self._set_stage("plans")
+        else:
+            self._update_controls_state()
 
     def _on_project_path_edited(self, text: str) -> None:
         cleaned = text.strip()
         if not cleaned and self._loaded_prj_path is None:
             self._project_path_dirty = False
-            self._refresh_warnings_banner([])
+            self._refresh_warnings_banner([], is_error=False)
         elif self._loaded_prj_path is not None and cleaned == str(self._loaded_prj_path):
             self._project_path_dirty = False
             warnings = list(self._snapshot.warnings) if self._snapshot is not None else []
-            self._refresh_warnings_banner(warnings)
+            self._refresh_warnings_banner(warnings, is_error=False)
         else:
             self._project_path_dirty = True
             self._refresh_warnings_banner(
-                ["Project path changed — click Reload (F5) before running."]
+                ["Project path changed — click Reload (F5) before running."],
+                is_error=False,
             )
         self._update_controls_state()
 
-    def _refresh_warnings_banner(self, warnings: list[str]) -> None:
-        if not warnings:
-            self.warnings_banner.setVisible(False)
-            self.warnings_label.setText("")
+    def _refresh_warnings_banner(self, warnings: list[str], *, is_error: bool = False) -> None:
+        self._current_warnings = [w for w in warnings if w.strip()]
+        self._current_warnings_is_error = is_error
+        if not self._current_warnings:
+            self.table_page.set_warning_notice("", is_error=False, visible=False)
             return
-        self.warnings_label.setText(" • ".join(warnings))
-        self.warnings_banner.setVisible(True)
+        joined = " • ".join(self._current_warnings)
+        self.table_page.set_warning_notice(
+            joined,
+            is_error=is_error,
+            visible=(self._stage == "plans"),
+        )
 
     # ------------------------------------------------------------------
     # Plan Filtering, Selection & QA Inspection
     # ------------------------------------------------------------------
+    def _ordered_selected_descriptors(self) -> list[PlanDescriptor]:
+        """Return all selected plans in the active plan-table sort order (ignoring filters)."""
+        sort_col = self.plan_proxy.sortColumn()
+        sort_order = self.plan_proxy.sortOrder()
+        if sort_col < 0:
+            header = self.plan_table.horizontalHeader()
+            sort_col = header.sortIndicatorSection()
+            sort_order = header.sortIndicatorOrder()
+        if sort_col < 0:
+            return self.plan_model.selected_descriptors()
+
+        selected_rows: list[tuple[object, int, PlanDescriptor]] = []
+        for src_row in range(self.plan_model.rowCount()):
+            job = self.plan_model.job_at(src_row)
+            if job is None or not job.selected:
+                continue
+            key = self.plan_model.data(self.plan_model.index(src_row, sort_col), SORT_ROLE)
+            selected_rows.append((key, src_row, job.descriptor))
+
+        descending = sort_order == Qt.SortOrder.DescendingOrder
+        try:
+            selected_rows.sort(key=lambda item: item[0], reverse=descending)
+        except TypeError:
+            selected_rows.sort(key=lambda item: str(item[0]), reverse=descending)
+        return [desc for _, _, desc in selected_rows]
+
+    def _on_plan_sort_changed(self, _col: int, _order: Qt.SortOrder) -> None:
+        self.resource_panel.set_selection(self._ordered_selected_descriptors())
+
     def _on_selection_changed(self, selected: int, total: int) -> None:
         self.selection_count_label.setText(f"Selected: {selected} / {total}")
+        self._plans_footer_hint.setVisible(selected == 0 and total > 0)
         self.run_btn.setText(f"Run Selected ({selected})")
+        self.resource_panel.set_selection(self._ordered_selected_descriptors())
         self._update_controls_state()
 
     def _on_plan_filter_changed(self) -> None:
+        if self._stage in {"monitor", "results"}:
+            return
         self.plan_proxy.set_text_filter(self.plan_filter_edit.text())
         status_mode = str(self.status_filter_combo.currentData() or "all")
         self.plan_proxy.set_status_filter(status_mode)
         self._update_empty_filter_banner()
 
     def _update_empty_filter_banner(self) -> None:
+        if self._stage != "plans":
+            self.empty_filter_bar.setVisible(False)
+            return
         has_plans = self.plan_model.rowCount() > 0
         no_matches = has_plans and self.plan_proxy.rowCount() == 0
         self.empty_filter_bar.setVisible(no_matches)
 
     def _clear_plan_filters(self) -> None:
+        self.plan_filter_edit.blockSignals(True)
+        self.status_filter_combo.blockSignals(True)
         self.plan_filter_edit.clear()
         self.status_filter_combo.setCurrentIndex(0)
+        self.plan_filter_edit.blockSignals(False)
+        self.status_filter_combo.blockSignals(False)
+        if self._stage not in {"monitor", "results"}:
+            self._on_plan_filter_changed()
 
     def _focus_plan_filter(self) -> None:
+        if self._stage != "plans":
+            return
         self.plan_filter_edit.setFocus()
         self.plan_filter_edit.selectAll()
 
     def _focus_log_search(self) -> None:
-        self.log_console.focus_search()
+        self.open_log_dialog(focus_search=True)
 
     def _on_table_double_clicked(self, proxy_index: QModelIndex) -> None:
         if not proxy_index.isValid():
             return
         source_index = self.plan_proxy.mapToSource(proxy_index)
         job = self.plan_model.job_at(source_index.row())
+        if job is not None:
+            self.open_qa_dialog(job)
+
+    def _open_selected_qa_dialog(self) -> None:
+        proxy_idx = self.plan_table.currentIndex()
+        if not proxy_idx.isValid() and self.plan_proxy.rowCount() > 0:
+            proxy_idx = self.plan_proxy.index(0, 0)
+        if not proxy_idx.isValid():
+            return
+        source_idx = self.plan_proxy.mapToSource(proxy_idx)
+        job = self.plan_model.job_at(source_idx.row())
         if job is not None:
             self.open_qa_dialog(job)
 
@@ -1069,21 +1268,19 @@ class MainWindow(QMainWindow):
         act_toggle = menu.addAction(
             "Deselect Plan" if job.selected else "Select Plan"
         )
-        act_toggle.setEnabled(not self._is_running)
+        act_toggle.setEnabled(self._stage == "plans" and not self._is_running)
         act_toggle.triggered.connect(
             lambda: self.plan_model.toggle_row(source_index.row())
         )
 
         act_log = menu.addAction(f"Filter Logs to {job.descriptor.plan_tag}")
-        act_log.triggered.connect(
-            lambda: self.log_console.set_plan_filter(job.plan_number)
-        )
+        act_log.triggered.connect(lambda: self._open_log_for_plan(job.plan_number))
 
         menu.addSeparator()
 
-        hdf_path = job.qa.output_hdf or job.descriptor.hdf_file
+        hdf_role, hdf_path = _resolve_hdf_display(job)
         hdf_dir = hdf_path.parent if hdf_path is not None else None
-        act_open_hdf = menu.addAction("Open Output HDF Folder")
+        act_open_hdf = menu.addAction(f"Open {hdf_role} Folder")
         act_open_hdf.setEnabled(hdf_dir is not None and hdf_dir.exists())
         if hdf_dir is not None:
             act_open_hdf.triggered.connect(
@@ -1099,6 +1296,10 @@ class MainWindow(QMainWindow):
             )
 
         menu.exec(self.plan_table.viewport().mapToGlobal(pos))
+
+    def _open_log_for_plan(self, plan_number: str) -> None:
+        self.log_console.set_plan_filter(plan_number)
+        self.open_log_dialog()
 
     # ------------------------------------------------------------------
     # Resource Settings & Hardware Budget
@@ -1142,6 +1343,8 @@ class MainWindow(QMainWindow):
 
     def _on_worker_card_selected(self, worker_id: object) -> None:
         self.log_console.set_worker_filter(worker_id if isinstance(worker_id, int) else None)
+        if isinstance(worker_id, int) and self.log_dialog.isVisible():
+            self.log_dialog.raise_()
 
     # ------------------------------------------------------------------
     # Batch Execution, Stop & Cancel
@@ -1178,7 +1381,7 @@ class MainWindow(QMainWindow):
             return (
                 False,
                 f"HEC-RAS TCU must be accepted before running ({self._tcu_message}). "
-                "Click the '▲ TCU Required' badge above to review and re-check.",
+                "Open HEC-RAS installation settings to review and re-check.",
             )
 
         selected_plans = self.plan_model.selected_plan_numbers()
@@ -1265,7 +1468,6 @@ class MainWindow(QMainWindow):
             if not self._confirm_red_budget(self.resource_panel.budget_message):
                 self.statusBar().showMessage("Batch launch cancelled due to oversubscribed budget.")
                 return False
-            # Re-verify prerequisites after modal confirmation dialog.
             ok, reason = self._validate_run_prerequisites()
             if not ok:
                 self.statusBar().showMessage(reason)
@@ -1279,7 +1481,7 @@ class MainWindow(QMainWindow):
         scratch_root = self.resource_panel.scratch_root()
         assert dest_folder is not None and scratch_root is not None
 
-        selected_descriptors = self.plan_model.selected_descriptors()
+        selected_descriptors = self._ordered_selected_descriptors()
         selected_numbers = [desc.plan_number for desc in selected_descriptors]
         adv = self.resource_panel.advanced_settings
         affinity_mode = (
@@ -1354,19 +1556,26 @@ class MainWindow(QMainWindow):
         self.batch_progress_bar.setRange(0, max(1, self._batch_total_plans))
         self.batch_progress_bar.setValue(0)
         self.batch_progress_bar.setFormat(f"0 / {self._batch_total_plans} done")
+        self.table_page.monitor_progress_meta.setText(f"0 / {self._batch_total_plans} done")
         self.batch_elapsed_label.setText("Elapsed: 00:00")
+        self._monitor_footer_status.setText(
+            f"Running {_plural(len(selected_numbers), 'plan')} "
+            f"across {_plural(config.max_workers, 'worker')}"
+        )
 
         self.log_console.append_info(
-            f"Starting batch: {len(selected_numbers)} plan(s), "
-            f"{config.max_workers} worker(s) × {config.num_cores} core(s) -> {dest_folder}"
+            f"Starting batch: {_plural(len(selected_numbers), 'plan')}, "
+            f"{_plural(config.max_workers, 'worker')} × "
+            f"{_plural(config.num_cores, 'core')} -> {dest_folder}"
         )
         self.statusBar().showMessage(
-            f"Running {len(selected_numbers)} plan(s) on {config.max_workers} worker(s)..."
+            f"Running {_plural(len(selected_numbers), 'plan')} "
+            f"on {_plural(config.max_workers, 'worker')}..."
         )
 
         self._active_scheduler = scheduler
         self._elapsed_timer.start()
-        self._update_controls_state()
+        self._set_stage("monitor")
 
         def _run_worker() -> None:
             try:
@@ -1394,6 +1603,7 @@ class MainWindow(QMainWindow):
             "Graceful stop requested: active workers will finish; queued plans will not start.",
             level="WARNING",
         )
+        self._monitor_footer_status.setText("Stopping after active plans finish...")
         self.statusBar().showMessage("Stopping after current active plans finish...")
         self._update_controls_state()
 
@@ -1409,6 +1619,7 @@ class MainWindow(QMainWindow):
         self.log_console.append_info(
             "Immediate cancellation requested for all active workers.", level="WARNING"
         )
+        self._monitor_footer_status.setText("Cancelling all active plans...")
         self.statusBar().showMessage("Cancelling all active plans...")
         self._update_controls_state()
 
@@ -1470,7 +1681,9 @@ class MainWindow(QMainWindow):
         self.batch_progress_bar.setValue(min(done, total))
         failed = len(self._batch_failed_plans)
         suffix = f" ({failed} failed)" if failed else ""
-        self.batch_progress_bar.setFormat(f"{done} / {self._batch_total_plans} done{suffix}")
+        text = f"{done} / {self._batch_total_plans} done{suffix}"
+        self.batch_progress_bar.setFormat(text)
+        self.table_page.monitor_progress_meta.setText(text)
 
     def _on_run_error(self, run_gen: int, error_msg: str) -> None:
         if run_gen != self._run_generation:
@@ -1524,10 +1737,9 @@ class MainWindow(QMainWindow):
 
         if not self._pending_close:
             self.resource_panel.regenerate_sibling_dest()
-
-        self._update_controls_state()
-
-        if self._pending_close:
+            self._set_stage("results")
+        else:
+            self._update_controls_state()
             self._pending_close = False
             self.close()
 
@@ -1537,6 +1749,70 @@ class MainWindow(QMainWindow):
             self.batch_elapsed_label.setText(f"Elapsed: {format_duration(secs)}")
         self.plan_model.tick_elapsed()
         self.worker_strip.tick()
+
+    def _refresh_results_summary(self) -> None:
+        completed = warnings = failed = cancelled = skipped = 0
+        for plan_num in self._batch_plan_numbers:
+            job = self.plan_model.job_for_plan(plan_num)
+            if job is None:
+                continue
+            if job.state is PlanState.COMPLETED:
+                completed += 1
+            elif job.state is PlanState.COMPLETED_WITH_WARNINGS:
+                warnings += 1
+            elif job.state is PlanState.FAILED:
+                failed += 1
+            elif job.state is PlanState.CANCELLED:
+                cancelled += 1
+            elif job.state is PlanState.SKIPPED:
+                skipped += 1
+        self.table_page.set_results_summary(
+            completed=completed,
+            warnings=warnings,
+            failed=failed,
+            cancelled=cancelled,
+            skipped=skipped,
+        )
+        if self._last_manifest_path is not None and self._last_manifest_path.is_file():
+            self._results_footer_status.setText(f"Manifest: {self._last_manifest_path.name}")
+        elif self._last_batch_config is not None:
+            self._results_footer_status.setText(
+                f"Working copy: {self._last_batch_config.dest_folder.name}"
+            )
+        else:
+            self._results_footer_status.setText("")
+
+    def _open_results_dest_folder(self) -> None:
+        if self._last_batch_config is None:
+            return
+        dest = self._last_batch_config.dest_folder
+        if dest.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest)))
+        else:
+            self._show_warning(
+                "Output Folder Unavailable",
+                f"The Working Copy output folder does not exist yet:\n{dest}",
+            )
+
+    def _retry_failed_plans(self) -> None:
+        if self._is_running or self._is_loading or self._snapshot is None:
+            return
+        retry_ids = [
+            plan_num
+            for plan_num in self._batch_plan_numbers
+            if (job := self.plan_model.job_for_plan(plan_num)) is not None
+            and job.state is PlanState.FAILED
+        ]
+        if not retry_ids:
+            return
+        matched, _ = self.plan_model.select_plan_numbers(retry_ids)
+        if matched:
+            self.resource_panel.regenerate_sibling_dest()
+            self.resource_panel.smart_skip_check.setChecked(False)
+            self.statusBar().showMessage(
+                f"Prepared retry for {_plural(len(matched), 'failed plan')}."
+            )
+            self._set_stage("setup")
 
     # ------------------------------------------------------------------
     # Previous Manifest Retry & CSV / Markdown Export
@@ -1583,23 +1859,38 @@ class MainWindow(QMainWindow):
             self._show_warning("Manifest Error", f"Could not load retry plans:\n{exc}")
             return False
 
+        candidate_matched = [
+            num for num in plan_numbers if self.plan_model.job_for_plan(num) is not None
+        ]
+        candidate_missing = [
+            num for num in plan_numbers if self.plan_model.job_for_plan(num) is None
+        ]
+        if not candidate_matched:
+            msg = "No incomplete or failed plans from that manifest match the current project."
+            if candidate_missing:
+                msg += f" Unmatched plan IDs: {', '.join(candidate_missing)}."
+            self.log_console.append_info(msg, level="WARNING")
+            self.statusBar().showMessage(msg)
+            self._show_warning("No Plans to Retry", msg)
+            return False
+
         self._last_manifest_path = manifest_path
         matched, missing = self.plan_model.select_plan_numbers(plan_numbers)
-        if matched:
-            self.resource_panel.regenerate_sibling_dest()
-            self.resource_panel.smart_skip_check.setChecked(False)
+        self.resource_panel.regenerate_sibling_dest()
+        self.resource_panel.smart_skip_check.setChecked(False)
 
         matched_tags = ", ".join(f"p{p}" for p in matched)
-        if matched:
-            msg = f"Manifest retry: selected {len(matched)} plan(s) ({matched_tags})."
-        else:
-            msg = "Manifest loaded: 0 incomplete/failed plans to retry in current project."
+        msg = f"Manifest retry: selected {_plural(len(matched), 'plan')} ({matched_tags})."
         if missing:
             msg += f" Unmatched plan IDs: {', '.join(missing)}."
 
         self.log_console.append_info(msg, level="WARNING" if missing else "INFO")
         self.statusBar().showMessage(msg)
-        self._update_controls_state()
+        if self._stage in {"setup", "results"}:
+            self._clear_plan_filters()
+            self._set_stage("plans")
+        else:
+            self._update_controls_state()
         return True
 
     def _prompt_export_csv(self) -> None:
@@ -1672,36 +1963,83 @@ class MainWindow(QMainWindow):
         has_project = self._snapshot is not None and not self._project_path_dirty
         has_manifest = self._has_valid_manifest()
 
+        # Shell masthead switcher controls lock during execution/loading and unlock on Results.
+        self.shell.project_btn.setEnabled(idle)
+        self.shell.engine_btn.setEnabled(idle)
+
+        # Dialog & menu controls
         self.project_edit.setEnabled(idle)
         self.project_browse_btn.setEnabled(idle)
-        self.project_reload_btn.setEnabled(idle and bool(self.project_edit.text().strip()))
+        self.project_reload_btn.setEnabled(idle and self._loaded_prj_path is not None)
+        self.project_dialog.load_btn.setEnabled(idle and bool(self.project_edit.text().strip()))
         self.ras_combo.setEnabled(idle)
         self.ras_browse_btn.setEnabled(idle)
         self.act_open.setEnabled(idle)
         self.act_reload.setEnabled(idle and bool(self.project_edit.text().strip()))
+        self.act_engine_settings.setEnabled(idle)
         self.act_settings.setEnabled(idle)
+        self.act_focus_plan_filter.setEnabled(self._stage == "plans")
 
         for btn in (
             self.select_all_btn,
             self.select_none_btn,
+            self.select_more_btn,
             self.select_stale_btn,
             self.select_failed_btn,
         ):
             btn.setEnabled(idle and has_plans)
 
+        self.plans_reload_btn.setEnabled(idle and bool(self.project_edit.text().strip()))
+        self.table_page.act_select_stale.setEnabled(idle and has_plans)
+        self.table_page.act_select_failed.setEnabled(idle and has_plans)
+        self.table_page.act_select_unsteady.setEnabled(idle and has_plans)
+        self.table_page.act_select_steady.setEnabled(idle and has_plans)
+        self.table_page.act_select_from_manifest.setEnabled(idle and has_project)
         self.retry_manifest_btn.setEnabled(idle and has_project)
         self.act_retry_manifest.setEnabled(idle and has_project)
+
+        self.setup_btn.setEnabled(self._can_enter_setup())
+        self.back_btn.setEnabled(idle and self._snapshot is not None)
+        self.next_batch_btn.setEnabled(idle and self._snapshot is not None)
+        self.qa_details_btn.setEnabled(self.plan_proxy.rowCount() > 0)
+
+        dest_exists = (
+            self._last_batch_config is not None
+            and self._last_batch_config.dest_folder.exists()
+        )
+        self.open_dest_btn.setEnabled(dest_exists)
+
+        has_retryable_failures = any(
+            (job := self.plan_model.job_for_plan(num)) is not None
+            and job.state is PlanState.FAILED
+            for num in self._batch_plan_numbers
+        )
+        self.retry_failed_btn.setEnabled(idle and has_retryable_failures)
+
         self.queue_order_combo.setEnabled(idle)
         self.resource_panel.set_controls_enabled(idle)
 
         can_run, run_reason = self._validate_run_prerequisites()
         self.run_btn.setEnabled(can_run)
-        self.act_run.setEnabled(can_run)
+        self.act_run.setEnabled(can_run and self._stage == "setup")
         self.run_btn.setToolTip(
             "Launch selected plans concurrently into the Working Copy folder"
             if can_run
             else run_reason
         )
+
+        # Inline setup validation guidance
+        if self._stage == "setup" and not can_run:
+            show_engine_action = (
+                run_reason.startswith("Select a HEC-RAS")
+                or run_reason.startswith("Selected HEC-RAS")
+                or run_reason.startswith("HEC-RAS TCU")
+            )
+            self.setup_page.set_validation_message(
+                run_reason, show_engine_action=show_engine_action
+            )
+        else:
+            self.setup_page.set_validation_message("")
 
         self.stop_btn.setEnabled(self._is_running and not self._stop_requested)
         self.act_stop.setEnabled(self._is_running and not self._stop_requested)
@@ -1732,6 +2070,8 @@ class MainWindow(QMainWindow):
 
         self._load_generation += 1
         self._elapsed_timer.stop()
+        if self.log_dialog.isVisible():
+            self.log_dialog.close()
         event.accept()
 
     # ------------------------------------------------------------------
@@ -1754,7 +2094,7 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.warning(
             self,
             "HEC-RAS Batch Still Running",
-            f"A parallel batch is still active ({remaining} plan(s) remaining).\n\n"
+            f"A parallel batch is still active ({_plural(remaining, 'plan')} remaining).\n\n"
             "Cancel all active runs and exit once workers stop cleanly?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
