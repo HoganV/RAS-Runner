@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import os
 import shutil
+import types
 import xml.etree.ElementTree as ET
 from pathlib import Path, PureWindowsPath
+from typing import Any
 
 import h5py
 import pytest
@@ -343,3 +346,113 @@ def test_seed_restores_already_rewritten_models_on_publish_failure(
     inputs.seed(dest)
     assert (dest / "Demo.u01").read_bytes() != content
     assert (dest / "Demo.u02").read_bytes() != content
+
+
+def _stage_external_case(
+    tmp_path: Path, payload: bytes = b"aaaaa", *, mtime_ns: int | None = None
+) -> tuple[Path, Path, ExternalInputs, Path]:
+    data = _write(tmp_path / "Data" / "flow.dss", payload)
+    if mtime_ns is not None:
+        os.utime(data, ns=(mtime_ns, mtime_ns))
+    model = _write(tmp_path / "Model" / "Demo.u01", b"DSS File=../Data/flow.dss\n")
+    inputs = ExternalInputs(model.parent)
+    assert inputs.accept(model, "DSS File", "../Data/flow.dss")
+    dest = tmp_path / "Copy"
+    shutil.copytree(model.parent, dest)
+    return data, model, inputs, dest
+
+
+def _stat_with_ctime(info: os.stat_result, ctime_ns: int) -> Any:
+    attrs = ("st_mode", "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_birthtime_ns")
+    fields = {name: getattr(info, name) for name in attrs if hasattr(info, name)}
+    return types.SimpleNamespace(**fields, st_ctime_ns=ctime_ns)
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or not hasattr(os.stat_result, "st_birthtime_ns"),
+    reason="Windows Python 3.12+ lstat/fstat st_ctime_ns divergence regression",
+)
+@pytest.mark.parametrize("inject_ctime_drift", [False, True])
+def test_seed_allows_unchanged_windows_file_with_differing_ctime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inject_ctime_drift: bool
+) -> None:
+    payload = b"unchanged dss payload"
+    data, model, inputs, dest = _stage_external_case(
+        tmp_path, payload, mtime_ns=1_700_000_000_000_000_000
+    )
+    if inject_ctime_drift:
+        real_fstat = os.fstat
+        target_ctime = data.lstat().st_ctime_ns + 1_000_000_000
+        monkeypatch.setattr(os, "fstat", lambda fd: _stat_with_ctime(real_fstat(fd), target_ctime))
+
+    inputs.seed(dest)
+    staged = inputs.relative_path(data)
+    assert staged is not None
+    assert (dest / staged).read_bytes() == payload
+    rewritten = (dest / "Demo.u01").read_text(encoding="utf-8").split("=", 1)[1].strip()
+    assert _resolve_staged(dest / "Demo.u01", rewritten) == dest / staged
+    assert model.read_bytes() == b"DSS File=../Data/flow.dss\n"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        ("same_size_mtime", "changed"),
+        ("toctou_swap", "External input changed before copying"),
+        ("mid_copy_edit", "External input changed during copying"),
+        ("mid_copy_ctime", "External input changed during copying"),
+    ],
+)
+def test_seed_rejects_same_size_swap_and_mid_copy_mutations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, expected_error: str
+) -> None:
+    data, model, inputs, dest = _stage_external_case(tmp_path)
+    canonical = data.resolve(strict=True)
+    orig = canonical.lstat()
+    triggered = False
+
+    if scenario == "same_size_mtime":
+        data.write_bytes(b"bbbbb")
+        os.utime(data, ns=(orig.st_atime_ns, orig.st_mtime_ns + 1_000_000_000))
+        triggered = True
+    elif scenario == "toctou_swap":
+        replacement = _write(tmp_path / "Data" / "replacement.dss", b"bbbbb")
+        os.utime(replacement, ns=(orig.st_atime_ns, orig.st_mtime_ns))
+        real_open = Path.open
+
+        def swap_before_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+            nonlocal triggered
+            if not triggered and self == canonical:
+                triggered = True
+                replacement.replace(canonical)
+            return real_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", swap_before_open)
+    else:
+        real_copy = shutil.copyfileobj
+        real_fstat = os.fstat
+
+        def mutate_during_copy(fsrc: Any, fdst: Any, *args: Any, **kwargs: Any) -> None:
+            nonlocal triggered
+            real_copy(fsrc, fdst, *args, **kwargs)
+            if not triggered:
+                triggered = True
+                canonical.write_bytes(b"bbbbb")
+                delta = 1_000_000_000 if scenario == "mid_copy_edit" else 0
+                os.utime(canonical, ns=(orig.st_atime_ns, orig.st_mtime_ns + delta))
+
+        monkeypatch.setattr(shutil, "copyfileobj", mutate_during_copy)
+        if scenario == "mid_copy_ctime":
+
+            def fstat_post_drift(fd: int) -> Any:
+                info = real_fstat(fd)
+                delta = 1_000_000_000 if triggered else 0
+                return _stat_with_ctime(info, info.st_ctime_ns + delta)
+
+            monkeypatch.setattr(os, "fstat", fstat_post_drift)
+
+    with pytest.raises(ValueError, match=expected_error):
+        inputs.seed(dest)
+    assert triggered
+    assert not (dest / inputs.folder_name).exists()
+    assert (dest / "Demo.u01").read_bytes() == model.read_bytes()

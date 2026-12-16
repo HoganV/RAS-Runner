@@ -88,6 +88,19 @@ def _unlinked_stat(path: Path) -> os.stat_result:
     return path.lstat()
 
 
+def _snapshot_ctime_ns(info: os.stat_result) -> int:
+    # On Windows (Python 3.12+), Path.lstat().st_ctime_ns reports creation/birth
+    # time while os.fstat(fd).st_ctime_ns reports NTFS ChangeTime, causing false
+    # mismatches on unchanged files; st_birthtime_ns matches across both calls.
+    # Keep Unix st_ctime_ns on POSIX and fall back to st_ctime_ns on Windows
+    # Python 3.11 where st_birthtime_ns is absent.
+    if os.name == "nt":
+        birthtime_ns = getattr(info, "st_birthtime_ns", None)
+        if birthtime_ns is not None:
+            return int(birthtime_ns)
+    return info.st_ctime_ns
+
+
 @dataclass(frozen=True)
 class _Snapshot:
     device: int
@@ -100,7 +113,13 @@ class _Snapshot:
     def from_stat(cls, info: os.stat_result, path: Path) -> _Snapshot:
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Expected a regular file for external import: {path}")
-        return cls(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        return cls(
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            _snapshot_ctime_ns(info),
+        )
 
     @classmethod
     def capture(cls, path: Path) -> _Snapshot:
@@ -621,10 +640,17 @@ class ExternalInputs:
                 target = parent / staged.name
                 snapshot.verify(asset)
                 with asset.open("rb") as source:
-                    if snapshot != _Snapshot.from_stat(os.fstat(source.fileno()), asset):
+                    fd_stat = os.fstat(source.fileno())
+                    if snapshot != _Snapshot.from_stat(fd_stat, asset):
                         raise ValueError(f"External input changed before copying: {asset}")
                     with target.open("xb") as output:
                         shutil.copyfileobj(source, output)
+                    post_stat = os.fstat(source.fileno())
+                    if (
+                        snapshot != _Snapshot.from_stat(post_stat, asset)
+                        or post_stat.st_ctime_ns != fd_stat.st_ctime_ns
+                    ):
+                        raise ValueError(f"External input changed during copying: {asset}")
                 snapshot.verify(asset)
 
             for rewrite in rewrites:
