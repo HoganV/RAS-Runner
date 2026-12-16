@@ -7,6 +7,7 @@ name = "ras-parallel-runner"
 dynamic = ["version"]
 description = "Standalone Windows desktop GUI for parallel HEC-RAS plan execution with isolated workspaces, live telemetry, and HDF QA verification."
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "PySide6>=6.7",

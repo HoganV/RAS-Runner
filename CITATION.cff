@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use RAS Parallel Runner in your work, please cite the software and include the version you used."
+title: RAS Parallel Runner
+type: software
+authors:
+  - name: HoganV
+    website: https://github.com/HoganV
+repository-code: https://github.com/HoganV/RAS-Runner
+url: https://github.com/HoganV/RAS-Runner/releases
+license: MIT

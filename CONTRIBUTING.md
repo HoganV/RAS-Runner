@@ -4,7 +4,9 @@ Guide for reporting issues, local development, testing, packaging, pull requests
 
 ## Reporting Issues
 
-Before opening an issue, check existing issues for duplicates. Include:
+For security concerns, follow [SECURITY.md](SECURITY.md).
+For bugs and feature requests, check existing issues for duplicates and use the
+[issue forms](https://github.com/HoganV/RAS-Runner/issues/new/choose). For bugs, include:
 
 - App version (or commit SHA), Windows version, and HEC-RAS version
 - Clear steps to reproduce and expected vs. actual behavior
