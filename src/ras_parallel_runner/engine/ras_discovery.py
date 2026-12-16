@@ -11,7 +11,10 @@ import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Generic, Protocol, TypeVar
 
+from ras_commander.ExecutionArtifacts import normalize_program_version
+from ras_commander.RasPlan import RasPlan, _iter_plan_key_lines, _split_ras_records
 from ras_commander.RasTcu import RasTcu
 from ras_commander.RasUtils import RasUtils
 
@@ -22,6 +25,7 @@ _PRERELEASE_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMERIC_VERSION_RE = re.compile(r"(?<!\d)(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_LOCAL_PLAN_SUFFIX_RE = re.compile(r"^p\d{2,3}$", re.IGNORECASE | re.ASCII)
 _PRERELEASE_RANK = {
     "dev": 1,
     "pre": 2,
@@ -392,4 +396,346 @@ def check_tcu(exe: Path, version: str) -> tuple[bool, str]:
         f"HEC-RAS {resolved_ver} Terms & Conditions status is unknown/unverifiable "
         f"({status.reason}). Launch halted: open {exe_path} manually and confirm "
         "Terms & Conditions acceptance before running headless batches.",
+    )
+
+
+class _InstallationEntry(Protocol):
+    exe: Path
+    version: str
+
+
+RasInstallationT = TypeVar("RasInstallationT", bound=_InstallationEntry)
+
+
+@dataclass(frozen=True)
+class ProjectSavedVersion:
+    """Saved HEC-RAS program version metadata detected from a project."""
+
+    version: str | None
+    raw_version: str | None = None
+    source: str = "unavailable"
+    source_file: Path | None = None
+    is_prerelease: bool = False
+
+
+@dataclass(frozen=True)
+class ProjectVersionChoice(Generic[RasInstallationT]):
+    """Selected local HEC-RAS installation and human-readable reason for a project."""
+
+    installation: RasInstallationT | None
+    saved_version: ProjectSavedVersion
+    matched: bool
+    reason: str
+
+
+def _read_text_safe(path: Path) -> str | None:
+    """Read a HEC-RAS plain-text file with UTF-8/Windows-1252/Latin-1 fallback."""
+    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            return path.read_text(encoding=encoding)
+        except UnicodeDecodeError:
+            continue
+        except OSError:
+            return None
+    return None
+
+
+def _normalize_version(raw: str) -> str | None:
+    """Normalize a HEC-RAS version string via ``ras_commander`` idempotently."""
+    normalized = normalize_program_version(raw)
+    if normalized is None:
+        return None
+    return normalize_program_version(normalized) or normalized
+
+
+def _parse_declared_program_version(raw: str | None) -> tuple[str | None, str | None, bool]:
+    """Normalize a declared ``Program Version=`` value, preserving prerelease labels."""
+    if raw is None:
+        return (None, None, False)
+    cleaned = raw.strip()
+    if not cleaned:
+        return (None, None, False)
+    normalized = _normalize_version(cleaned)
+    if normalized is None:
+        return (None, None, False)
+    if _is_prerelease_label(cleaned):
+        return (cleaned, cleaned, True)
+    return (normalized, cleaned, False)
+
+
+def _normalize_local_plan_suffix(raw: str) -> str | None:
+    """Accept only strict local plan suffixes like ``p01`` (never paths or executables)."""
+    cleaned = raw.strip()
+    if not _LOCAL_PLAN_SUFFIX_RE.fullmatch(cleaned):
+        return None
+    return cleaned.lower()
+
+
+def _resolve_local_sibling_plan(project_prj: Path, suffix: str) -> Path | None:
+    """Resolve a strict same-stem local sibling ``.p##`` file inside ``project_prj.parent``."""
+    normalized = _normalize_local_plan_suffix(suffix)
+    if normalized is None:
+        return None
+    try:
+        project_dir = project_prj.parent.resolve()
+    except OSError:
+        return None
+    candidate = project_prj.with_name(f"{project_prj.stem}.{normalized}")
+    try:
+        if not candidate.is_file():
+            return None
+        resolved = candidate.resolve()
+        if resolved.parent != project_dir or not resolved.is_file():
+            return None
+    except OSError:
+        return None
+    return candidate
+
+
+def _read_declared_program_version_from_file(path: Path) -> tuple[str | None, str | None, bool]:
+    text = _read_text_safe(path)
+    if text is None:
+        return (None, None, False)
+    lines = _split_ras_records(text, keepends=False)
+    return _parse_declared_program_version(RasPlan._declared_program_version(lines))
+
+
+def detect_project_saved_version(project_prj: Path) -> ProjectSavedVersion:
+    """Determine the HEC-RAS version last saved with ``project_prj`` (read-only).
+
+    Precedence:
+    1. Explicit ``Program Version=`` in the ``.prj`` file (ignoring description text).
+    2. ``Current Plan=p##`` -> same-stem local sibling ``.p##`` ``Program Version=``.
+    3. Most recently modified listed ``Plan File=p##`` sibling with a valid ``Program Version=``.
+    """
+    prj_path = Path(project_prj)
+    text = _read_text_safe(prj_path)
+    if text is None:
+        return ProjectSavedVersion(version=None, source="unavailable")
+
+    lines = _split_ras_records(text, keepends=False)
+
+    prj_ver, prj_raw, prj_pre = _parse_declared_program_version(
+        RasPlan._declared_program_version(lines)
+    )
+    if prj_ver is not None:
+        return ProjectSavedVersion(
+            version=prj_ver,
+            raw_version=prj_raw,
+            source="project",
+            source_file=prj_path,
+            is_prerelease=prj_pre,
+        )
+
+    current_plan_suffix: str | None = None
+    listed_plan_suffixes: list[str] = []
+    seen_suffixes: set[str] = set()
+    for _, key, raw_value in _iter_plan_key_lines(lines):
+        if key == "Current Plan" and current_plan_suffix is None:
+            current_plan_suffix = _normalize_local_plan_suffix(raw_value)
+        elif key == "Plan File":
+            suffix = _normalize_local_plan_suffix(raw_value)
+            if suffix is not None and suffix not in seen_suffixes:
+                seen_suffixes.add(suffix)
+                listed_plan_suffixes.append(suffix)
+
+    if current_plan_suffix is not None:
+        current_plan_path = _resolve_local_sibling_plan(prj_path, current_plan_suffix)
+        if current_plan_path is not None:
+            plan_ver, plan_raw, plan_pre = _read_declared_program_version_from_file(
+                current_plan_path
+            )
+            if plan_ver is not None:
+                return ProjectSavedVersion(
+                    version=plan_ver,
+                    raw_version=plan_raw,
+                    source="current_plan",
+                    source_file=current_plan_path,
+                    is_prerelease=plan_pre,
+                )
+
+    best_candidate: tuple[int, int, Path, str, str | None, bool] | None = None
+    for idx, suffix in enumerate(listed_plan_suffixes):
+        if suffix == current_plan_suffix:
+            continue
+        plan_path = _resolve_local_sibling_plan(prj_path, suffix)
+        if plan_path is None:
+            continue
+        try:
+            mtime_ns = plan_path.stat().st_mtime_ns
+        except OSError:
+            continue
+        plan_ver, plan_raw, plan_pre = _read_declared_program_version_from_file(plan_path)
+        if plan_ver is None:
+            continue
+        candidate = (mtime_ns, idx, plan_path, plan_ver, plan_raw, plan_pre)
+        if best_candidate is None or (candidate[0], candidate[1]) > (
+            best_candidate[0],
+            best_candidate[1],
+        ):
+            best_candidate = candidate
+
+    if best_candidate is not None:
+        _, _, plan_path, plan_ver, plan_raw, plan_pre = best_candidate
+        return ProjectSavedVersion(
+            version=plan_ver,
+            raw_version=plan_raw,
+            source="latest_plan",
+            source_file=plan_path,
+            is_prerelease=plan_pre,
+        )
+
+    return ProjectSavedVersion(version=None, source="unavailable")
+
+
+def _installation_key(exe: Path) -> str:
+    try:
+        resolved = exe.resolve()
+    except OSError:
+        resolved = exe
+    return os.path.normcase(str(resolved))
+
+
+def _is_stable_installation(inst: object) -> bool:
+    version = str(getattr(inst, "version", "") or "")
+    return not bool(getattr(inst, "is_prerelease", False)) and not _is_prerelease_label(version)
+
+
+def _installation_sort_key(inst: _InstallationEntry) -> tuple[int, int, int, int, int, int, str]:
+    return _version_sort_key(
+        RasInstallation(
+            exe=Path(inst.exe),
+            version=str(inst.version or ""),
+            is_prerelease=bool(getattr(inst, "is_prerelease", False)),
+        )
+    )
+
+
+def _format_saved_version_source(saved: ProjectSavedVersion) -> str:
+    if saved.source == "project" and saved.source_file is not None:
+        return saved.source_file.name
+    if saved.source == "current_plan" and saved.source_file is not None:
+        return f"current plan {saved.source_file.name}"
+    if saved.source == "latest_plan" and saved.source_file is not None:
+        return f"most recently modified plan {saved.source_file.name}"
+    return "project metadata"
+
+
+def choose_installation_for_project(
+    project_prj: Path,
+    installations: Iterable[RasInstallationT],
+    *,
+    preferred: RasInstallationT | None = None,
+) -> ProjectVersionChoice[RasInstallationT]:
+    """Choose an installed local HEC-RAS executable for ``project_prj``.
+
+    Selects an exact installed stable release (including patch) matching the
+    version last saved with the project when available. Otherwise retains
+    ``preferred`` (if present in ``installations``) or falls back to the newest
+    installed stable release, avoiding silent prerelease selection.
+    """
+    saved = detect_project_saved_version(project_prj)
+    install_list = list(installations)
+    if not install_list:
+        if saved.version is not None:
+            src = _format_saved_version_source(saved)
+            reason = (
+                f"Project saved with HEC-RAS {saved.version} (from {src}), "
+                "but no HEC-RAS installation is available."
+            )
+        else:
+            reason = (
+                "Project has no saved HEC-RAS version metadata and no "
+                "HEC-RAS installation is available."
+            )
+        return ProjectVersionChoice(
+            installation=None,
+            saved_version=saved,
+            matched=False,
+            reason=reason,
+        )
+
+    preferred_match: RasInstallationT | None = None
+    if preferred is not None:
+        pref_key = _installation_key(preferred.exe)
+        for inst in install_list:
+            if _installation_key(inst.exe) == pref_key:
+                preferred_match = inst
+                break
+
+    stable_installs = sorted(
+        (inst for inst in install_list if _is_stable_installation(inst)),
+        key=_installation_sort_key,
+    )
+
+    if saved.version is not None and not saved.is_prerelease:
+        exact_matches = [
+            inst
+            for inst in stable_installs
+            if _normalize_version(inst.version) == saved.version
+        ]
+        if exact_matches:
+            chosen = (
+                preferred_match
+                if preferred_match is not None
+                and any(inst is preferred_match for inst in exact_matches)
+                else exact_matches[0]
+            )
+            src = _format_saved_version_source(saved)
+            return ProjectVersionChoice(
+                installation=chosen,
+                saved_version=saved,
+                matched=True,
+                reason=(
+                    f"Auto-selected HEC-RAS {chosen.version} to match project saved "
+                    f"version {saved.version} (from {src})."
+                ),
+            )
+
+    if preferred_match is not None:
+        fallback: RasInstallationT | None = preferred_match
+        used_preferred = True
+    elif stable_installs:
+        fallback = stable_installs[0]
+        used_preferred = False
+    else:
+        fallback = None
+        used_preferred = False
+
+    if saved.version is not None:
+        src = _format_saved_version_source(saved)
+        if fallback is not None:
+            fallback_desc = (
+                f"kept preferred HEC-RAS {fallback.version}"
+                if used_preferred
+                else f"using newest stable HEC-RAS {fallback.version}"
+            )
+            reason = (
+                f"Project saved with HEC-RAS {saved.version} (from {src}), which is not "
+                f"installed as a stable release; {fallback_desc}."
+            )
+        else:
+            reason = (
+                f"Project saved with HEC-RAS {saved.version} (from {src}), but no "
+                "matching stable HEC-RAS installation is available."
+            )
+    else:
+        if fallback is not None:
+            fallback_desc = (
+                f"kept preferred HEC-RAS {fallback.version}"
+                if used_preferred
+                else f"using newest stable HEC-RAS {fallback.version}"
+            )
+            reason = f"Project has no saved HEC-RAS version metadata; {fallback_desc}."
+        else:
+            reason = (
+                "Project has no saved HEC-RAS version metadata and no stable "
+                "HEC-RAS installation is available."
+            )
+
+    return ProjectVersionChoice(
+        installation=fallback,
+        saved_version=saved,
+        matched=False,
+        reason=reason,
     )
