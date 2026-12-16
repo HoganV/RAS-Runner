@@ -120,6 +120,13 @@ solver.
   raster and GIS files and rewrites only the staged references. Move unsupported
   assets into the project and update their references in HEC-RAS. Absolute paths,
   linked folders and external output paths are blocked.
+- **Workspace preparation errors:** The runner scans all model files, including
+  unused flow files, before workers start. An unsafe path reported at this stage
+  stops the run before execution or copy-back. Check the reported file and line
+  for the actual file reference: observed time series names like `XS: ...` and
+  DSS record IDs are labels. The observed DSS file itself must stay within the
+  project and is protected from replacement. If the log instead reports a
+  copy-back failure, see the publication recovery guidance below.
 - **Working copy** writes into a fresh folder separate from both source and
   scratch, preserving the original model and keeping one full working copy (with
   terrain) per batch or experiment trial (see [Storage and scratch lifecycle](#storage-and-scratch-lifecycle)).

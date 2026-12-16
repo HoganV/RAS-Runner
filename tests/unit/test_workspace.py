@@ -1387,6 +1387,121 @@ def test_in_place_preserves_prior_result_and_saves_recovery(
 
 
 @pytest.mark.parametrize("mode", [OutputMode.IN_PLACE, OutputMode.WORKING_COPY])
+def test_observed_series_metadata_allows_staging_and_copyback(
+    tmp_path: Path, mode: OutputMode
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    unrelated_flow = prj.with_suffix(".u02")
+    observed_series = (
+        b"Flow Title=Unrelated Flow\n"
+        b"Observed Time Series=Flow|TS Name=XS: Cedar, Test (0.00)\n"
+        b"Observed Time Series=Flow|TS Source=Table\n"
+        b"Observed Time Series=Flow|TS Table StartDateTime=01JAN2020 00:15\n"
+        b"Observed Time Series=Stage|TS DSS Pathname=//CEDAR/STAGE/01JAN2020/1HOUR/OBS/\n"
+        b"Observed Time Series=0\n"
+    )
+    unrelated_flow.write_bytes(observed_series)
+    wm = WorkspaceManager(
+        _make_config(prj, tmp_path / "scratch", output_mode=mode, in_place_confirmed=True),
+    )
+    wm.prepare()
+    plan = PlanDescriptor("01")
+    try:
+        slot = wm.stage(1, plan).parent
+        assert (slot / unrelated_flow.name).read_bytes() == observed_series
+        (slot / "Coastal.p01.hdf").write_bytes(b"verified")
+        published = wm.consolidate(1, plan)
+        assert published == wm.destination / "Coastal.p01.hdf"
+        assert published.read_bytes() == b"verified"
+        assert (wm.destination / unrelated_flow.name).read_bytes() == observed_series
+        assert unrelated_flow.read_bytes() == observed_series
+    finally:
+        wm.cleanup(1)
+        wm.close()
+
+
+@pytest.mark.parametrize("mode", [OutputMode.IN_PLACE, OutputMode.WORKING_COPY])
+@pytest.mark.parametrize(
+    ("key", "suffix"),
+    [("TS DSS Filename", ".u02"), ("tS dSs FiLe", ".u02"), ("DSS File", ".p01")],
+)
+def test_nested_observed_series_input_is_staged_and_protected_on_copyback(
+    tmp_path: Path, mode: OutputMode, key: str, suffix: str
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    relative = Path("DSS/Cedar Flow=Observed.dss")
+    (prj.parent / relative).write_bytes(b"original observations")
+    with prj.with_suffix(suffix).open("a", encoding="utf-8") as model_file:
+        model_file.write(f'Observed Time Series=Flow|{key}=".\\dss\\cedar flow=observed.dss"\n')
+    with prj.with_suffix(".p01").open("a", encoding="utf-8") as plan_file:
+        plan_file.write(f'DSS File="{relative.as_posix()}"\n')
+
+    wm = WorkspaceManager(
+        _make_config(prj, tmp_path / "scratch", output_mode=mode, in_place_confirmed=True),
+    )
+    wm.prepare()
+    plan = PlanDescriptor("01")
+    try:
+        slot = wm.stage(1, plan).parent
+        assert (slot / relative).read_bytes() == b"original observations"
+        (slot / relative).write_bytes(b"new DSS results")
+        assert (wm.destination / relative).read_bytes() == b"original observations"
+        (slot / "Coastal.p01.hdf").write_bytes(b"verified")
+        assert wm.consolidate(1, plan).read_bytes() == b"verified"
+        assert (wm.destination / relative).read_bytes() == b"original observations"
+        assert (prj.parent / relative).read_bytes() == b"original observations"
+        assert (wm.destination / "_dss_outputs/p01" / relative).read_bytes() == b"new DSS results"
+    finally:
+        wm.cleanup(1)
+        wm.close()
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "import_external"),
+    [
+        ("TS DSS Filename", r"C:\External\Observed.dss", False),
+        ("TS DSS File", r"\\fileserver\share\Observed.dss", False),
+        ("TS DSS Filename", r"\External\Observed.dss", False),
+        ("TS DSS File", "../Observed.dss", False),
+        ("TS DSS Filename", "file:///C:/External/Observed.dss", True),
+        ("TS DSS File", "https://example.com/Observed.dss", True),
+        ("TS DSS File", "../Observed.dss", True),
+        ("DSS File", "../Observed.dss", True),
+    ],
+)
+def test_prepare_rejects_unsafe_nested_observed_series_input(
+    tmp_path: Path, key: str, value: str, import_external: bool
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    (tmp_path / "Observed.dss").write_bytes(b"external observations")
+    # The importer can match the plain declaration but must reject the wrapped one.
+    plain = f"DSS File={value}\n" if key == "DSS File" else ""
+    prj.with_suffix(".u02").write_text(
+        f'{plain}Observed Time Series=Flow|{key}="{value}"\n',
+        encoding="utf-8",
+    )
+    dest = tmp_path / "dest"
+    wm = WorkspaceManager(
+        _make_config(prj, tmp_path / "scratch", dest, import_external_inputs=import_external)
+    )
+    observed_line = 2 if plain else 1
+    diagnostic = rf"Unsafe path reference in Coastal\.u02:{observed_line} .*{key}"
+    with pytest.raises(WorkspaceSafetyError, match=diagnostic):
+        wm.prepare()
+    assert not dest.exists()
+
+
+def test_prepare_rejects_malformed_observed_series_record(tmp_path: Path) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    prj.with_suffix(".u02").write_text(
+        "Observed Time Series=Flow|TS DSS File\n", encoding="utf-8"
+    )
+    wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch"))
+    with pytest.raises(WorkspaceSafetyError, match=r"Coastal\.u02:1 .*Observed Time Series"):
+        wm.prepare()
+
+
+@pytest.mark.parametrize("mode", [OutputMode.IN_PLACE, OutputMode.WORKING_COPY])
 @pytest.mark.parametrize(
     ("output", "second_plan", "routed"),
     [
