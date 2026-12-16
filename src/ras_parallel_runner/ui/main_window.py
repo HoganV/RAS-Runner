@@ -74,7 +74,9 @@ from ras_parallel_runner.ui.engine_adapter import (
     SchedulerLike,
 )
 from ras_parallel_runner.ui.formatting import (
+    format_component_tag,
     format_duration,
+    is_active_state,
     is_terminal_state,
 )
 from ras_parallel_runner.ui.icons import icon
@@ -103,6 +105,8 @@ from ras_parallel_runner.ui.workflow_layout import (
 from ras_parallel_runner.ui.workflow_shell import WorkflowShell
 
 logger = logging.getLogger(__name__)
+
+_GEOMETRY_STAGE = "Geometry Preprocessor"
 
 _STAGE_TO_FOOTER_INDEX: dict[str, int] = {
     "plans": 0,
@@ -1415,6 +1419,8 @@ class MainWindow(QMainWindow):
         self.batch_progress_bar.setRange(0, 100)
         self.batch_progress_bar.setValue(0)
         self.batch_progress_bar.setFormat("Idle")
+        self.batch_progress_bar.setAccessibleDescription("Idle")
+        self.table_page.monitor_progress_meta.setText("Idle")
         self.batch_elapsed_label.setText("Elapsed: --:--")
 
         self.project_edit.setText(str(snapshot.project_prj))
@@ -2050,10 +2056,7 @@ class MainWindow(QMainWindow):
         self.worker_strip.set_worker_count(config.max_workers)
         self.worker_strip.reset_all()
 
-        self.batch_progress_bar.setRange(0, max(1, self._batch_total_plans))
-        self.batch_progress_bar.setValue(0)
-        self.batch_progress_bar.setFormat(f"0 / {self._batch_total_plans} done")
-        self.table_page.monitor_progress_meta.setText(f"0 / {self._batch_total_plans} done")
+        self._update_batch_progress_bar()
         self.batch_elapsed_label.setText("Elapsed: 00:00")
         self._monitor_footer_status.setText(
             f"Running {_plural(len(selected_numbers), 'plan')} "
@@ -2109,6 +2112,8 @@ class MainWindow(QMainWindow):
             return
         self._cancel_requested = True
         self._stop_requested = True
+        self.worker_strip.reset_all()
+        self._update_batch_progress_bar()
         try:
             self._active_scheduler.cancel_all()
         except Exception as exc:
@@ -2128,23 +2133,56 @@ class MainWindow(QMainWindow):
             return
 
         if isinstance(event, PlanStateEvent):
+            job = self.plan_model.job_for_plan(event.plan_number)
+            if job and is_terminal_state(job.state) and not is_terminal_state(event.state):
+                return
+            previous_worker = job.worker_id if job else None
+            was_preprocessing = job is not None and job.state is PlanState.PREPROCESSING
             self.plan_model.apply_state_event(event)
             if is_terminal_state(event.state):
+                self.worker_strip.clear_plan(event.plan_number, event.worker_id or previous_worker)
                 self._record_terminal_plan(event.plan_number, event.state)
+            else:
+                if event.state is PlanState.PREPROCESSING and event.worker_id is not None:
+                    stage = job.stage if job else event.message
+                    self._update_worker_status(
+                        WorkerStatusEvent(event.worker_id, event.plan_number, stage)
+                    )
+                elif was_preprocessing and event.state is PlanState.QUEUED:
+                    self.worker_strip.clear_plan(event.plan_number, previous_worker)
+                self._update_batch_progress_bar()
             return
 
         if isinstance(event, PlanProgressEvent):
+            job = self.plan_model.job_for_plan(event.plan_number)
+            if job is None or not is_active_state(job.state):
+                return
+            if job.state is PlanState.PREPROCESSING and event.worker_id != job.worker_id:
+                return
+            previous_stage = job.stage
             self.plan_model.apply_progress_event(event)
-            self.worker_strip.apply_progress_event(event)
+            if self._show_live_progress():
+                self.worker_strip.apply_progress_event(event)
+            if previous_stage != job.stage and (
+                job.state is PlanState.PREPROCESSING
+                or (
+                    job.state is PlanState.RUNNING
+                    and _GEOMETRY_STAGE in (previous_stage, job.stage)
+                )
+            ):
+                self._update_batch_progress_bar()
             return
 
         if isinstance(event, PlanFinishedEvent):
+            job = self.plan_model.job_for_plan(event.plan_number)
+            if job:
+                self.worker_strip.clear_plan(event.plan_number, job.worker_id)
             self.plan_model.apply_finished_event(event)
             self._record_terminal_plan(event.plan_number, event.state)
             return
 
         if isinstance(event, WorkerStatusEvent):
-            self.worker_strip.apply_worker_event(event)
+            self._update_worker_status(event)
             return
 
         if isinstance(event, LogEvent):
@@ -2153,6 +2191,7 @@ class MainWindow(QMainWindow):
 
         if isinstance(event, BatchFinishedEvent):
             self._batch_finished_received = True
+            self.worker_strip.reset_all()
             if event.manifest_path is not None:
                 self._last_manifest_path = event.manifest_path
             summary_parts = [f"{k}: {v}" for k, v in sorted(event.summary.items()) if v]
@@ -2165,6 +2204,20 @@ class MainWindow(QMainWindow):
             self._update_batch_progress_bar()
             self._update_controls_state()
 
+    def _show_live_progress(self) -> bool:
+        return self._is_running and not (
+            self._cancel_requested or self._batch_had_error or self._batch_finished_received
+        )
+
+    def _update_worker_status(self, event: WorkerStatusEvent) -> None:
+        if not self._show_live_progress():
+            return
+        if event.plan_number is not None:
+            job = self.plan_model.job_for_plan(event.plan_number)
+            if job is None or is_terminal_state(job.state):
+                return
+        self.worker_strip.apply_worker_event(event)
+
     def _record_terminal_plan(self, plan_number: str, state: PlanState) -> None:
         self._batch_completed_plans.add(plan_number)
         if state is PlanState.FAILED:
@@ -2174,24 +2227,71 @@ class MainWindow(QMainWindow):
     def _update_batch_progress_bar(self) -> None:
         done = len(self._batch_completed_plans)
         total = max(1, self._batch_total_plans)
-        self.batch_progress_bar.setRange(0, total)
-        self.batch_progress_bar.setValue(min(done, total))
         failed = len(self._batch_failed_plans)
         suffix = f" ({failed} failed)" if failed else ""
         text = f"{done} / {self._batch_total_plans} done{suffix}"
+        geometry = self._batch_geometry_context() if self._show_live_progress() else ""
+        maximum = 0 if geometry else total
+        if self.batch_progress_bar.maximum() != maximum:
+            self.batch_progress_bar.setRange(0, maximum)
+        if not geometry:
+            self.batch_progress_bar.setValue(min(done, total))
         self.batch_progress_bar.setFormat(text)
-        self.table_page.monitor_progress_meta.setText(text)
+        meta = f"{geometry} · {text}" if geometry else text
+        self.table_page.monitor_progress_meta.setText(meta)
+        self.batch_progress_bar.setAccessibleDescription(meta)
+
+    def _batch_geometry_context(self) -> str:
+        tags: dict[str, None] = {}
+        active: list[PlanJob] = []
+        shared = False
+        waiting = 0
+        for number in self._batch_plan_numbers:
+            job = self.plan_model.job_for_plan(number)
+            if job is None or not (
+                job.state is PlanState.PREPROCESSING
+                or (job.state is PlanState.RUNNING and job.stage == _GEOMETRY_STAGE)
+            ):
+                continue
+            tag = format_component_tag("g", job.descriptor.geometry_number)
+            if tag != "--":
+                tags[tag] = None
+            is_shared = job.state is PlanState.PREPROCESSING
+            shared = shared or is_shared
+            if is_shared and job.worker_id is None:
+                waiting += 1
+            else:
+                active.append(job)
+        if not active and not waiting:
+            return ""
+        geometries = list(tags)
+        shown = ", ".join(geometries[:2])
+        if len(geometries) > 2:
+            shown += f" +{len(geometries) - 2}"
+        label = "Shared geometry" if shared else "Geometry"
+        context = [f"{label} {shown}" if shown else label]
+        if len(active) == 1:
+            job = active[0]
+            phase = job.stage or "Preparing geometry"
+            context.append(f"{phase} (W{job.worker_id})" if job.worker_id is not None else phase)
+        elif active:
+            context.append(f"{len(active)} active")
+        if waiting:
+            context.append(f"{waiting} waiting")
+        return " · ".join(context)
 
     def _on_run_error(self, run_gen: int, error_msg: str) -> None:
         if run_gen != self._run_generation:
             return
         self._batch_had_error = True
+        self.worker_strip.reset_all()
         fallback_state = PlanState.CANCELLED if self._cancel_requested else PlanState.FAILED
         updated = self.plan_model.mark_unfinished_plans(
             self._batch_plan_numbers, fallback_state, message=error_msg
         )
         for plan_num in updated:
             self._record_terminal_plan(plan_num, fallback_state)
+        self._update_batch_progress_bar()
         self.log_console.append_info(f"Batch scheduler error: {error_msg}", level="ERROR")
         self.statusBar().showMessage(f"Batch failed: {error_msg}")
 
@@ -2231,6 +2331,7 @@ class MainWindow(QMainWindow):
                     self.statusBar().showMessage("Batch stopped")
                 else:
                     self.statusBar().showMessage("Batch ended")
+        self._update_batch_progress_bar()
 
         if not self._pending_close:
             self.resource_panel.regenerate_sibling_dest()

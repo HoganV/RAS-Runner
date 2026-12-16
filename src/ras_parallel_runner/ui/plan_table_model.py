@@ -166,6 +166,7 @@ class PlanTableModel(QAbstractTableModel):
         if role == PROGRESS_DATA_ROLE and col == self.COL_PROGRESS:
             return {
                 "state": job.state,
+                "worker_id": job.worker_id,
                 "percent": job.progress_percent,
                 "stage": job.stage,
                 "eta_seconds": job.eta_seconds,
@@ -441,7 +442,7 @@ class PlanTableModel(QAbstractTableModel):
         for row, job in enumerate(self._jobs):
             if job.plan_number not in target or is_terminal_state(job.state):
                 continue
-            job.state = state
+            self._set_job_state(job, state)
             job.eta_seconds = None
             if job.finished_at is None:
                 job.finished_at = now
@@ -456,11 +457,12 @@ class PlanTableModel(QAbstractTableModel):
         if row is None:
             return
         job = self._jobs[row]
-        if is_terminal_state(job.state) and not is_terminal_state(event.state):
+        if is_terminal_state(job.state) and (
+            not is_terminal_state(event.state)
+            or (job.state is PlanState.CANCELLED and event.state is not PlanState.CANCELLED)
+        ):
             return
-        job.state = event.state
-        if event.worker_id is not None:
-            job.worker_id = event.worker_id
+        self._set_job_state(job, event.state, event.worker_id)
         if event.message:
             job.status_message = event.message
         if is_active_state(event.state) and job.started_at is None:
@@ -470,16 +472,18 @@ class PlanTableModel(QAbstractTableModel):
                 job.finished_at = datetime.now()
             job.eta_seconds = None
         if event.state is PlanState.QUEUED:
-            job.worker_id = job.started_at = job.progress_percent = job.eta_seconds = None
-            job.sim_time = ""
-            job.stage = "Queued"
+            job.started_at = None
         elif event.state is PlanState.SKIPPED:
             job.progress_percent = 100.0
             job.stage = "Current"
         elif event.state is PlanState.STAGING:
             job.stage = "Staging"
         elif event.state is PlanState.PREPROCESSING:
-            job.stage = "GeomPre"
+            job.worker_id = event.worker_id
+            job.stage = event.message or "Geometry Preprocessor"
+            job.status_message = event.message
+            job.progress_percent = job.eta_seconds = None
+            job.sim_time = ""
         elif event.state is PlanState.VERIFYING:
             job.stage = "Verifying HDF"
         elif event.state is PlanState.CONSOLIDATING:
@@ -491,15 +495,22 @@ class PlanTableModel(QAbstractTableModel):
         if row is None:
             return
         job = self._jobs[row]
-        if is_terminal_state(job.state):
+        if not is_active_state(job.state):
+            return
+        # Shared progress belongs to the representative's assigned worker.
+        if job.state is PlanState.PREPROCESSING and event.worker_id != job.worker_id:
             return
         if job.started_at is None:
             job.started_at = datetime.now()
         job.worker_id = event.worker_id
-        job.stage = event.stage
         job.progress_percent = event.percent
-        job.sim_time = event.sim_time
-        job.eta_seconds = event.eta_seconds
+        if job.state is PlanState.PREPROCESSING:
+            job.stage = event.stage or job.stage
+            job.status_message = job.stage
+        else:
+            job.stage = event.stage
+            job.sim_time = event.sim_time
+            job.eta_seconds = event.eta_seconds
         self._emit_row_changed(row, first_col=self.COL_STATUS, last_col=self.COL_ELAPSED)
 
     def apply_finished_event(self, event: PlanFinishedEvent) -> None:
@@ -507,7 +518,11 @@ class PlanTableModel(QAbstractTableModel):
         if row is None:
             return
         job = self._jobs[row]
-        job.state = event.state
+        if not is_terminal_state(event.state) or (
+            job.state is PlanState.CANCELLED and event.state is not PlanState.CANCELLED
+        ):
+            return
+        self._set_job_state(job, event.state)
         job.qa = event.metrics
         job.finished_at = datetime.now()
         if event.metrics.summary_message:
@@ -520,6 +535,23 @@ class PlanTableModel(QAbstractTableModel):
             job.progress_percent = 100.0
         job.eta_seconds = None
         self._emit_row_changed(row)
+
+    @staticmethod
+    def _set_job_state(job: PlanJob, state: PlanState, worker_id: int | None = None) -> None:
+        if (
+            state is PlanState.QUEUED
+            or (job.state is PlanState.PREPROCESSING and state is not PlanState.PREPROCESSING)
+            or (state is PlanState.CANCELLED and job.stage == "Geometry Preprocessor")
+        ):
+            job.worker_id = worker_id if is_active_state(state) else None
+            job.stage = state_display_label(state)
+            if job.state is not state:
+                job.status_message = ""
+            job.sim_time = ""
+            job.progress_percent = job.eta_seconds = None
+        elif worker_id is not None and job.state is not PlanState.CANCELLED:
+            job.worker_id = worker_id
+        job.state = state
 
     def tick_elapsed(self) -> None:
         """Refresh elapsed column for all currently active jobs."""
@@ -577,6 +609,10 @@ class PlanTableModel(QAbstractTableModel):
             if job.progress_percent is not None:
                 return f"{int(round(job.progress_percent))}%"
             return state_display_label(job.state)
+        if job.state is PlanState.PREPROCESSING:
+            if job.progress_percent is None:
+                return job.stage
+            return f"{job.stage} · {int(round(job.progress_percent))}%"
         parts: list[str] = []
         if job.stage:
             parts.append(job.stage)
@@ -790,7 +826,7 @@ class ProgressBarDelegate(QStyledItemDelegate):
             super().paint(painter, option, index)
             return
 
-        state: PlanState = payload["state"]
+        state = PlanState(payload["state"])
         percent: float | None = payload["percent"]
         display_text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
 
@@ -818,6 +854,8 @@ class ProgressBarDelegate(QStyledItemDelegate):
                 bar_text = display_text
             elif stage and fm.horizontalAdvance(f"{stage} {pct_text}") <= avail_width:
                 bar_text = f"{stage} {pct_text}"
+            elif state is PlanState.PREPROCESSING:
+                bar_text = fm.elidedText(display_text, Qt.TextElideMode.ElideRight, avail_width)
             else:
                 bar_text = pct_text
         else:

@@ -270,6 +270,8 @@ class TableStagePage(QWidget):
         self.batch_progress_bar.setValue(0)
         self.batch_progress_bar.setFormat("0 / 0 done")
         self.batch_progress_bar.setTextVisible(False)
+        self.batch_progress_bar.setAccessibleName("Batch progress")
+        self.batch_progress_bar.setAccessibleDescription(self.monitor_progress_meta.text())
         pc_layout.addWidget(self.batch_progress_bar)
 
         mon_layout.addWidget(progress_card)
