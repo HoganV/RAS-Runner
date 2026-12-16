@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import random
@@ -13,7 +14,8 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from pathlib import Path
@@ -525,6 +527,22 @@ class ExperimentRunner:
         if self._emit is not None:
             self._emit(ExperimentProgress(index, len(self._trials), message, result))
 
+    def _cleanup_temp_dir(self, path: Path, *, index: int = 0) -> None:
+        try:
+            safe_rmtree(path)
+        except OSError as exc:
+            message = f"Warning: could not remove temporary directory {path}: {exc}"
+            logging.getLogger(__name__).warning(message)
+            self._progress(index, message)
+
+    @contextmanager
+    def _temp_dir(self, prefix: str, parent: Path, *, index: int = 0) -> Iterator[Path]:
+        path = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+        try:
+            yield path
+        finally:
+            self._cleanup_temp_dir(path, index=index)
+
     def _allocate(self) -> tuple[Path, dict[Path, Path], Path]:
         paths = {}
         for trial in self._trials:
@@ -623,16 +641,22 @@ class ExperimentRunner:
         ]
         report = self._report(directory, results)
         self._progress(0, f"Output: {directory}")
-        with tempfile.TemporaryDirectory(prefix="inputs-", dir=directory) as inputs:
-            input_root = Path(inputs)
+        with self._temp_dir("inputs-", directory) as input_root:
             reference = None
             for index, (trial, result) in enumerate(zip(self._trials, results, strict=True)):
                 if self._cancel.is_set():
                     break
                 self._progress(result.index, f"{trial.label}: preparing isolated inputs…")
+                queue_model: Path | None = None
                 try:
                     if reference is None or self._mode == "queue":
-                        model = input_root / "model"
+                        model = (
+                            input_root / f"model-{result.index:04d}"
+                            if self._mode == "queue"
+                            else input_root / "model"
+                        )
+                        if self._mode == "queue":
+                            queue_model = model
                         model.mkdir()
                         reference = self._snapshot(result.project_prj, trial.entry, model)
                         if self._sweep is not None:
@@ -657,8 +681,8 @@ class ExperimentRunner:
                 except Exception as exc:
                     result = replace(result, state="failed", notes=(*result.notes, str(exc)))
                 finally:
-                    if self._mode == "queue":
-                        safe_rmtree(input_root / "model")
+                    if queue_model is not None:
+                        self._cleanup_temp_dir(queue_model, index=result.index)
                 results[index] = result
                 report = self._report(directory, results)
                 self._progress(
@@ -687,10 +711,9 @@ class ExperimentRunner:
             return self._schedule(
                 result, snapshot.project, snapshot.descriptors, base_units, dest, scratch
             )
-        with tempfile.TemporaryDirectory(
-            prefix="trial-", dir=snapshot.project.parent.parent
-        ) as tmp:
-            model = Path(tmp)
+        with self._temp_dir(
+            "trial-", snapshot.project.parent.parent, index=result.index
+        ) as model:
             _copy_tree(snapshot.project.parent, model, self._checkpoint, fingerprint=False)
             project = model / snapshot.project.name
             descriptors = tuple(

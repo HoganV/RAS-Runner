@@ -534,7 +534,10 @@ class RemotePlanRunner:
             try:
                 safe_rmtree(dispatch.directory)
             except OSError:
-                log("WARNING", "Could not delete the private remote execution bundle.")
+                log(
+                    "WARNING",
+                    f"Could not delete the private remote execution bundle: {dispatch.directory}",
+                )
 
     @staticmethod
     def _cleanup_failed_run(

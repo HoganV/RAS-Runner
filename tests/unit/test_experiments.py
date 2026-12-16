@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -406,6 +407,61 @@ def test_queue_cancel_stops_active_scheduler_and_marks_remaining_not_run(setup):
     assert report.cancelled
     assert [r.state for r in report.trials] == ["cancelled", "not_run"]
     assert len(services.batches) == 1
+
+
+@pytest.mark.parametrize("mode", ["benchmark", "queue"])
+def test_locked_snapshot_cleanup_preserves_outcome_and_removes_sibling_terrain(
+    setup, monkeypatch, caplog, mode
+):
+    import ras_parallel_runner.engine._workspace_fs as ws_fs
+
+    config, output, services = setup
+    (config.project_prj.parent / "locked.txt").write_bytes(b"locked")
+    terrain_dir = config.project_prj.parent / "Terrain"
+    terrain_dir.mkdir(exist_ok=True)
+    (terrain_dir / "dem.tif").write_bytes(b"terrain")
+
+    real_unlink = os.unlink
+
+    def fake_unlink(path):
+        target = Path(path)
+        if target.name == "locked.txt" and any(p.startswith("inputs-") for p in target.parts):
+            raise PermissionError(13, "file is locked", str(path))
+        real_unlink(path)
+
+    monkeypatch.setattr(ws_fs.os, "unlink", fake_unlink)
+    monkeypatch.setattr(ws_fs.time, "sleep", lambda _: None)
+
+    progress: list[str] = []
+    kwargs = (
+        {
+            "queue": (
+                QueueEntry(config.project_prj, ("01",)),
+                QueueEntry(config.project_prj, ("02",)),
+            )
+        }
+        if mode == "queue"
+        else {"benchmark": (BenchmarkTrial(1, 1), BenchmarkTrial(1, 2))}
+    )
+    runner = ExperimentRunner(
+        config,
+        services=services,
+        mode=mode,
+        output_parent=output,
+        emit=lambda event: progress.append(event.message),
+        **kwargs,
+    )
+    with caplog.at_level("WARNING", logger="ras_parallel_runner.engine.experiments"):
+        report = runner.run()
+
+    assert [r.state for r in report.trials] == ["verified", "verified"]
+    inputs_dirs = list(report.directory.glob("inputs-*"))
+    assert len(inputs_dirs) == 1
+    assert not list(inputs_dirs[0].rglob("dem.tif"))
+    assert list(inputs_dirs[0].rglob("locked.txt"))
+    warnings = [msg for msg in progress if "could not remove temporary directory" in msg]
+    assert any(str(inputs_dirs[0]) in msg and "file is locked" in msg for msg in warnings)
+    assert any(msg in caplog.text for msg in warnings)
 
 
 def _wait_until(qapp, condition, timeout=8):
