@@ -193,6 +193,10 @@ def _launch_hec_ras_project(
     """Launch HEC-RAS GUI non-blockingly for *project_prj* without triggering computation."""
     exe_path = Path(ras_exe)
     prj_path = Path(project_prj)
+    exe_arg, prj_arg = str(exe_path), str(prj_path)
+    is_windows = sys.platform == "win32"
+    if is_windows and ('"' in exe_arg or '"' in prj_arg):
+        raise ValueError("Windows launch paths cannot contain double quotes")
     if not exe_path.is_file():
         raise FileNotFoundError(f"HEC-RAS executable not found: {exe_path}")
     if not prj_path.is_file():
@@ -200,13 +204,15 @@ def _launch_hec_ras_project(
     if prj_path.suffix.lower() != ".prj":
         raise ValueError(f"Expected a .prj project file, got: {prj_path}")
 
-    cmd = [str(exe_path), str(prj_path)]
+    cmd: str | list[str] = [exe_arg, prj_arg]
     kwargs: dict[str, Any] = {
         "cwd": str(prj_path.parent),
         "shell": False,
         "close_fds": True,
     }
-    if sys.platform == "win32":
+    if is_windows:
+        # HEC-RAS requires literal quotes around the project path even without spaces.
+        cmd = f'"{exe_arg}" "{prj_arg}"'
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         if creationflags:
             kwargs["creationflags"] = creationflags

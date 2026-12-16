@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -146,6 +147,12 @@ class _RecordingProcess:
         raise AssertionError("Open in HEC-RAS launch must be non-blocking")
 
 
+def _expected_launch_command(ras_exe: Path, prj: Path) -> str | list[str]:
+    if sys.platform == "win32":
+        return f'"{ras_exe}" "{prj}"'
+    return [str(ras_exe), str(prj)]
+
+
 def test_working_copy_button_placement_layout_and_launch(
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -191,7 +198,7 @@ def test_working_copy_button_placement_layout_and_launch(
         win.ras_combo.setCurrentIndex(0)
         assert win.selected_installation().exe == other_exe
 
-        calls: list[tuple[list[str], dict]] = []
+        calls: list[tuple[str | list[str], dict]] = []
         proc = _RecordingProcess()
 
         def _fake_popen(cmd, **kwargs):
@@ -210,8 +217,7 @@ def test_working_copy_button_placement_layout_and_launch(
         expected_prj = dest_folder / prj.name
         assert len(calls) == 1
         cmd, kwargs = calls[0]
-        assert cmd == [str(ras_exe), str(expected_prj)]
-        assert "-c" not in cmd
+        assert cmd == _expected_launch_command(ras_exe, expected_prj)
         assert kwargs["shell"] is False
         assert kwargs["cwd"] == str(dest_folder)
         assert kwargs["close_fds"] is True
@@ -227,7 +233,7 @@ def test_confirmed_in_place_and_all_smart_skipped_use_original_project(
 ) -> None:
     win, services, prj, ras_exe, _scratch = _setup_loaded_window(qapp, tmp_path, "InPlaceBasin")
     try:
-        calls: list[tuple[list[str], dict]] = []
+        calls: list[tuple[str | list[str], dict]] = []
         monkeypatch.setattr(
             mw_mod,
             "_launch_hec_ras_project",
@@ -250,8 +256,7 @@ def test_confirmed_in_place_and_all_smart_skipped_use_original_project(
         )
         assert win.open_in_ras_btn.isEnabled()
         win.open_in_ras_btn.click()
-        assert calls[-1][0] == [str(ras_exe), str(prj)]
-        assert "-c" not in calls[-1][0]
+        assert calls[-1][0] == _expected_launch_command(ras_exe, prj)
 
         # 2. Mixed Smart Skipped + Completed in Working Copy -> dest working copy project.
         dest_mixed = tmp_path / "mixed_dest"
@@ -265,7 +270,7 @@ def test_confirmed_in_place_and_all_smart_skipped_use_original_project(
         )
         assert win.open_in_ras_btn.isEnabled()
         win.open_in_ras_btn.click()
-        assert calls[-1][0] == [str(ras_exe), str(dest_mixed / prj.name)]
+        assert calls[-1][0] == _expected_launch_command(ras_exe, dest_mixed / prj.name)
 
         # 3. Confirmed In-Place -> original project.
         _set_output_mode(win, OutputMode.IN_PLACE)
@@ -281,7 +286,7 @@ def test_confirmed_in_place_and_all_smart_skipped_use_original_project(
         assert win._last_batch_config.in_place_confirmed is True
         assert win.open_in_ras_btn.isEnabled()
         win.open_in_ras_btn.click()
-        assert calls[-1][0] == [str(ras_exe), str(prj)]
+        assert calls[-1][0] == _expected_launch_command(ras_exe, prj)
 
         # 4. Unconfirmed In-Place guard -> disabled and does not launch.
         win._last_batch_config.in_place_confirmed = False
@@ -300,7 +305,7 @@ def test_guards_missing_files_stale_run_remote_and_no_imported_executable(
 ) -> None:
     win, services, prj, ras_exe, scratch = _setup_loaded_window(qapp, tmp_path, "GuardedStudy")
     try:
-        calls: list[list[str]] = []
+        calls: list[str | list[str]] = []
         monkeypatch.setattr(
             mw_mod,
             "_launch_hec_ras_project",
@@ -473,6 +478,61 @@ def test_popen_failure_reports_warning_without_crashing(
         win.close()
 
 
+@pytest.mark.parametrize(
+    ("platform", "exe_folder", "project_folder"),
+    [
+        ("win32", "HEC-RAS", "Models"),
+        ("win32", "Program Files", "Models"),
+        ("win32", "Program Files", "Model Results"),
+        ("linux", "Program Files", "Model Results"),
+    ],
+)
+def test_launch_command_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    exe_folder: str,
+    project_folder: str,
+) -> None:
+    # Use relative paths so the temp directory name cannot add accidental spaces.
+    monkeypatch.chdir(tmp_path)
+    ras_exe = Path(exe_folder) / "Ras.exe"
+    prj = Path(project_folder) / "Muncie.prj"
+    for path in (ras_exe, prj):
+        path.parent.mkdir()
+        path.touch()
+    monkeypatch.setattr(mw_mod.sys, "platform", platform)
+    monkeypatch.setattr(mw_mod.subprocess, "CREATE_NEW_PROCESS_GROUP", 512, raising=False)
+
+    def _fake_popen(cmd, **kwargs):
+        expected_kwargs = {"cwd": str(prj.parent), "shell": False, "close_fds": True}
+        if platform == "win32":
+            assert cmd == f'"{ras_exe}" "{prj}"'
+            expected_kwargs["creationflags"] = 512
+        else:
+            assert cmd == [str(ras_exe), str(prj)]
+        assert kwargs == expected_kwargs
+        return _RecordingProcess()
+
+    assert isinstance(_launch_hec_ras_project(ras_exe, prj, popen=_fake_popen), _RecordingProcess)
+
+
+@pytest.mark.parametrize(
+    ("exe_name", "project_name"),
+    [('Ras" broken.exe', "Muncie.prj"), ("Ras.exe", 'Muncie" broken.prj')],
+)
+def test_windows_launch_rejects_quotes_in_paths(
+    monkeypatch: pytest.MonkeyPatch, exe_name: str, project_name: str
+) -> None:
+    monkeypatch.setattr(mw_mod.sys, "platform", "win32")
+
+    def _unexpected_popen(*args, **kwargs):
+        pytest.fail("Invalid Windows paths must be rejected before launch")
+
+    with pytest.raises(ValueError, match="cannot contain double quotes"):
+        _launch_hec_ras_project(Path(exe_name), Path(project_name), popen=_unexpected_popen)
+
+
 @pytest.mark.parametrize("raise_in_popen", [False, True])
 def test_pyinstaller_dll_search_path_temporary_reset_and_restore(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raise_in_popen: bool
@@ -529,7 +589,7 @@ def test_pyinstaller_dll_search_path_temporary_reset_and_restore(
 
     assert events == [
         ("SetDllDirectoryW", None),
-        ("Popen", ([str(ras_exe), str(prj)], False)),
+        ("Popen", (f'"{ras_exe}" "{prj}"', False)),
         ("SetDllDirectoryW", meipass),
     ]
 
