@@ -165,7 +165,7 @@ def test_recent_projects_persist_and_reopen_without_startup_fs_probes(
     qapp, tmp_path: Path, monkeypatch
 ) -> None:
     ini_path = tmp_path / "settings.ini"
-    prj = _make_prj(tmp_path, "ashland", "Ashland.prj")
+    prj = _make_prj(tmp_path, "cedar", "CedarCreek.prj")
 
     def _temp_settings(_org: str, _app: str) -> QSettings:
         return QSettings(str(ini_path), QSettings.Format.IniFormat)
