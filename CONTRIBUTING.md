@@ -32,7 +32,7 @@ Launch the desktop app from source:
 
 | Area | Key files | Focused checks |
 | --- | --- | --- |
-| **Staged UI & Run setup** | `src/ras_parallel_runner/ui/main_window.py`, `workflow_shell.py`, `welcome.py`, `resource_panel.py`, `settings_dialog.py`, `worker_strip.py`, `qa_dialog.py` | `tests/unit/test_ui_workflow.py`, `tests/unit/test_ui_main_window.py`, `tests/unit/test_ui_components.py` |
+| **Staged UI & Run setup** | `src/ras_parallel_runner/ui/main_window.py`, `workflow_shell.py`, `workflow_layout.py`, `welcome.py`, `resource_panel.py`, `settings_dialog.py`, `worker_strip.py`, `qa_dialog.py` | `tests/unit/test_ui_workflow.py`, `tests/unit/test_ui_main_window.py`, `tests/unit/test_ui_components.py` |
 | **Plan view, status labels & filters** | `src/ras_parallel_runner/ui/plan_view.py`, `plan_table_model.py`, `formatting.py` | `tests/unit/test_plan_table_filters.py`, `tests/unit/test_ui_components.py`, `tests/unit/test_qa_display.py` |
 | **Solver, scheduler & workspace** | `src/ras_parallel_runner/engine/scheduler.py`, `runner.py`, `workspace.py`, `project_loader.py`, `hdf_qa.py`, `manifest.py`, `progress_parser.py` | `tests/unit/test_batch_workflow.py`, `tests/unit/test_scheduler_queue.py`, `tests/unit/test_runner.py`, `tests/unit/test_workspace.py`, `tests/unit/test_hdf_qa.py` |
 | **Packaging & startup smoke** | `packaging/build_windows.ps1`, `packaging/ras_parallel_runner.spec`, `src/ras_parallel_runner/app.py` | `tests/unit/test_app_smoke.py`, `tests/unit/test_project_launch.py`, `.\packaging\build_windows.ps1 -SkipSync -SkipTests` |

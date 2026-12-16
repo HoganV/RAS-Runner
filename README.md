@@ -4,6 +4,23 @@ Standalone Windows desktop GUI for running multiple independent HEC-RAS plans co
 
 **Download:** [Latest Windows x64 Portable Release](https://github.com/HoganV/RAS-Runner/releases/latest)
 
+<details>
+<summary>Preview the workflow</summary>
+
+*The welcome screen and four steps below use a synthetic Cedar Creek project. Results include example QA warnings and a failure.*
+
+![Welcome stage — open or drag and drop a HEC-RAS project (.prj)](docs/screenshots/welcome.png)
+
+![Plans stage — review discovered plans, existing HDF result status, and selection](docs/screenshots/plans.png)
+
+![Run setup stage — configure parallel workers, cores per plan, resource budget, and output folder](docs/screenshots/setup.png)
+
+![Monitor stage — track live batch progress, active worker slots, and per-plan elapsed times](docs/screenshots/monitor.png)
+
+![Results stage — inspect post-run QA summary, warning and failure examples, report exports, and run manifest](docs/screenshots/results.png)
+
+</details>
+
 ## Download & Launch (Windows x64)
 
 1. Download `RAS-Parallel-Runner-v<version>-win64.zip` and its matching `.sha256` file from [GitHub Releases](https://github.com/HoganV/RAS-Runner/releases/latest).
@@ -32,14 +49,14 @@ The app opens on a project welcome page and guides you through four stages: **Pl
 
 1. **Open a project:** Browse to a HEC-RAS `.prj` file from the welcome page, drag and drop a `.prj` onto the welcome page or onto `RasParallelRunner.exe`, or launch from PowerShell with `.\RasParallelRunner\RasParallelRunner.exe --project "C:\Models\YourModel\YourModel.prj"` (opens the project for review; never auto-runs).
 2. **Choose HEC-RAS & check TCU:** Use the HEC-RAS button in the header to select (or browse to) `Ras.exe` and check/re-check Terms & Conditions (TCU) acceptance.
-3. **Plans:** Review discovered plans, flow types, existing `.p##.hdf` status (`No results`, `Outdated`, `Current`, `Incomplete`), and preflight notices. Non-`Current` plans are checked by default (`Current` unchecked); adjust selection and continue to **Run setup**.
+3. **Plans:** Review discovered plans, flow types, existing `.p##.hdf` status (`No results`, `Outdated`, `Current`, `Incomplete`), and preflight notices. Non-`Current` plans are checked by default (`Current` unchecked); searching or filtering keeps existing checkmarks, and **Table Order (FIFO)** submits all selected plans in sorted table order (including rows hidden by a filter) when you continue to **Run setup**.
 4. **Run setup:**
    - Set **Workers** and **Cores per plan** using the live **Resource budget**. **Cores per plan** is requested — 1D HEC-RAS may use fewer (e.g., `2` requested can report `1`).
    - Confirm **Output folder** (defaults to a sibling folder; any short, fresh — missing or empty — local folder disjoint from source and scratch works).
    - Checkboxes set batch scope; **Skip plans with up-to-date results** (Smart Skip, on by default) skips verified `Current` selections (referencing source HDFs) unless unchecked or overridden by preprocessor flags.
    - Adjust **More options** (workspace/preprocessor) or **Run summary** (**Queue order**, **Advanced settings**; see [Scope & Roadmap](#scope--roadmap)) if needed, then start.
 5. **Monitor:** Follow live per-worker progress with an optional log view. Stop gracefully after currently running plans finish (without starting remaining queued plans) or cancel immediately to terminate active solver processes.
-6. **Results:** Review post-run `.p##.hdf` QA status (double-click a plan row for detailed QA metrics and compute messages), open the output folder containing confirmed plan HDFs and `run_manifest.json`, export **CSV** or **Markdown** reports, or retry failed/incomplete plans.
+6. **Results:** Review post-run `.p##.hdf` QA status via **View QA details** (or double-click a plan row) for full metrics and compute messages, open the output folder containing confirmed plan HDFs and `run_manifest.json`, or save **CSV** / **Markdown** reports from the **Export report** menu. **Retry failed plans** appears when failures exist; to retry failed/incomplete plans from a previous manifest, press `Ctrl+Shift+M`.
 
 ## Scope & Roadmap
 
