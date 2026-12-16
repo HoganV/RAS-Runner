@@ -10,13 +10,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from tests.unit.test_runner import _make_config, _make_staged_project
 
 from ras_parallel_runner.engine import runner as runner_module
 from ras_parallel_runner.engine._worker_proc import _QueueExecutionCallback
 from ras_parallel_runner.engine.runner import PlanRunner
 from ras_parallel_runner.models.events import LogEvent, PlanProgressEvent, WorkerStatusEvent
 from ras_parallel_runner.models.plan import PlanDescriptor
+
+from .test_runner import _make_config, _make_staged_project
 
 _IDENTITY = {
     "launcher_pid": 4321,

@@ -19,6 +19,8 @@ from ras_parallel_runner.engine._worker_proc import WorkerRequest
 from ras_parallel_runner.models.config import BatchConfig, OutputMode
 from ras_parallel_runner.models.plan import PlanDescriptor
 
+from .remote_worker_helpers import _hung_fake_worker
+
 _DOCKER = {
     "version": 1,
     "backend": "docker",
@@ -283,18 +285,6 @@ def test_psexec_dispatch_with_current_user(tmp_path, job, monkeypatch):
     assert request.staged_prj.with_suffix(".p01.hdf").read_bytes() == b"PsExec HDF"
 
 
-def _hung_fake_worker(dispatch, cleanup, request, messages, start_gate):
-    if not start_gate.wait(10):
-        return
-    if cleanup:
-        request.staged_prj.with_suffix(".cleanup").write_text("cleanup", encoding="utf-8")
-        messages.put({"kind": "result", "ok": True, "verified": True})
-        return
-    (dispatch.directory / "docker-container").touch()
-    request.staged_prj.with_suffix(".started").touch()
-    time.sleep(30)
-
-
 @pytest.mark.parametrize("cancel_run", [False, True])
 def test_supervisor_interrupts_local_worker_and_attempts_remote_cleanup(
     job, monkeypatch, cancel_run,
@@ -327,6 +317,7 @@ def test_supervisor_interrupts_local_worker_and_attempts_remote_cleanup(
         if thread is not None:
             thread.join()
 
+    assert request.staged_prj.with_suffix(".started").is_file()
     assert request.staged_prj.with_suffix(".cleanup").is_file()
     assert not list(request.staged_prj.parent.parent.glob("remote-*"))
 
