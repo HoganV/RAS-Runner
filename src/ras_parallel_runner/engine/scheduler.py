@@ -1001,6 +1001,21 @@ class BatchScheduler:
             if qa_state is PlanState.COMPLETED_WITH_WARNINGS
             else "Completed"
         )
+        with self._lock:
+            job.stage = "Cleaning up"
+            job.eta_seconds = None
+            sim_time = job.sim_time
+        self._emit_worker_status(worker_id, plan_number, "Cleaning up")
+        self._safe_emit(
+            PlanProgressEvent(
+                plan_number=plan_number,
+                worker_id=worker_id,
+                stage="Cleaning up",
+                percent=None,
+                sim_time=sim_time,
+                eta_seconds=None,
+            )
+        )
         self._cleanup_slot_safely(workspace, worker_id, plan_number, reuse=True)
         self._finalize_job(
             job, qa_state, summary_msg, worker_id=worker_id, metrics=metrics, progress=100.0
@@ -1270,6 +1285,7 @@ class BatchScheduler:
     def _close_workspace_safely(self) -> None:
         if self._workspace is None:
             return
+        self._log("INFO", "Cleaning up scratch workspace...")
         if self._geom_cache is not None:
             try:
                 safe_rmtree(self._geom_cache)

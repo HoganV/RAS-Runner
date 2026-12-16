@@ -502,7 +502,19 @@ def test_max_workers_concurrency_bound_and_serialized_manifest(tmp_path: Path) -
     assert result.manifest_path == mf_box[0].path
     assert not mf_box[0].overlap_detected
     assert mf_box[0].successful_writes >= len(plans) + 2
-    assert len(events.of_type(PlanProgressEvent)) == len(plans)
+    progress_events = events.of_type(PlanProgressEvent)
+    assert sum(1 for ev in progress_events if ev.stage == "Unsteady") == len(plans)
+    cleanup_progress = [ev for ev in progress_events if ev.stage == "Cleaning up"]
+    assert len(cleanup_progress) == len(plans)
+    assert all(ev.percent is None and ev.eta_seconds is None for ev in cleanup_progress)
+    assert (
+        sum(1 for ev in events.of_type(WorkerStatusEvent) if ev.status_text == "Cleaning up")
+        == len(plans)
+    )
+    assert any(
+        ev.level == "INFO" and "Cleaning up scratch workspace" in ev.text
+        for ev in events.of_type(LogEvent)
+    )
     assert ws_box[0].closed is True
     assert len(ws_box[0].consolidated) == len(plans)
 
