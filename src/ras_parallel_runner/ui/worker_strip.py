@@ -1,0 +1,400 @@
+"""Live per-worker status strip widget."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QFontMetrics, QKeyEvent, QPainter, QPaintEvent
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ras_parallel_runner.models import PlanProgressEvent, WorkerStatusEvent
+from ras_parallel_runner.ui.design import TOKENS
+from ras_parallel_runner.ui.formatting import format_duration
+
+
+class _ElidingLabel(QLabel):
+    """Single-line label that elides visually without mutating ``text()``."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setWordWrap(False)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        return QSize(0, hint.height())
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: ARG002
+        painter = QPainter(self)
+        rect = self.contentsRect()
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        metrics = QFontMetrics(self.font())
+        elided = metrics.elidedText(self.text(), Qt.TextElideMode.ElideRight, rect.width())
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        painter.setFont(self.font())
+        painter.drawText(rect, int(self.alignment()) | Qt.TextFlag.TextSingleLine, elided)
+
+
+class WorkerCard(QFrame):
+    """Compact, keyboard-accessible clickable status tile for a single worker slot."""
+
+    clicked = Signal(int)
+
+    def __init__(self, worker_id: int, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.worker_id = worker_id
+        self._plan_number: str | None = None
+        self._status_text: str = "Idle"
+        self._started_at: datetime | None = None
+        self._selected: bool = False
+
+        self.setObjectName("workerCard")
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setMinimumWidth(180)
+        self.setMaximumWidth(260)
+        self.setFixedHeight(56)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(f"Worker {worker_id} status tile")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(3)
+
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(6)
+
+        self.title_label = _ElidingLabel(f"W{worker_id}", self)
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        header_row.addWidget(self.title_label, 1)
+
+        self.elapsed_label = QLabel("--:--", self)
+        self.elapsed_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.elapsed_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        header_row.addWidget(self.elapsed_label)
+        layout.addLayout(header_row)
+
+        self.status_label = _ElidingLabel("Idle", self)
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.status_label)
+
+        self.progress_bar = QProgressBar(self)
+        self.progress_bar.setFixedHeight(4)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        layout.addWidget(self.progress_bar)
+
+        self._update_tooltips()
+        self._apply_style(active=False)
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.worker_id)
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.clicked.emit(self.worker_id)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def set_selected(self, selected: bool) -> None:
+        self._selected = selected
+        self._update_tooltips()
+        self._apply_style(active=self._plan_number is not None)
+
+    def set_status(self, plan_number: str | None, status_text: str) -> None:
+        if plan_number != self._plan_number:
+            self._plan_number = plan_number
+            self._started_at = datetime.now() if plan_number is not None else None
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+            self.elapsed_label.setText("--:--" if plan_number is None else format_duration(0.0))
+        self._status_text = status_text or ("Idle" if plan_number is None else "Running")
+
+        if plan_number is None:
+            self.title_label.setText(f"W{self.worker_id}")
+            self.status_label.setText(self._status_text)
+            self._apply_style(active=False)
+        else:
+            tag = f"p{plan_number}" if not plan_number.startswith("p") else plan_number
+            self.title_label.setText(f"W{self.worker_id}: {tag}")
+            self.status_label.setText(self._status_text)
+            self._apply_style(active=True)
+
+        self._update_tooltips()
+
+    def set_progress(self, stage: str, percent: float | None) -> None:
+        if stage:
+            pct_suffix = f" ({int(round(percent))}%)" if percent is not None else ""
+            self._status_text = f"{stage}{pct_suffix}"
+            self.status_label.setText(self._status_text)
+            self._update_tooltips()
+        if percent is None:
+            self.progress_bar.setRange(0, 0)
+        else:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(max(0, min(100, int(round(percent)))))
+
+    def tick(self) -> None:
+        if self._started_at is not None and self._plan_number is not None:
+            secs = (datetime.now() - self._started_at).total_seconds()
+            self.elapsed_label.setText(format_duration(secs))
+
+    def reset_idle(self) -> None:
+        self.set_status(None, "Idle")
+
+    def _update_tooltips(self) -> None:
+        stage_text = self.status_label.text()
+        if self._plan_number is not None:
+            tag = (
+                self._plan_number
+                if self._plan_number.startswith("p")
+                else f"p{self._plan_number}"
+            )
+            header = f"Worker W{self.worker_id} · {tag}"
+        else:
+            header = f"Worker W{self.worker_id}"
+
+        action = (
+            f"Click to clear Worker W{self.worker_id} log filter"
+            if self._selected
+            else f"Click to filter logs to Worker W{self.worker_id}"
+        )
+        full_tip = f"{header} — {stage_text}\n{action}"
+        self.setToolTip(full_tip)
+        self.status_label.setToolTip(stage_text)
+        self.title_label.setToolTip(header)
+        state_desc = "filtered" if self._selected else ("active" if self._plan_number else "idle")
+        self.setAccessibleDescription(f"{header}, {stage_text}, {state_desc}")
+
+    def _apply_style(self, *, active: bool) -> None:
+        t = TOKENS
+        if self._selected:
+            bg = t.accent_soft
+            hover_bg = "#DAF0EC"
+            border = t.accent
+            hover_border = t.accent_hover
+            border_width = 2
+            pad = 0
+            title_fg = t.accent_ink
+            status_fg = t.ink_secondary
+            elapsed_fg = t.accent_ink
+            track_bg = "#CBE6E1"
+            chunk_bg = t.accent
+        elif active:
+            bg = t.surface
+            hover_bg = t.surface_hover
+            border = "#C5D7E0"
+            hover_border = t.accent
+            border_width = 1
+            pad = 1
+            title_fg = t.ink
+            status_fg = t.muted
+            elapsed_fg = t.muted
+            track_bg = "#E4ECF1"
+            chunk_bg = t.accent
+        else:
+            bg = t.surface_subtle
+            hover_bg = t.surface
+            border = t.border
+            hover_border = t.border_strong
+            border_width = 1
+            pad = 1
+            title_fg = t.muted
+            status_fg = t.subtle
+            elapsed_fg = t.subtle
+            track_bg = "#E8EEF3"
+            chunk_bg = "#9FB4C4"
+
+        self.setStyleSheet(
+            f"QFrame#workerCard {{"
+            f" background-color: {bg};"
+            f" border: {border_width}px solid {border};"
+            f" border-radius: 8px;"
+            f" padding: {pad}px;"
+            f"}}"
+            f"QFrame#workerCard:hover {{"
+            f" background-color: {hover_bg};"
+            f" border-color: {hover_border};"
+            f"}}"
+            f"QFrame#workerCard:focus {{"
+            f" border: 2px solid {t.accent};"
+            f" padding: 0px;"
+            f"}}"
+        )
+        self.title_label.setStyleSheet(
+            f"color: {title_fg}; font-size: 13px; font-weight: 600; background: transparent;"
+        )
+        self.elapsed_label.setStyleSheet(
+            f"color: {elapsed_fg}; font-size: 11px; font-weight: 500; background: transparent;"
+        )
+        self.status_label.setStyleSheet(
+            f"color: {status_fg}; font-size: 11px; font-weight: 400; background: transparent;"
+        )
+        self.progress_bar.setStyleSheet(
+            f"QProgressBar {{"
+            f" background-color: {track_bg};"
+            f" border: none;"
+            f" border-radius: 2px;"
+            f" min-height: 4px;"
+            f" max-height: 4px;"
+            f"}}"
+            f"QProgressBar::chunk {{"
+            f" background-color: {chunk_bg};"
+            f" border-radius: 2px;"
+            f"}}"
+        )
+
+
+class WorkerStrip(QWidget):
+    """Compact horizontal scrollable strip showing live per-worker slot tiles."""
+
+    worker_selected = Signal(object)  # int | None
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._cards: dict[int, WorkerCard] = {}
+        self._selected_worker: int | None = None
+
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(4)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(2, 0, 2, 0)
+        header.setSpacing(8)
+
+        self.heading_label = QLabel("Workers", self)
+        self.heading_label.setObjectName("fieldLabel")
+        self.heading_label.setStyleSheet(
+            f"color: {TOKENS.ink}; font-size: 12px; font-weight: 600;"
+        )
+        header.addWidget(self.heading_label)
+
+        self.summary_label = QLabel("2 slots ready", self)
+        self.summary_label.setObjectName("small")
+        self.summary_label.setStyleSheet(f"color: {TOKENS.muted}; font-size: 12px;")
+        self.summary_label.setToolTip("Click any worker tile to filter the run log.")
+        header.addWidget(self.summary_label)
+        header.addStretch(1)
+        outer.addLayout(header)
+
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll.setFixedHeight(60)
+        self._scroll.horizontalScrollBar().rangeChanged.connect(self._sync_scroll_height)
+
+        self._container = QWidget(self._scroll)
+        self._container.setStyleSheet("background: transparent;")
+        self._cards_layout = QHBoxLayout(self._container)
+        self._cards_layout.setContentsMargins(0, 2, 0, 2)
+        self._cards_layout.setSpacing(8)
+        self._cards_layout.addStretch(0)
+
+        self._scroll.setWidget(self._container)
+        outer.addWidget(self._scroll)
+
+        self.set_worker_count(2)
+
+    def set_worker_count(self, count: int) -> None:
+        """Ensure exactly 1..count worker cards exist and are reset to idle."""
+        count = max(1, count)
+        removed = False
+        for worker_id in list(self._cards):
+            if worker_id > count:
+                card = self._cards.pop(worker_id)
+                self._cards_layout.removeWidget(card)
+                card.hide()
+                card.setParent(None)
+                card.deleteLater()
+                removed = True
+        if self._selected_worker is not None and self._selected_worker > count:
+            self._selected_worker = None
+            self.worker_selected.emit(None)
+
+        for worker_id in range(1, count + 1):
+            if worker_id not in self._cards:
+                card = WorkerCard(worker_id, self._container)
+                card.clicked.connect(self._on_card_clicked)
+                # Insert before trailing spacer with equal stretch up to max width.
+                self._cards_layout.insertWidget(self._cards_layout.count() - 1, card, 1)
+                self._cards[worker_id] = card
+
+        if removed:
+            self._cards_layout.invalidate()
+            self._container.updateGeometry()
+        self._update_summary()
+
+    def reset_all(self) -> None:
+        for card in self._cards.values():
+            card.reset_idle()
+        self._update_summary()
+
+    def apply_worker_event(self, event: WorkerStatusEvent) -> None:
+        card = self._ensure_card(event.worker_id)
+        card.set_status(event.plan_number, event.status_text)
+        self._update_summary()
+
+    def apply_progress_event(self, event: PlanProgressEvent) -> None:
+        card = self._ensure_card(event.worker_id)
+        if card._plan_number != event.plan_number:
+            card.set_status(event.plan_number, event.stage or "Running")
+        card.set_progress(event.stage, event.percent)
+        self._update_summary()
+
+    def tick(self) -> None:
+        for card in self._cards.values():
+            card.tick()
+
+    def worker_ids(self) -> list[int]:
+        return sorted(self._cards)
+
+    def _ensure_card(self, worker_id: int) -> WorkerCard:
+        if worker_id not in self._cards:
+            self.set_worker_count(max(worker_id, len(self._cards)))
+        return self._cards[worker_id]
+
+    def _on_card_clicked(self, worker_id: int) -> None:
+        if self._selected_worker == worker_id:
+            self._selected_worker = None
+        else:
+            self._selected_worker = worker_id
+        for wid, card in self._cards.items():
+            card.set_selected(wid == self._selected_worker)
+        self._update_summary()
+        self.worker_selected.emit(self._selected_worker)
+
+    def _sync_scroll_height(self, _minimum: int, maximum: int) -> None:
+        # Reserve room for the thin horizontal scrollbar only when overflowing.
+        self._scroll.setFixedHeight(72 if maximum > 0 else 60)
+
+    def _update_summary(self) -> None:
+        total = len(self._cards)
+        active = sum(1 for card in self._cards.values() if card._plan_number is not None)
+        slot_word = "slot" if total == 1 else "slots"
+        base = f"{total} {slot_word} ready" if active == 0 else f"{active} / {total} active"
+        if self._selected_worker is not None:
+            self.summary_label.setText(f"{base} · Filtering W{self._selected_worker}")
+        else:
+            self.summary_label.setText(base)

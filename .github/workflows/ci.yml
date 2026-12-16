@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feature/**", "fix/**"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Windows Unit Tests (Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install locked dependencies
+        run: uv sync --locked --python ${{ matrix.python-version }} --extra dev
+
+      - name: Lint with ruff
+        run: uv run --no-sync ruff check src tests packaging
+
+      - name: Run unit tests (offscreen Qt)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run --no-sync pytest -m "not integration"
+
+      - name: Run source self-test (offscreen Qt)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          New-Item -ItemType Directory -Path build -Force | Out-Null
+          $report = "build/self_test_source_py${{ matrix.python-version }}.json"
+          .\.venv\Scripts\python.exe -m ras_parallel_runner --self-test $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $json = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+          if ($json.status -ne "passed") {
+            throw "Source self-test failed: $($json | ConvertTo-Json -Depth 6)"
+          }
+
+  frozen-exe-smoke:
+    name: Windows Frozen EXE Smoke (Python 3.14)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.14
+        run: uv python install 3.14
+
+      - name: Build Windows one-folder bundle and run packaged --self-test
+        shell: pwsh
+        run: |
+          .\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean
+
+      - name: Upload frozen self-test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frozen-self-test-report
+          path: build/self_test_frozen.json
+          if-no-files-found: ignore
+          retention-days: 14
