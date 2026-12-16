@@ -21,7 +21,12 @@ from typing import Any
 import psutil
 
 from ras_parallel_runner.engine import hardware
-from ras_parallel_runner.models import BatchConfig, PlanJob, PlanState
+from ras_parallel_runner.engine._workspace_fs import (
+    _replace_temp_file,
+    _unlink_temp_file,
+)
+from ras_parallel_runner.models import BatchConfig, OutputMode, PlanJob, PlanState
+from ras_parallel_runner.models.plan import format_wsel_number
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +35,7 @@ __all__ = [
     "MANIFEST_FILENAME",
     "ManifestWriter",
     "export_csv",
+    "export_json",
     "export_markdown",
     "retry_plans",
 ]
@@ -55,6 +61,9 @@ _CSV_COLUMNS = (
     "wall_seconds",
     "solver_seconds",
     "geompre_seconds",
+    "unsteady_seconds",
+    "postprocess_seconds",
+    "max_iterations",
     "volume_error_pct",
     "max_wsel_error",
     "warning_count",
@@ -160,14 +169,11 @@ def _atomic_write_text(target: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
+        _replace_temp_file(tmp_path, target)
         tmp_path = None
     finally:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+        if tmp_path is not None:
+            _unlink_temp_file(tmp_path)
 
 
 def _compute_file_sha256(path: Path) -> str:
@@ -289,6 +295,9 @@ class ManifestWriter:
             "wall_seconds": round(wall_seconds, 3),
             "solver_seconds": _finite_float_or_none(qa.solver_seconds),
             "geompre_seconds": _finite_float_or_none(qa.geompre_seconds),
+            "unsteady_seconds": _finite_float_or_none(qa.unsteady_seconds),
+            "postprocess_seconds": _finite_float_or_none(qa.postprocess_seconds),
+            "max_iterations": qa.max_iterations,
             "completion_verified": bool(qa.completion_verified),
             "volume_error_pct": _finite_float_or_none(qa.volume_error_pct),
             "max_wsel_error": _finite_float_or_none(qa.max_wsel_error),
@@ -310,6 +319,18 @@ class ManifestWriter:
         now_iso = _utc_now_iso()
         cfg = self._config
         project_prj = Path(cfg.project_prj)
+        project = {
+            "project_prj": str(project_prj),
+            "project_name": project_prj.stem,
+            "destination": str(
+                project_prj.parent if cfg.output_mode is OutputMode.IN_PLACE else self._destination
+            ),
+        }
+        if cfg.experiment_source_prj is not None:
+            # Only the seeded trial copy survives cleanup with the sampled inputs.
+            # Use it for retry from the very first (possibly interrupted) manifest.
+            project["project_prj"] = str(self._destination / project_prj.name)
+            project["experiment_source_prj"] = str(cfg.experiment_source_prj)
         return {
             "schema_version": SCHEMA_VERSION,
             "run_id": self._run_id,
@@ -317,11 +338,7 @@ class ManifestWriter:
             "created_at": self._created_at,
             "updated_at": now_iso,
             "host": dict(self._host),
-            "project": {
-                "project_prj": str(project_prj),
-                "project_name": project_prj.stem,
-                "destination": str(self._destination),
-            },
+            "project": project,
             "hecras": {
                 "ras_exe": str(cfg.ras_exe),
                 "ras_version": cfg.ras_version,
@@ -330,9 +347,13 @@ class ManifestWriter:
                 "selected_plans": [str(p) for p in cfg.selected_plans],
                 "max_workers": int(cfg.max_workers),
                 "num_cores": int(cfg.num_cores),
+                "ram_per_worker_gb": cfg.ram_per_worker_gb,
                 "total_solver_cores": int(cfg.total_solver_cores),
                 "output_mode": cfg.output_mode.value,
                 "affinity_mode": cfg.affinity_mode.value,
+                "affinity_masks": [list(mask) for mask in cfg.affinity_masks],
+                "import_external_inputs": cfg.import_external_inputs,
+                "execution_backend": cfg.remote_backend or "local",
                 "queue_order": cfg.queue_order.value,
                 "smart_skip": bool(cfg.smart_skip),
                 "dedup_geompre": bool(cfg.dedup_geompre),
@@ -481,7 +502,9 @@ def _validate_export_output_path(manifest_path: Path, output_path: Path) -> Path
     src = Path(manifest_path)
     out = Path(output_path)
 
-    same_target = _normalize_path_key(src) == _normalize_path_key(out)
+    # Reports can travel back to Windows alongside the manifest. Reserve
+    # case variants of its filename even when exporting on a case-sensitive host.
+    same_target = _normalize_path_key(src).casefold() == _normalize_path_key(out).casefold()
     if not same_target:
         try:
             same_target = src.exists() and out.exists() and os.path.samefile(src, out)
@@ -492,6 +515,13 @@ def _validate_export_output_path(manifest_path: Path, output_path: Path) -> Path
             f"Export output_path must not overwrite input manifest_path: {out}"
         )
     return out
+
+
+def export_json(manifest_path: Path, output_path: Path) -> None:
+    """Export a validated, portable copy of a run snapshot."""
+    out = _validate_export_output_path(manifest_path, output_path)
+    text = json.dumps(_load_manifest(manifest_path), indent=2, allow_nan=False) + "\n"
+    _atomic_write_text(out, text)
 
 
 def export_csv(manifest_path: Path, output_path: Path) -> None:
@@ -519,14 +549,11 @@ def export_csv(manifest_path: Path, output_path: Path) -> None:
                 writer.writerow(row)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, out)
+        _replace_temp_file(tmp_path, out)
         tmp_path = None
     finally:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+        if tmp_path is not None:
+            _unlink_temp_file(tmp_path)
 
 
 def _md_escape(value: Any) -> str:
@@ -558,10 +585,7 @@ def _md_volume_error_pct(value: Any) -> str:
 
 
 def _md_wsel(value: Any) -> str:
-    parsed = _finite_float_or_none(value)
-    if parsed is None:
-        return "--"
-    return f"{parsed:.4g}"
+    return format_wsel_number(_finite_float_or_none(value))
 
 
 def export_markdown(manifest_path: Path, output_path: Path) -> None:
@@ -599,6 +623,7 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
             f"- **Batch Settings:** workers=`{settings.get('max_workers', '--')}`, "
             f"cores/plan=`{settings.get('num_cores', '--')}`, "
             f"output_mode=`{settings.get('output_mode', '--')}`, "
+            f"backend=`{settings.get('execution_backend', 'local')}`, "
             f"affinity=`{settings.get('affinity_mode', '--')}`, "
             f"vol_warn=`{settings.get('max_vol_error_pct_warn', '--')}%`, "
             f"wsel_warn=`{settings.get('max_wsel_error_warn', '--')}`"
@@ -620,9 +645,10 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
         "",
         (
             "| Plan | Title | Type | State | Verified | Wall (s) | Solver (s) | "
-            "GeomPre (s) | Vol Err (%) | Max WSEL Err | Warnings | Errors | Summary |"
+            "GeomPre (s) | Unsteady (s) | Post (s) | Max iterations | Vol Err (%) | "
+            "Max WSEL Err | Warnings | Errors | Summary |"
         ),
-        "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| --- | --- | --- | --- | --- |" + " ---: |" * 10 + " --- |",
     ]
 
     artifact_lines: list[str] = []
@@ -643,6 +669,9 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
                     _md_float(record.get("wall_seconds"), precision=2),
                     _md_float(record.get("solver_seconds"), precision=2),
                     _md_float(record.get("geompre_seconds"), precision=2),
+                    _md_float(record.get("unsteady_seconds")),
+                    _md_float(record.get("postprocess_seconds")),
+                    _md_escape(record.get("max_iterations")),
                     _md_volume_error_pct(record.get("volume_error_pct")),
                     _md_wsel(record.get("max_wsel_error")),
                     _md_escape(record.get("warning_count", 0)),

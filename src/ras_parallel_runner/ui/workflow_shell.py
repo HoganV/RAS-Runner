@@ -75,68 +75,67 @@ _COLOR_OK_GREEN: Final[str] = "#0A6B49"
 _COLOR_WARN_AMBER: Final[str] = "#B45309"
 
 
-class _ProjectPickerButton(QPushButton):
-    """Quiet borderless project filename picker with folder icon, elision, and chevron."""
+class _PickerButton(QPushButton):
+    """Quiet borderless masthead picker button with leading icon, label, and chevron."""
 
     _PAD_X = 10
-    _FOLDER_SIZE = 16
+    _ICON_SIZE = 16
     _CHEVRON_SIZE = 14
     _GAP_LEFT = 7
     _GAP_RIGHT = 6
-    _MIN_WIDTH = 110
-    _MAX_WIDTH = 340
     _HEIGHT = 34
+    _TEXT_EXTRA_PX = 3
+    _ELIDE_MODE: Qt.TextElideMode = Qt.TextElideMode.ElideNone
+    _MIN_WIDTH: int | None = None
+    _MAX_WIDTH: int | None = None
+    _HORIZONTAL_POLICY: QSizePolicy.Policy = QSizePolicy.Policy.Fixed
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, accessible_name: str = "") -> None:
         super().__init__(parent)
+        self._disabled_icon: QIcon | None = None
         self.setObjectName("quiet")
-        self.setAccessibleName("Project options")
+        if accessible_name:
+            self.setAccessibleName(accessible_name)
         self.setFixedHeight(self._HEIGHT)
-        self.setMinimumWidth(self._MIN_WIDTH)
-        self.setMaximumWidth(self._MAX_WIDTH)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        if self._MIN_WIDTH is not None:
+            self.setMinimumWidth(self._MIN_WIDTH)
+        if self._MAX_WIDTH is not None:
+            self.setMaximumWidth(self._MAX_WIDTH)
+        self.setSizePolicy(self._HORIZONTAL_POLICY, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setIconSize(QSize(self._ICON_SIZE, self._ICON_SIZE))
 
-        self._folder_icon = icon("folder", color=_COLOR_MUTED, size=self._FOLDER_SIZE)
-        self._folder_icon_disabled = icon("folder", color=_COLOR_DISABLED, size=self._FOLDER_SIZE)
         self._chevron_icon = icon("chevron-down", color=_COLOR_MUTED, size=self._CHEVRON_SIZE)
         self._chevron_icon_disabled = icon(
             "chevron-down", color=_COLOR_DISABLED, size=self._CHEVRON_SIZE
         )
-        self.setIcon(self._folder_icon)
-        self.setIconSize(QSize(self._FOLDER_SIZE, self._FOLDER_SIZE))
 
-    def set_project_file(self, project_prj: Path | None) -> None:
-        if project_prj is None:
-            self.setText("")
-            self.setToolTip("")
-        else:
-            self.setText(project_prj.name)
-            self.setToolTip(str(project_prj))
-        self.updateGeometry()
-        self.update()
+    def _label_font(self) -> QFont:
+        font = QFont(self.font())
+        font.setWeight(QFont.Weight.Medium)
+        return font
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(self._MIN_WIDTH, self._HEIGHT)
+        return QSize(self._MIN_WIDTH, self._HEIGHT) if self._MIN_WIDTH else self.sizeHint()
 
     def sizeHint(self) -> QSize:
-        fm = QFontMetrics(self.font())
-        text_w = fm.horizontalAdvance(self.text())
-        chrome_w = (
-            self._PAD_X * 2
-            + self._FOLDER_SIZE
-            + self._GAP_LEFT
-            + self._GAP_RIGHT
-            + self._CHEVRON_SIZE
-        )
-        width = max(self._MIN_WIDTH, min(self._MAX_WIDTH, chrome_w + text_w + 2))
+        fm = QFontMetrics(self._label_font())
+        text = self.text()
+        text_w = max(fm.horizontalAdvance(text), fm.boundingRect(text).width()) if text else 0
+        icon_w = (self._ICON_SIZE + self._GAP_LEFT) if not self.icon().isNull() else 0
+        chrome_w = self._PAD_X * 2 + icon_w + self._GAP_RIGHT + self._CHEVRON_SIZE
+        width = chrome_w + text_w + self._TEXT_EXTRA_PX
+        if self._MIN_WIDTH is not None:
+            width = max(self._MIN_WIDTH, width)
+        if self._MAX_WIDTH is not None:
+            width = min(self._MAX_WIDTH, width)
         return QSize(width, self._HEIGHT)
 
     def paintEvent(self, event: QEvent) -> None:  # type: ignore[override]
         opt = QStyleOptionButton()
         self.initStyleOption(opt)
 
-        # Draw styled QSS background/hover/focus bevel without duplicating icon/text
+        # Draw styled QSS background/hover/focus bevel only (avoid duplicate PE_FrameFocusRect)
         bevel_opt = QStyleOptionButton(opt)
         bevel_opt.text = ""
         bevel_opt.icon = QIcon()
@@ -148,44 +147,71 @@ class _ProjectPickerButton(QPushButton):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         enabled = self.isEnabled()
 
-        folder = self._folder_icon if enabled else self._folder_icon_disabled
-        chevron = self._chevron_icon if enabled else self._chevron_icon_disabled
-
         h = self.height()
         w = self.width()
+        x = self._PAD_X
 
-        folder_x = self._PAD_X
-        folder_y = (h - self._FOLDER_SIZE) // 2
-        folder.paint(painter, QRect(folder_x, folder_y, self._FOLDER_SIZE, self._FOLDER_SIZE))
+        lead_icon = self.icon()
+        if not lead_icon.isNull():
+            icon_rect = QRect(x, (h - self._ICON_SIZE) // 2, self._ICON_SIZE, self._ICON_SIZE)
+            if not enabled and self._disabled_icon is not None:
+                self._disabled_icon.paint(painter, icon_rect)
+            else:
+                mode = QIcon.Mode.Normal if enabled else QIcon.Mode.Disabled
+                lead_icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter, mode)
+            x += self._ICON_SIZE + self._GAP_LEFT
 
-        text_x = folder_x + self._FOLDER_SIZE + self._GAP_LEFT
-        right_reserve = self._GAP_RIGHT + self._CHEVRON_SIZE + self._PAD_X
-        avail_w = max(0, w - text_x - right_reserve)
-
-        font = QFont(self.font())
-        font.setWeight(QFont.Weight.Medium)
+        avail_w = max(0, w - x - self._GAP_RIGHT - self._CHEVRON_SIZE - self._PAD_X)
+        font = self._label_font()
         painter.setFont(font)
         fm = QFontMetrics(font)
-        elided = fm.elidedText(self.text(), Qt.TextElideMode.ElideMiddle, avail_w)
+        text = self.text()
+        if self._ELIDE_MODE != Qt.TextElideMode.ElideNone:
+            text = fm.elidedText(text, self._ELIDE_MODE, avail_w)
 
         if enabled:
             text_color = opt.palette.color(QPalette.ColorRole.ButtonText)
             if not text_color.isValid():
                 text_color = QColor(_COLOR_INK)
         else:
-            text_color = QColor(_COLOR_MUTED)
+            text_color = QColor(_COLOR_DISABLED)
         painter.setPen(text_color)
         painter.drawText(
-            QRect(text_x, 0, avail_w, h),
+            QRect(x, 0, avail_w, h),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            elided,
+            text,
         )
 
-        drawn_w = min(avail_w, fm.horizontalAdvance(elided)) if elided else 0
-        chevron_x = min(w - self._PAD_X - self._CHEVRON_SIZE, text_x + drawn_w + self._GAP_RIGHT)
+        drawn_w = min(avail_w, fm.horizontalAdvance(text)) if text else 0
+        chevron = self._chevron_icon if enabled else self._chevron_icon_disabled
+        chevron_x = min(w - self._PAD_X - self._CHEVRON_SIZE, x + drawn_w + self._GAP_RIGHT)
         chevron_y = (h - self._CHEVRON_SIZE) // 2
         chevron.paint(painter, QRect(chevron_x, chevron_y, self._CHEVRON_SIZE, self._CHEVRON_SIZE))
         painter.end()
+
+
+class _ProjectPickerButton(_PickerButton):
+    """Quiet borderless project filename picker with folder icon, elision, and chevron."""
+
+    _ELIDE_MODE = Qt.TextElideMode.ElideMiddle
+    _MIN_WIDTH = 110
+    _MAX_WIDTH = 340
+    _HORIZONTAL_POLICY = QSizePolicy.Policy.Preferred
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, accessible_name="Project options")
+        self.setIcon(icon("folder", color=_COLOR_MUTED, size=self._ICON_SIZE))
+        self._disabled_icon = icon("folder", color=_COLOR_DISABLED, size=self._ICON_SIZE)
+
+    def set_project_file(self, project_prj: Path | None) -> None:
+        if project_prj is None:
+            self.setText("")
+            self.setToolTip("")
+        else:
+            self.setText(project_prj.name)
+            self.setToolTip(str(project_prj))
+        self.updateGeometry()
+        self.update()
 
 
 class _StepButton(QPushButton):
@@ -487,13 +513,10 @@ class WorkflowShell(QWidget):
 
         masthead_layout.addStretch(1)
 
-        self.engine_btn: QPushButton = QPushButton(self._masthead)
-        self.engine_btn.setObjectName("quiet")
-        self.engine_btn.setAccessibleName("HEC-RAS installation settings")
-        self.engine_btn.setIconSize(QSize(16, 16))
-        self.engine_btn.setFixedHeight(34)
-        self.engine_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.engine_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.engine_btn: QPushButton = _PickerButton(
+            self._masthead,
+            accessible_name="HEC-RAS installation settings",
+        )
         masthead_layout.addWidget(self.engine_btn)
 
         masthead_layout.addSpacing(6)

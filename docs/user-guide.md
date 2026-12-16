@@ -1,0 +1,188 @@
+# RAS Parallel Runner — user guide
+
+## Install and HEC-RAS setup
+
+Extract the full portable Windows x64 ZIP to a short local folder outside
+OneDrive or SharePoint (keeping `RasParallelRunner.exe` beside its sibling DLLs
+and folders; do not launch from Windows Explorer's ZIP preview). To verify a
+download in PowerShell, compare `Get-FileHash <archive>.zip -Algorithm SHA256`
+against the accompanying `.sha256` file.
+
+Before headless runs, open your target HEC-RAS installation once interactively
+under your Windows user account and accept its Terms & Conditions (TCU). The
+runner checks TCU status but cannot accept it on your behalf.
+
+## First batch
+
+1. Open or drop a `.prj` file, or pick from persisted **Recent projects** (paths
+   only, shared between the Welcome page and the project picker, with
+   **Clear list**).
+2. On opening a project, the runner looks for a recorded `Program Version=`
+   first in `.prj`, then typically `Current Plan`'s `.p##` (falling back to the
+   latest modified listed plan with a readable version if unavailable). A
+   matching installed stable version is preferred (for example, `6.60` maps to
+   `6.6`); otherwise your preferred installation, or the newest stable release,
+   is selected. You can manually change the installation and check its status
+   via **HEC-RAS** in the header.
+3. Review the project notices, geometry, flow type, configured core count and
+   existing results, then check the **independent** plans you want to run (a
+   queue priority does not make one plan wait for another plan's output).
+   Filtering hides rows without changing checkmarks. Drag rows to set FIFO
+   order, click a column to sort, or right-click a row and choose **Run Only
+   This Plan** to review a single forced rerun in setup.
+4. Continue to **Run setup**. Start with a small batch and **Working copy**.
+   Choose workers, requested cores per plan and a fresh local output folder.
+   Use **More options** for scratch, RAM, preprocessing, imports and remote execution.
+5. Click **Run selected**. Watch the worker cards and table. Click **Run log**
+   for searchable messages. A process exit alone does not establish completion.
+
+## Resource budget
+
+Start with `workers × cores per plan ≤ physical cores − 1`. For many independent
+plans, try more workers with fewer cores per plan. The solver may use fewer than
+requested, especially in 1D. These are starting points for 2D models:
+
+| Machine | Under 25k cells | 25k–150k cells | Over 150k cells |
+| --- | --- | --- | --- |
+| 8 physical cores / 32 GB | 3–4 × 2 | 2 × 4 | 1–2 × 4–6 |
+| 16 physical cores / 64 GB | 6–7 × 2 | 4 × 4 | 2 × 6–8 |
+| 32 physical cores / 128 GB | 12–15 × 2 | 7–8 × 4 | 4 × 8 |
+
+Adjust RAM per worker to an observed peak. Amber indicates logical-core use or
+tight memory; red requires confirmation. Prefer short local NTFS paths outside
+OneDrive or SharePoint.
+
+**Advanced settings** controls QA thresholds (with WSEL warning thresholds
+configurable to four decimal places), per-plan timeouts, checksums and
+CPU affinity. Local **OS-balanced** (`disable_omp`) disables OpenMP pinning by
+overriding Intel `KMP_AFFINITY`. **Disjoint** pinning assigns each worker a
+separate set of physical cores (preferring performance cores, excluding SMT
+siblings, and overriding `KMP_AFFINITY`); it requires a supported, verifiable
+topology and sufficient cores. **HEC-RAS Default** delegates affinity to the
+solver.
+
+## Storage and scratch lifecycle
+
+- **Output vs. temporary scratch:** Each **Working copy** batch or experiment
+  trial creates **one full working-copy output (including terrain)** in its
+  destination folder. Temporary execution files live separately under
+  `%LOCALAPPDATA%\RasParallelRunner\scratch\<project>_run_<id>\` (or your chosen
+  scratch root): `_model_seed`, optional `_geom_cache`, and per-plan worker
+  slots (`worker_NN_pMM_SSS`).
+- **Static `Terrain` junctions & fallback:** On NTFS, pure static `Terrain` (and
+  similar static geospatial) folders are staged once and shared into local
+  worker slots via NTFS directory junctions, avoiding duplicate terrain copies
+  per worker. When junctions are unavailable (for example, on non-NTFS volumes),
+  staging falls back to private copies and uses more scratch disk space.
+- **Automatic cleanup & transient lock retries:** Completed or cancelled worker
+  slots, `_model_seed`, `_geom_cache`, and the empty scratch run directory are
+  removed automatically using bounded retries for transient Windows file locks
+  (for example, brief waits while endpoint security scans newly created files).
+  Unlocked sibling files and folders are still removed while locked items are
+  retried; if retries expire, check **Run log** for the exact paths still
+  locked, and leave any recovery data alone.
+- **Retention & recovery exceptions:** A scratch run directory stays on disk
+  when needed for diagnostics, recovery, or provenance:
+  - **Keep failed worker folders** (under **More options**) moves failed slots
+    into `_failed_workers\` (or preserves a slot in place if moving fails).
+  - Blocked copy-back publications save verified artifacts under
+    `_pending_copyback\` (and retain the original slot if recovery fails).
+  - **In-place copy-back** writes its `run_manifest.json` inside the scratch
+    run directory, so that directory remains as the run record.
+- **Closing, crashes & safe manual cleanup:** Closing the window mid-run prompts
+  to cancel active workers and clean up; an abrupt crash or persistent external
+  file lock can still leave scratch remnants. Before manually deleting old
+  scratch run directories, confirm no runner or HEC-RAS processes are active and
+  check that no `_failed_workers\`, `_pending_copyback\`, or needed in-place
+  `run_manifest.json` files remain inside. Never delete the source project or
+  working-copy output folders, never delete scratch while investigating a
+  failure or recovery, and avoid tools that follow NTFS junctions into their
+  targets when inspecting retained slots.
+
+## Inputs, preprocessing and results
+
+- **Smart Skip** rechecks existing source HDF completion and audited inputs.
+  The terrain check includes HEC Terrain tiles, relative VRT raster sources,
+  and companion files such as world files and masks. Changes to a `.rasmap`
+  with terrain layers can also mark results outdated. Resolve missing or unsafe
+  terrain references before launching, including nested VRT sources.
+  Skipped records refer to the source HDF. Clear or force preprocessing bypasses
+  Smart Skip. Reload the project after editing its file references.
+- **Reuse shared geometry** runs one separate preprocessing pass for compatible
+  1D, 2D, or mixed unsteady plans sharing missing, stale or explicitly rebuilt
+  geometry products. One representative plan prepares the geometry; the other
+  participating plans wait without occupying worker slots or counting as
+  finished. Verified HDF tables and matching native run geometry
+  (`.g##.hdf` with `.c##` or `.x##` as produced by that HEC-RAS version) seed
+  private workers. Unsupported or failed preprocessing falls back to independent
+  runs with diagnostics in the log.
+- **Import supported parent-relative inputs** copies supported DSS, terrain,
+  raster and GIS files and rewrites only the staged references. Move unsupported
+  assets into the project and update their references in HEC-RAS. Absolute paths,
+  linked folders and external output paths are blocked.
+- **Working copy** writes into a fresh folder separate from both source and
+  scratch, preserving the original model and keeping one full working copy (with
+  terrain) per batch or experiment trial (see [Storage and scratch lifecycle](#storage-and-scratch-lifecycle)).
+  The run manifest is saved in that output folder.
+- **In-place copy-back** runs from a private snapshot and requires confirmation
+  each time. Close RAS Mapper first. Verified outputs can replace existing
+  selected plan results, restart and auxiliary files, and missing or outdated
+  geometry products. The `.prj`, plan, flow and geometry text files stay intact.
+  The manifest stays in the unique scratch run directory; see **Run log**.
+- Local DSS inputs stay private. Unique declared DSS exports go to their
+  model-relative paths. Look under `_dss_outputs/p##/` for shared or ambiguous
+  exports. They are kept separate rather than merged.
+- Files are replaced individually, with the final plan HDF last. If publication
+  fails, earlier auxiliary files may have been published. Check the log for
+  `_pending_copyback` and the retained worker, close open files, and compare
+  outputs before recovering them. Do not delete scratch while investigating.
+
+## Monitor, inspect and retry
+
+During geometry preprocessing, the batch bar, worker bars and active plan rows
+show a moving busy indicator when the preprocessor does not report a reliable
+percentage. Any preprocessing percentage applies only to that stage. The batch
+count continues to track finished plans.
+
+Once hydraulic computation starts, live worker progress follows reported solver
+time steps from computed `.bco` records (never header metadata) or, when available
+(such as HEC-RAS 7.0 2D runs), readings from the PID-scoped, read-only native
+HEC-RAS Computations dialog. Updates can pause between reported steps, and
+steady-flow progress is indeterminate. Each plan’s ETA is an estimate.
+
+Right-click to promote or cancel one plan. **Reduce workers** lets excess slots
+retire when their current jobs finish. **Stop after current** drains active
+plans. **Cancel all now** terminates local worker trees. An already-started
+publication finishes. Closing the window during execution requires a choice.
+
+Double-click a result, open **Full Details**, and click **Load Details** for
+compute messages, runtime breakdown and available hydraulic diagnostics. QA
+displays the plan-level WSEL error with extra decimal places, and when available
+**Runtime & Diagnostics** shows a separately labeled 2D cell max WSEL error with
+its 2D flow area, cell ID and timestamp (HEC-RAS plan summary can report zero
+while a 2D cell max error is nonzero). This separate cell diagnostic is
+informational only and does not change plan summary QA status or warning
+thresholds. Default warning limits are 1% absolute volume error and 0.10 ft /
+0.03 m WSEL error. For freshly computed local staged results under OS-balanced
+(`disable_omp`) or disjoint-pinned overrides of Intel `KMP_AFFINITY`, only the
+exact message `OMP: Warning #182: OMP_PLACES: ignored because KMP_AFFINITY has been defined`
+is treated as informational in QA while remaining preserved in the raw compute
+log; **HEC-RAS Default** affinity, remote runs, and standalone or unproven
+existing HDFs continue to use normal QA. A warning needs review; missing metrics
+are shown as unavailable. Failure diagnostics may include a retained worker under
+`_failed_workers`, preserved alongside `_pending_copyback` recovery artifacts
+during scratch cleanup. Right-click the plan to open that folder.
+
+From **Results**, use **Open in HEC-RAS** to launch the HEC-RAS executable used
+for that batch on the working-copy project, or on the source project when all
+plans were Smart Skipped or run in-place (**Open Output Folder** remains
+available; Smart Skip records may still reference original source HDFs), or
+export a CSV, Markdown QA report or JSON snapshot. To resume, open the same
+project, press **Ctrl+Shift+M**, select its manifest and review the incomplete
+or failed plan selection. Retries default to a fresh working copy. Desktop
+preferences remember resource choices and unit-specific thresholds. Copy-back
+consent, remote profiles and external imports are never restored.
+
+See [Batch tools](experiments.md) for queues, benchmarks and reproducible
+parameter sweeps, and [Remote execution](remote.md) for profile examples,
+requirements, artifact retrieval and backend-specific cancellation limits.

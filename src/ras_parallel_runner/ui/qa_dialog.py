@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
+from html import escape
 from pathlib import Path
+from threading import Event
 
-from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QFontMetrics, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -17,11 +20,21 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from ras_parallel_runner.engine.qa_details import (
+    _CELL_MAX_WSEL_ERROR_KEY,
+    _CELL_MAX_WSEL_ERROR_LOCATION_KEY,
+    QaDetails,
+    load_qa_details,
+)
 from ras_parallel_runner.models import PlanJob, PlanState
+from ras_parallel_runner.models.plan import metric_needs_review
 from ras_parallel_runner.ui.design import TOKENS, make_font
 from ras_parallel_runner.ui.formatting import (
     existing_status_label,
@@ -35,6 +48,47 @@ from ras_parallel_runner.ui.formatting import (
     wsel_unit_label,
 )
 from ras_parallel_runner.ui.icons import icon, pixmap
+
+_LOG_PAGE_CHARS = 48_000
+
+
+class _DetailsSignals(QObject):
+    finished = Signal(object, object, str)
+
+
+class _DetailsTask(QRunnable):
+    """A pool job owns its cancellation flag and communicates only via a queued signal."""
+
+    def __init__(
+        self,
+        hdf_path: Path | None,
+        retained_worker_dir: Path | None,
+        plan_number: str,
+        project_stem: str | None,
+    ) -> None:
+        super().__init__()
+        self.hdf_path = hdf_path
+        self.retained_worker_dir = retained_worker_dir
+        self.plan_number = plan_number
+        self.project_stem = project_stem
+        self.signals = _DetailsSignals()
+        self.cancel = Event()
+
+    def run(self) -> None:
+        details, error = None, ""
+        try:
+            details = load_qa_details(
+                self.hdf_path,
+                retained_worker_dir=self.retained_worker_dir,
+                plan_number=self.plan_number,
+                project_stem=self.project_stem,
+                cancel=self.cancel,
+            )
+        except CancelledError:
+            pass
+        except Exception as exc:
+            error = f"Could not load plan details: {exc}"
+        self.signals.finished.emit(self.cancel, details, error)
 
 
 class _MiddleElidingLabel(QLabel):
@@ -103,29 +157,31 @@ def _human_summary_text(
     desc = job.descriptor
     qa = job.qa
     explicit = (qa.summary_message or job.status_message or "").strip()
+    if explicit:
+        return explicit
 
     if job.state is PlanState.COMPLETED_WITH_WARNINGS:
         reasons: list[str] = []
-        if qa.volume_error_pct is not None and abs(qa.volume_error_pct) > max_vol_warn:
+        if metric_needs_review(qa.volume_error_pct, max_vol_warn):
             vol_str = format_volume_error(qa.volume_error_pct)
-            reasons.append(f"volume error {vol_str} exceeded {max_vol_warn:.2f}%")
-        if qa.max_wsel_error is not None and qa.max_wsel_error > max_wsel_warn:
-            unit = wsel_unit_label(is_metric)
             reasons.append(
-                f"max WSEL error {format_wsel(qa.max_wsel_error, is_metric)} "
-                f"exceeded {max_wsel_warn:.3g} {unit}"
+                "non-finite volume error" if vol_str == "--"
+                else f"volume error {vol_str} exceeded {max_vol_warn:.2f}%"
+            )
+        if metric_needs_review(qa.max_wsel_error, max_wsel_warn):
+            unit = wsel_unit_label(is_metric)
+            wsel_str = format_wsel(qa.max_wsel_error, is_metric)
+            reasons.append(
+                "non-finite max WSEL error" if wsel_str == "--"
+                else f"max WSEL error {wsel_str} exceeded {max_wsel_warn:.6g} {unit}"
             )
         if qa.warning_count > 0:
             warning_word = "warning" if qa.warning_count == 1 else "warnings"
             reasons.append(f"{qa.warning_count} compute {warning_word}")
-        if explicit:
-            return explicit
         if reasons:
             return "Finished with warnings: " + "; ".join(reasons) + "."
         return "Completed with hydraulic warnings. Review QA metrics and compute messages below."
 
-    if explicit:
-        return explicit
     if job.state is PlanState.FAILED:
         return "Plan did not verify 'Complete Process'. Review the compute messages below."
     if job.state is PlanState.COMPLETED:
@@ -137,7 +193,7 @@ def _human_summary_text(
 
 def _find_diagnostic_hdf(job: PlanJob) -> Path | None:
     """Locate an incomplete/diagnostic HDF from a failed run without falling back to source HDF."""
-    if job.qa.output_hdf is not None:
+    if job.qa.output_hdf is not None and job.qa.output_hdf.is_file():
         return job.qa.output_hdf
     retained = job.qa.retained_worker_dir
     if retained is None:
@@ -145,19 +201,19 @@ def _find_diagnostic_hdf(job: PlanJob) -> Path | None:
     desc = job.descriptor
     candidates: list[Path] = []
     if desc.plan_file is not None:
-        candidates.append(retained / f"{desc.plan_file.stem}.p{desc.plan_number}.hdf")
+        candidates.append(retained / f"{desc.plan_file.name}.hdf")
     if desc.hdf_file is not None:
         candidates.append(retained / desc.hdf_file.name)
     for candidate in candidates:
         try:
-            if candidate.is_file():
+            if candidate.is_file() and not candidate.is_symlink():
                 return candidate
         except OSError:
             continue
     try:
         if retained.is_dir():
             for match in sorted(retained.glob(f"*.p{desc.plan_number}.hdf")):
-                if match.is_file():
+                if match.is_file() and not match.is_symlink():
                     return match
     except OSError:
         return None
@@ -206,6 +262,11 @@ class PlanQaDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._job = job
+        self._qa = job.qa
+        self._is_metric = is_metric
+        self._details_cancel: Event | None = None
+        self._full_log = ""
+        self._log_page = 0
         desc = job.descriptor
         qa = job.qa
         t = TOKENS
@@ -330,6 +391,14 @@ class PlanQaDialog(QDialog):
         callout_layout.addWidget(summary_scroll, 1)
         layout.addWidget(callout)
 
+        self.tabs = QTabWidget(self)
+        summary_tab = QWidget(self.tabs)
+        summary_layout = QVBoxLayout(summary_tab)
+        summary_layout.setContentsMargins(0, 8, 0, 0)
+        summary_layout.setSpacing(10)
+        self.tabs.addTab(summary_tab, "Summary")
+        layout.addWidget(self.tabs, 1)
+
         # Organized Hydraulic QA & Runtime metrics card
         metrics_card = QFrame(self)
         metrics_card.setObjectName("surface")
@@ -342,8 +411,8 @@ class PlanQaDialog(QDialog):
         qa_grid.setHorizontalSpacing(14)
         qa_grid.setVerticalSpacing(4)
 
-        vol_warn = qa.volume_error_pct is not None and abs(qa.volume_error_pct) > max_vol_warn
-        wsel_warn = qa.max_wsel_error is not None and qa.max_wsel_error > max_wsel_warn
+        vol_warn = metric_needs_review(qa.volume_error_pct, max_vol_warn)
+        wsel_warn = metric_needs_review(qa.max_wsel_error, max_wsel_warn)
         unit = wsel_unit_label(is_metric)
 
         verified_val = "Verified" if qa.completion_verified else "Not verified"
@@ -374,7 +443,7 @@ class PlanQaDialog(QDialog):
             (
                 "MAX WSEL ERROR",
                 format_wsel(qa.max_wsel_error, is_metric),
-                f"Limit ≤ {max_wsel_warn:.3g} {unit}",
+                f"Limit ≤ {max_wsel_warn:.6g} {unit}",
                 t.notice_fg if wsel_warn else t.ink,
             ),
             (
@@ -385,7 +454,21 @@ class PlanQaDialog(QDialog):
             ),
         ]
         for col, (label, value, hint, color) in enumerate(qa_items):
-            qa_grid.addWidget(self._build_metric_cell(label, value, hint, color), 0, col)
+            cell = self._build_metric_cell(label, value, hint, color)
+            if label == "MAX WSEL ERROR":
+                self._wsel_metric_cell = cell
+                self.cell_max_wsel_label = QLabel("", cell)
+                self.cell_max_wsel_label.setObjectName("cellMaxWsel")
+                self.cell_max_wsel_label.setTextFormat(Qt.TextFormat.PlainText)
+                self.cell_max_wsel_label.setWordWrap(True)
+                self.cell_max_wsel_label.setStyleSheet(
+                    f"color: {t.ink_secondary}; font-size: 11px; font-weight: 600;"
+                )
+                self.cell_max_wsel_label.setVisible(False)
+                cell_layout = cell.layout()
+                if cell_layout is not None:
+                    cell_layout.addWidget(self.cell_max_wsel_label)
+            qa_grid.addWidget(cell, 0, col, Qt.AlignmentFlag.AlignTop)
             qa_grid.setColumnStretch(col, 1)
         metrics_vbox.addLayout(qa_grid)
 
@@ -415,7 +498,7 @@ class PlanQaDialog(QDialog):
         timing_row.addStretch(1)
         metrics_vbox.addLayout(timing_row)
 
-        layout.addWidget(metrics_card)
+        summary_layout.addWidget(metrics_card)
 
         # Diagnostic files & workspaces card
         files_card = QFrame(self)
@@ -429,6 +512,7 @@ class PlanQaDialog(QDialog):
         files_layout.addWidget(files_title)
 
         hdf_role, hdf_path = _resolve_hdf_display(job)
+        self._hdf_path = hdf_path
         files_layout.addWidget(
             self._build_path_row(hdf_role, hdf_path, "Open Folder", is_file_hint=True)
         )
@@ -440,7 +524,7 @@ class PlanQaDialog(QDialog):
                 is_file_hint=False,
             )
         )
-        layout.addWidget(files_card)
+        summary_layout.addWidget(files_card)
 
         # Compute messages tail
         msg_header = QHBoxLayout()
@@ -469,7 +553,7 @@ class PlanQaDialog(QDialog):
             self.copy_msgs_btn.setIconSize(QSize(15, 15))
         self.copy_msgs_btn.clicked.connect(self._copy_messages)
         msg_header.addWidget(self.copy_msgs_btn)
-        layout.addLayout(msg_header)
+        summary_layout.addLayout(msg_header)
 
         self.messages_edit = QPlainTextEdit(self)
         self.messages_edit.setObjectName("qaMessages")
@@ -493,7 +577,8 @@ class PlanQaDialog(QDialog):
             self.messages_edit.setPlainText("\n".join(qa.compute_messages_tail))
         else:
             self.messages_edit.setPlainText("(No compute messages recorded for this plan yet.)")
-        layout.addWidget(self.messages_edit, 1)
+        summary_layout.addWidget(self.messages_edit, 1)
+        self._build_details_tab()
 
         # Footer action row
         footer = QHBoxLayout()
@@ -506,6 +591,222 @@ class PlanQaDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         footer.addWidget(close_btn)
         layout.addLayout(footer)
+
+    def _build_details_tab(self) -> None:
+        page = QWidget(self.tabs)
+        self.tabs.addTab(page, "Full Details")
+        layout = QVBoxLayout(page)
+        row = QHBoxLayout()
+        self.load_details_btn = QPushButton("Load Details", page)
+        self.load_details_btn.clicked.connect(self._load_details)
+        self.load_details_btn.setAutoDefault(False)
+        self.cancel_details_btn = QPushButton("Cancel Load", page)
+        self.cancel_details_btn.clicked.connect(self._cancel_details)
+        self.cancel_details_btn.setAutoDefault(False)
+        self.cancel_details_btn.setEnabled(False)
+        row.addWidget(self.load_details_btn)
+        row.addWidget(self.cancel_details_btn)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        qa = self._job.qa
+        self._retained_log_dir = (
+            qa.retained_worker_dir if self._job.state is PlanState.FAILED else None
+        )
+        available = self._hdf_path is not None or self._retained_log_dir is not None
+        self.load_details_btn.setEnabled(available)
+        self.details_status = QLabel(
+            "Load the full log and hydraulic details from disk."
+            if available else "No HDF or retained failed worker is available for this plan.",
+            page,
+        )
+        self.details_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.details_status.setWordWrap(True)
+        self.details_status.setMaximumHeight(72)
+        layout.addWidget(self.details_status)
+
+        detail_views = QTabWidget(page)
+        layout.addWidget(detail_views, 1)
+        log_page = QWidget(detail_views)
+        detail_views.addTab(log_page, "Compute Log")
+        log_layout = QVBoxLayout(log_page)
+        self.log_source = _MiddleElidingLabel("No full log loaded.", log_page)
+        log_layout.addWidget(self.log_source)
+        self.full_messages_edit = QPlainTextEdit(log_page)
+        self.full_messages_edit.setReadOnly(True)
+        self.full_messages_edit.setFont(make_font(pixel_size=12, monospace=True))
+        self.full_messages_edit.setAccessibleName("Full plan compute log")
+        log_layout.addWidget(self.full_messages_edit, 1)
+        log_controls = QHBoxLayout()
+        self.prev_log_btn = QPushButton("Previous Page", log_page)
+        self.prev_log_btn.clicked.connect(lambda: self._show_log_page(self._log_page - 1))
+        self.next_log_btn = QPushButton("Next Page", log_page)
+        self.next_log_btn.clicked.connect(lambda: self._show_log_page(self._log_page + 1))
+        self.log_page_label = QLabel(log_page)
+        self.copy_full_log_btn = QPushButton("Copy Full Log", log_page)
+        self.copy_full_log_btn.clicked.connect(self._copy_full_log)
+        for widget in (
+            self.prev_log_btn, self.next_log_btn, self.log_page_label, self.copy_full_log_btn
+        ):
+            log_controls.addWidget(widget)
+        log_controls.addStretch(1)
+        log_layout.addLayout(log_controls)
+        self._show_log_page(0)
+
+        self.volume_table = self._new_details_table(detail_views, "Volume Accounting")
+        self._fill_details_table(self.volume_table, (("Volume accounting", "Not loaded"),))
+        self.runtime_table = self._new_details_table(detail_views, "Runtime & Diagnostics")
+        self._show_runtime()
+
+    @staticmethod
+    def _new_details_table(tabs: QTabWidget, title: str) -> QTableWidget:
+        table = QTableWidget(0, 2, tabs)
+        table.setHorizontalHeaderLabels(("Metric", "Value"))
+        table.setColumnWidth(0, 245)
+        table.horizontalHeader().setStretchLastSection(True)
+        table.verticalHeader().hide()
+        table.setWordWrap(False)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setAccessibleName(title)
+        tabs.addTab(table, title.replace("&", "&&"))
+        return table
+
+    @staticmethod
+    def _fill_details_table(table: QTableWidget, rows: tuple[tuple[str, str], ...]) -> None:
+        table.setRowCount(len(rows))
+        for row, (label, value) in enumerate(rows):
+            table.setItem(row, 0, QTableWidgetItem(label))
+            item = QTableWidgetItem(value)
+            item.setToolTip(value)
+            table.setItem(row, 1, item)
+
+    def _show_runtime(self, details: QaDetails | None = None) -> None:
+        qa = self._qa
+        stages = (
+            qa.solver_seconds,
+            qa.geompre_seconds,
+            qa.unsteady_seconds,
+            qa.postprocess_seconds,
+        )
+        if details is not None:
+            stages = tuple(
+                loaded if loaded is not None else stored
+                for loaded, stored in zip(details.runtime, stages, strict=True)
+            )
+        timing = (
+            qa.wall_seconds if qa.wall_seconds > 0 else None,
+            *stages,
+            self._job.descriptor.prior_runtime_seconds,
+        )
+        labels = (
+            "Wall", "Solver", "Geometry preprocessor", "Unsteady flow",
+            "Post-processing", "Prior runtime",
+        )
+        rows = tuple(
+            (label, f"{seconds:,.6g} s" if seconds is not None else "Unavailable")
+            for label, seconds in zip(labels, timing, strict=True)
+        )
+        if qa.max_iterations is not None:
+            rows += (("Maximum iterations (run summary)", str(qa.max_iterations)),)
+        if details is not None:
+            rows += details.diagnostics
+        self._fill_details_table(self.runtime_table, rows)
+
+    @Slot()
+    def _load_details(self) -> None:
+        desc = self._job.descriptor
+        project_stem = desc.plan_file.stem if desc.plan_file else None
+        if project_stem is None and desc.hdf_file is not None:
+            project_stem = Path(desc.hdf_file.stem).stem
+        task = _DetailsTask(self._hdf_path, self._retained_log_dir, desc.plan_number, project_stem)
+        self._details_cancel = task.cancel
+        self.destroyed.connect(task.cancel.set)
+        task.signals.finished.connect(self._details_loaded, Qt.ConnectionType.QueuedConnection)
+        self._set_details_status("Loading plan details…")
+        self.load_details_btn.setEnabled(False)
+        self.cancel_details_btn.setEnabled(True)
+        QThreadPool.globalInstance().start(task)
+
+    @Slot()
+    def _cancel_details(self) -> None:
+        if self._details_cancel is not None:
+            self._details_cancel.set()
+            self._set_details_status("Cancelling details load…")
+            self.cancel_details_btn.setEnabled(False)
+
+    def done(self, result: int) -> None:
+        self._cancel_details()
+        super().done(result)
+
+    @Slot(object, object, str)
+    def _details_loaded(self, cancel: Event, details: QaDetails | None, error: str) -> None:
+        if cancel is not self._details_cancel:
+            return
+        self.destroyed.disconnect(cancel.set)
+        self._details_cancel = None
+        self.load_details_btn.setEnabled(True)
+        self.cancel_details_btn.setEnabled(False)
+        if cancel.is_set():
+            self._set_details_status("Details load cancelled.")
+            return
+        if details is None:
+            self._set_details_status(error or "No plan details could be loaded.")
+            return
+
+        self.load_details_btn.setText("Reload Details")
+        self._set_details_status("\n".join(details.notes) or "Plan details loaded.")
+        self._full_log = details.messages if details.log_path is not None else ""
+        self.log_source.setText(
+            f"Log source: {details.log_path}" if details.log_path else "No compute log available."
+        )
+        self._show_log_page(0)
+        self._fill_details_table(
+            self.volume_table, details.volume or (("Volume accounting", "Unavailable"),)
+        )
+        self._show_runtime(details)
+        self._update_cell_max_wsel(details)
+
+    def _update_cell_max_wsel(self, details: QaDetails) -> None:
+        diag = dict(details.diagnostics)
+        value = diag.get(_CELL_MAX_WSEL_ERROR_KEY)
+        if not value:
+            self.cell_max_wsel_label.clear()
+            self.cell_max_wsel_label.setToolTip("")
+            self.cell_max_wsel_label.setVisible(False)
+            self._wsel_metric_cell.setToolTip("")
+            return
+        display_value = value if " " in value else f"{value} {wsel_unit_label(self._is_metric)}"
+        location = diag.get(_CELL_MAX_WSEL_ERROR_LOCATION_KEY)
+        tooltip_lines = [f"2D cell max WSEL error: {display_value}"]
+        if location:
+            tooltip_lines.append(f"Location: {location}")
+        tooltip = "\n".join(tooltip_lines)
+        self.cell_max_wsel_label.setText(f"2D cell max: {display_value}")
+        self.cell_max_wsel_label.setToolTip(tooltip)
+        self.cell_max_wsel_label.setVisible(True)
+        self._wsel_metric_cell.setToolTip(tooltip)
+
+    def _set_details_status(self, text: str) -> None:
+        self.details_status.setText(text)
+        tooltip = escape(text).replace("\n", "<br>")
+        self.details_status.setToolTip(f"<p>{tooltip}</p>")
+
+    def _show_log_page(self, page: int) -> None:
+        pages = max(1, (len(self._full_log) + _LOG_PAGE_CHARS - 1) // _LOG_PAGE_CHARS)
+        if not 0 <= page < pages:
+            return
+        self._log_page = page
+        start = page * _LOG_PAGE_CHARS
+        self.full_messages_edit.setPlainText(self._full_log[start : start + _LOG_PAGE_CHARS])
+        self.log_page_label.setText(f"Page {page + 1} of {pages}" if self._full_log else "")
+        self.prev_log_btn.setEnabled(page > 0)
+        self.next_log_btn.setEnabled(page + 1 < pages)
+        self.copy_full_log_btn.setEnabled(bool(self._full_log))
+
+    def _copy_full_log(self) -> None:
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(self._full_log)
 
     def _build_metric_cell(
         self,

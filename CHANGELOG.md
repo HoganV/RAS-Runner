@@ -2,6 +2,23 @@
 
 Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / Semantic Versioning).
 
+## [1.0.0rc1] - Unreleased
+
+See the [user guide](docs/user-guide.md) for detailed workflows and options.
+
+- Added saved-version HEC-RAS auto-selection from project/plan `Program Version=` records, falling back to the preferred or newest stable installation with manual header override.
+- Added persisted **Recent projects** (paths only, shared between Welcome and the project picker, with **Clear list**) and **Open in HEC-RAS** on **Results** for local projects.
+- Added live worker progress from authentic computed `.bco` steps and PID-scoped read-only native solver telemetry, alongside finished-plan batch progress and approximate ETA.
+- Added shared geometry preprocessing for compatible unsteady plans (legacy `.g##.hdf` + `.c##` and HEC-RAS 7.0 embedded cross-section tables + `.x##`), reusable worker slots, and disjoint physical-core pinning.
+- Geometry preprocessing feedback: the batch bar, worker bars and active plan rows animate when no reliable stage percentage is available. Plans waiting on shared geometry take no worker slots and do not advance the finished-plan count.
+- Added confirmed in-place result publication with `_pending_copyback` recovery copies, private input snapshots, protected DSS routing, and opt-in external input imports.
+- Added FIFO drag ordering, live promotion and cancellation, worker reduction, per-unit preferences, full QA diagnostics, and JSON snapshot export.
+- Added multi-project queues, core benchmarks, seeded parameter sweeps, and optional Docker, Slurm, and PsExec profiles.
+- Updated QA to display extra decimal places for plan-level WSEL error, a separately labeled 2D cell max WSEL error in **Full Details**, and informational-only handling of exact Intel OpenMP `#182` for freshly computed local affinity overrides while keeping raw logs intact.
+- Hardened local staging and cleanup with NTFS identity checks, static `Terrain` junctions (copy fallback), one working-copy terrain per run or trial, bounded file-lock retries, and retained failure/recovery directories.
+- Replaced the welcome illustration with the USACE Baxter River example geometry, added local core and RAM counts beside the project picker, and improved input freshness, cancellation races, reload handling, and process-tree supervision.
+- Added optional guarded Windows acceptance scenarios.
+
 ## [0.1.0] - 2026-12-15
 
 Initial standalone Windows x64 portable release of RAS Parallel Runner.
@@ -14,6 +31,3 @@ Initial standalone Windows x64 portable release of RAS Parallel Runner.
 - **Live monitoring & stop controls:** Follow per-worker progress with an optional log view, graceful stop-after-current (drain), and immediate cancel with process-tree cleanup.
 - **Results, HDF QA verification & export:** Verify confirmed `.p##.hdf` `Complete Process` status and hydraulic QA metrics, double-click rows for detailed QA/compute messages, open the output folder (`run_manifest.json`), export **CSV** and **Markdown** reports, and retry failed/incomplete plans.
 - **Portable Windows packaging:** One-folder `RasParallelRunner.exe` bundle distributed as `RAS-Parallel-Runner-v0.1.0-win64.zip` with a matching `.sha256` checksum.
-
-### Deferred to Future Roadmap
-In-place source writes, shared geometry preprocessing deduplication, explicit CPU core pinning, and remote/distributed execution are not included in `0.1.0` (see [`ras-runner-plan.md`](ras-runner-plan.md)).

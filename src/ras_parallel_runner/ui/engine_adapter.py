@@ -47,6 +47,9 @@ class SchedulerLike(Protocol):
     def run(self) -> None: ...
     def stop_after_current(self) -> None: ...
     def cancel_all(self) -> None: ...
+    def cancel_plan(self, plan_number: str) -> bool: ...
+    def move_to_top(self, plan_number: str) -> bool: ...
+    def lower_worker_limit(self, limit: int) -> bool: ...
 
 
 class EngineServices:
@@ -95,6 +98,11 @@ class EngineServices:
         from ras_parallel_runner.engine import manifest
 
         manifest.export_csv(manifest_path, output_path)
+
+    def export_json(self, manifest_path: Path, output_path: Path) -> None:
+        from ras_parallel_runner.engine import manifest
+
+        manifest.export_json(manifest_path, output_path)
 
     def export_markdown(self, manifest_path: Path, output_path: Path) -> None:
         from ras_parallel_runner.engine import manifest

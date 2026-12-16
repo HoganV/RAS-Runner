@@ -73,6 +73,16 @@ class BatchConfig:
     max_vol_error_pct_warn: float = 1.0
     max_wsel_error_warn: float = 0.1
     compute_sha256: bool = False
+    # Per-run consent and execution choices. Never restore write consent from preferences.
+    in_place_confirmed: bool = False
+    import_external_inputs: bool = False
+    remote_profile: Path | None = None
+    remote_backend: str | None = None
+    remote_profile_digest: str | None = None
+    affinity_masks: tuple[tuple[int, ...], ...] = ()
+    ram_per_worker_gb: float = 3.0
+    # Experiments execute a disposable snapshot; retain the baseline for provenance.
+    experiment_source_prj: Path | None = None
 
     def __post_init__(self) -> None:
         if self.max_workers < 1:
@@ -86,4 +96,4 @@ class BatchConfig:
 
     @property
     def disable_omp_affinity(self) -> bool:
-        return self.affinity_mode == AffinityMode.DISABLE_OMP
+        return self.affinity_mode in {AffinityMode.DISABLE_OMP, AffinityMode.DISJOINT_PINNED}

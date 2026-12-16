@@ -15,6 +15,7 @@ Models, proxy filters, and host signals are never modified or replaced.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from time import monotonic
 from typing import Final
 
 from PySide6.QtCore import (
@@ -27,6 +28,7 @@ from PySide6.QtCore import (
     QRectF,
     QSize,
     Qt,
+    QTimer,
 )
 from PySide6.QtGui import (
     QBrush,
@@ -38,6 +40,7 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QRegion,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -676,6 +679,22 @@ class _PlanCellDelegate(QStyledItemDelegate):
             font, color = self._font_title_muted, _MUTED
         else:
             font, color = self._font_title_primary, _INK
+        if (
+            self._stage == "plans" and job is not None and not job.descriptor.is_steady
+            and option.rect.width() > 208
+        ):
+            cores = job.descriptor.configured_cores
+            label = f"{cores} cores" if cores else "All available"
+            painter.setFont(self._font_body)
+            painter.setPen(QColor(_MUTED if cores else _WARN_FG))
+            label_width = QFontMetrics(self._font_body).horizontalAdvance(label) + _CELL_PAD_X
+            painter.drawText(
+                option.rect.adjusted(0, 0, -_CELL_PAD_X, 0),
+                int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                label,
+            )
+            option = QStyleOptionViewItem(option)
+            option.rect = option.rect.adjusted(0, 0, -label_width, 0)
         self._paint_simple_text(painter, option, text, font, color)
 
     def _paint_code_tag(
@@ -888,11 +907,67 @@ class _PlanCellDelegate(QStyledItemDelegate):
 class _ProgressDelegate(QStyledItemDelegate):
     """Paints a refined thin progress track with percentage, ETA, and indeterminate stages."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+    def __init__(self, table: QTableView) -> None:
+        super().__init__(table)
+        self._table = table
+        self._viewport = table.viewport()
+        self._monitoring = False
+        self._animation_timer = QTimer(self)
+        self._animation_timer.setInterval(45)
+        self._animation_timer.timeout.connect(self._update_animation)
+        self._viewport.installEventFilter(self)
         self._font_primary = _make_font(13, QFont.Weight.DemiBold)
         self._font_medium = _make_font(13, QFont.Weight.Medium)
         self._font_secondary = _make_font(12, QFont.Weight.Normal)
+
+    def set_monitoring(self, enabled: bool) -> None:
+        self._monitoring = enabled
+        if not enabled:
+            self._animation_timer.stop()
+
+    def eventFilter(self, watched, event: QEvent) -> bool:  # noqa: N802
+        if watched is self._viewport:
+            if event.type() == QEvent.Type.Hide:
+                self._animation_timer.stop()
+            return False
+        return super().eventFilter(watched, event)
+
+    def _update_animation(self) -> None:
+        table = self._table
+        viewport = table.viewport()
+        column = PlanTableModel.COL_PROGRESS
+        model = table.model()
+        dirty = QRegion()
+        if (
+            self._monitoring
+            and viewport.isVisible()
+            and viewport.updatesEnabled()
+            and not table.isColumnHidden(column)
+            and model is not None
+        ):
+            bounds = viewport.rect()
+            x = table.columnViewportPosition(column)
+            width = table.columnWidth(column)
+            if x <= bounds.right() and x + width > bounds.left():
+                # Walk only the rows intersecting the viewport, in their current view order.
+                y = bounds.top()
+                while y <= bounds.bottom():
+                    row = table.rowAt(y)
+                    if row < 0:
+                        break
+                    index = model.index(row, column, table.rootIndex())
+                    cell = QRect(x, table.rowViewportPosition(row), width, table.rowHeight(row))
+                    y = cell.bottom() + 1
+                    payload = index.data(PROGRESS_DATA_ROLE)
+                    if isinstance(payload, dict) and payload.get("percent") is None:
+                        state = _coerce_plan_state(payload.get("state"))
+                        if state is not None and is_active_state(state):
+                            dirty += cell.intersected(bounds)
+
+        if dirty.isEmpty():
+            self._animation_timer.stop()
+        else:
+            viewport.update(dirty)
 
     def sizeHint(  # noqa: N802
         self,
@@ -922,8 +997,38 @@ class _ProgressDelegate(QStyledItemDelegate):
         percent: float | None = payload.get("percent")
         stage_text = str(payload.get("stage") or "").strip()
         eta_seconds: float | None = payload.get("eta_seconds")
+        eta_label = (
+            f"ETA {format_duration(eta_seconds)}"
+            if eta_seconds is not None and eta_seconds > 0
+            else ""
+        )
 
-        if state is None:
+        if state is not None and is_active_state(state) and percent is None:
+            label = stage_text or f"{state_display_label(state)}..."
+            if state == PlanState.PREPROCESSING and stage_text in {"", "GeomPre"}:
+                label = "Geometry Preprocessor"
+            self._paint_bar_layout(
+                painter,
+                option.rect,
+                left_text=label,
+                right_text=eta_label,
+                left_color=_TEAL_INK,
+                left_font=self._font_medium,
+                fill_fraction=0.0,
+                fill_color=_TEAL,
+                indeterminate=True,
+            )
+            viewport = self._table.viewport()
+            if (
+                self._monitoring
+                and not self._animation_timer.isActive()
+                and viewport.isVisible()
+                and viewport.updatesEnabled()
+                and option.rect.intersects(viewport.rect())
+            ):
+                # Normal view paints (including scrolls and model changes) restart activity.
+                self._animation_timer.start()
+        elif state is None:
             fallback = str(index.data(Qt.ItemDataRole.DisplayRole) or "--")
             self._paint_centered_label(painter, option.rect, fallback, _MUTED)
         elif state == PlanState.PENDING:
@@ -945,8 +1050,6 @@ class _ProgressDelegate(QStyledItemDelegate):
                 left_font=self._font_medium,
                 fill_fraction=1.0,
                 fill_color=bar_color,
-                indeterminate=False,
-                row_index=index.row(),
             )
         elif state in {PlanState.FAILED, PlanState.CANCELLED}:
             is_failed = state == PlanState.FAILED
@@ -963,54 +1066,32 @@ class _ProgressDelegate(QStyledItemDelegate):
                     left_font=self._font_medium,
                     fill_fraction=clamped / 100.0,
                     fill_color=bar_color,
-                    indeterminate=False,
-                    row_index=index.row(),
                 )
             else:
                 self._paint_centered_label(
                     painter, option.rect, state_display_label(state), fg
                 )
-        elif is_active_state(state):
-            eta_label = (
-                f"ETA {format_duration(eta_seconds)}"
-                if eta_seconds is not None and eta_seconds > 0
+        elif is_active_state(state) and percent is not None:
+            clamped = max(0.0, min(100.0, float(percent)))
+            is_geometry = (
+                state == PlanState.PREPROCESSING or stage_text.casefold() == "geometry preprocessor"
+            )
+            state_name = state_display_label(state).lower()
+            extra_stage = (
+                stage_text
+                if stage_text and stage_text.lower() not in {state_name, "running"}
                 else ""
             )
-            if percent is None:
-                label = stage_text or f"{state_display_label(state)}..."
-                self._paint_bar_layout(
-                    painter,
-                    option.rect,
-                    left_text=label,
-                    right_text=eta_label,
-                    left_color=_TEAL_INK,
-                    left_font=self._font_medium,
-                    fill_fraction=0.0,
-                    fill_color=_TEAL,
-                    indeterminate=True,
-                    row_index=index.row(),
-                )
-            else:
-                clamped = max(0.0, min(100.0, float(percent)))
-                state_name = state_display_label(state).lower()
-                extra_stage = (
-                    stage_text
-                    if stage_text and stage_text.lower() not in {state_name, "running"}
-                    else ""
-                )
-                right_label = eta_label or extra_stage
-                self._paint_bar_layout(
-                    painter,
-                    option.rect,
-                    left_text=f"{int(round(clamped))}%",
-                    right_text=right_label,
-                    left_color=_INK,
-                    left_font=self._font_primary,
-                    fill_fraction=clamped / 100.0,
-                    fill_color=_TEAL,
-                    indeterminate=False,
-                    row_index=index.row(),
-                )
+            self._paint_bar_layout(
+                painter,
+                option.rect,
+                left_text=f"{'Geometry ' if is_geometry else ''}{int(round(clamped))}%",
+                right_text=eta_label if is_geometry else eta_label or extra_stage,
+                left_color=_INK,
+                left_font=self._font_primary,
+                fill_fraction=clamped / 100.0,
+                fill_color=_TEAL,
+            )
         else:
             fallback = str(index.data(Qt.ItemDataRole.DisplayRole) or "--")
             self._paint_centered_label(painter, option.rect, fallback, _MUTED)
@@ -1040,8 +1121,7 @@ class _ProgressDelegate(QStyledItemDelegate):
         left_font: QFont,
         fill_fraction: float,
         fill_color: str,
-        indeterminate: bool,
-        row_index: int,
+        indeterminate: bool = False,
     ) -> None:
         inner_left = rect.left() + _CELL_PAD_X
         inner_w = max(16, rect.width() - 2 * _CELL_PAD_X)
@@ -1094,9 +1174,9 @@ class _ProgressDelegate(QStyledItemDelegate):
         painter.drawRoundedRect(track, 2.0, 2.0)
 
         if indeterminate:
-            seg_w = max(24.0, inner_w * 0.34)
-            offsets = (0.16, 0.34, 0.50)
-            seg_x = float(inner_left) + (inner_w - seg_w) * offsets[row_index % len(offsets)]
+            seg_w = min(inner_w, max(24.0, inner_w * 0.34))
+            phase = monotonic() % 2.4 / 1.2
+            seg_x = float(inner_left) + (inner_w - seg_w) * (1.0 - abs(phase - 1.0))
             seg = QRectF(seg_x, track_y, seg_w, track_h)
             grad = QLinearGradient(seg.left(), track_y, seg.right(), track_y)
             grad.setColorAt(0.0, QColor(_TEAL_SOFT))
@@ -1197,7 +1277,9 @@ def configure_plan_table(table: QTableView, stage: str) -> None:
 
     progress_delegate = table.itemDelegateForColumn(PlanTableModel.COL_PROGRESS)
     if not isinstance(progress_delegate, _ProgressDelegate):
-        table.setItemDelegateForColumn(PlanTableModel.COL_PROGRESS, _ProgressDelegate(table))
+        progress_delegate = _ProgressDelegate(table)
+        table.setItemDelegateForColumn(PlanTableModel.COL_PROGRESS, progress_delegate)
+    progress_delegate.set_monitoring(normalized == "monitor")
 
     # Apply stage column subset, resize modes, and widths.
     model = table.model()

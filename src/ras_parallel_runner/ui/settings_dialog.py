@@ -136,8 +136,8 @@ class AdvancedSettingsDialog(QDialog):
         wsel_lbl = QLabel(f"Max &WSEL error ({unit})", qa_card)
         wsel_lbl.setObjectName("fieldLabel")
         self.wsel_spin = QDoubleSpinBox(qa_card)
-        self.wsel_spin.setRange(0.001, 50.0)
-        self.wsel_spin.setDecimals(3 if is_metric else 2)
+        self.wsel_spin.setDecimals(4)
+        self.wsel_spin.setRange(0.001 if is_metric else 0.0, 50.0)
         self.wsel_spin.setSingleStep(0.005 if is_metric else 0.01)
         self.wsel_spin.setSuffix(f" {unit}")
         self.wsel_spin.setValue(settings.max_wsel_error_warn)
@@ -197,12 +197,16 @@ class AdvancedSettingsDialog(QDialog):
         affinity_lbl.setObjectName("fieldLabel")
         self.affinity_combo = QComboBox(exec_card)
         self.affinity_combo.addItem(
-            "Disable OMP Affinity (Recommended — OS-balanced)",
+            "OS-balanced (recommended)",
             AffinityMode.DISABLE_OMP,
         )
         self.affinity_combo.addItem(
             "HEC-RAS Default Affinity",
             AffinityMode.HECRAS_DEFAULT,
+        )
+        self.affinity_combo.addItem(
+            "Disjoint physical cores (prefer P-cores)",
+            AffinityMode.DISJOINT_PINNED,
         )
         self.affinity_combo.setAccessibleName("CPU affinity mode")
         self.affinity_combo.setSizePolicy(

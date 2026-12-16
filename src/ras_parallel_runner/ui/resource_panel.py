@@ -25,12 +25,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ras_parallel_runner.models import PlanDescriptor, QueueOrder, default_scratch_root
+from ras_parallel_runner.models import (
+    ExistingResultStatus,
+    OutputMode,
+    PlanDescriptor,
+    QueueOrder,
+    default_scratch_root,
+)
 from ras_parallel_runner.ui.design import TOKENS, build_palette, make_font
 from ras_parallel_runner.ui.engine_adapter import HardwareInfoLike
 from ras_parallel_runner.ui.formatting import (
     default_wsel_threshold,
     disk_free_gb,
+    format_duration,
     suggest_sibling_dest,
     wsel_unit_label,
 )
@@ -406,7 +413,15 @@ class ResourcePanel(QFrame):
 
         dest_lbl = QLabel("&Output folder", left_card)
         dest_lbl.setObjectName("sectionTitle")
-        dest_section.addWidget(dest_lbl)
+        dest_header = QHBoxLayout()
+        dest_header.addWidget(dest_lbl)
+        dest_header.addStretch(1)
+        self.output_mode_combo = QComboBox(left_card)
+        self.output_mode_combo.setAccessibleName("Result publication mode")
+        self.output_mode_combo.addItem("Working copy (recommended)", OutputMode.WORKING_COPY)
+        self.output_mode_combo.addItem("In-place copy-back", OutputMode.IN_PLACE)
+        dest_header.addWidget(self.output_mode_combo)
+        dest_section.addLayout(dest_header)
 
         dest_row = QHBoxLayout()
         dest_row.setSpacing(8)
@@ -440,10 +455,10 @@ class ResourcePanel(QFrame):
 
         dest_meta = QHBoxLayout()
         dest_meta.setSpacing(8)
-        dest_safe_note = QLabel("Your original project stays untouched.", left_card)
-        dest_safe_note.setObjectName("small")
-        dest_meta.addWidget(dest_safe_note)
-        dest_meta.addStretch(1)
+        self.dest_safe_note = QLabel("Your original project stays untouched.", left_card)
+        self.dest_safe_note.setObjectName("small")
+        self.dest_safe_note.setWordWrap(True)
+        dest_meta.addWidget(self.dest_safe_note, 1)
 
         self.dest_free_label = QLabel("Free: --", left_card)
         self.dest_free_label.setObjectName("small")
@@ -572,13 +587,39 @@ class ResourcePanel(QFrame):
             "Clear cached preprocessor files", self._more_options_box
         )
         self.clear_geompre_check.setChecked(False)
+        self.dedup_check = QCheckBox("Reuse shared geometry", self._more_options_box)
+        self.dedup_check.setChecked(True)
+        self.dedup_check.setToolTip(
+            "Preprocess shared geometry once when needed, then seed its verified files "
+            "into each local worker. Turn off for independent preprocessing."
+        )
+        self.external_check = QCheckBox(
+            "Import supported parent-relative inputs into the copy", self._more_options_box
+        )
+        self.external_check.setToolTip(
+            "Copy supported external DSS and geospatial inputs and rewrite references "
+            "inside the staged model. Absolute paths and unsafe targets remain blocked."
+        )
 
         checks_grid.addWidget(self.keep_failed_check, 0, 0)
         checks_grid.addWidget(self.force_geompre_check, 0, 1)
-        checks_grid.addWidget(self.clear_geompre_check, 1, 0, 1, 2)
+        checks_grid.addWidget(self.clear_geompre_check, 1, 0)
+        checks_grid.addWidget(self.dedup_check, 1, 1)
+        checks_grid.addWidget(self.external_check, 2, 0, 1, 2)
         checks_grid.setColumnStretch(0, 1)
         checks_grid.setColumnStretch(1, 1)
         more_layout.addLayout(checks_grid)
+        remote_row = QHBoxLayout()
+        self.remote_edit = QLineEdit(self._more_options_box)
+        self.remote_edit.setPlaceholderText("Local execution (no remote profile)")
+        self.remote_edit.setAccessibleName("Remote HEC-RAS worker profile")
+        self.remote_edit.setClearButtonEnabled(True)
+        remote_row.addWidget(self.remote_edit, 1)
+        self.remote_btn = QPushButton("Remote profile…", self._more_options_box)
+        self.remote_btn.setObjectName("secondary")
+        self.remote_btn.setToolTip("Select a Docker, Slurm or PsExec worker JSON profile.")
+        remote_row.addWidget(self.remote_btn)
+        more_layout.addLayout(remote_row)
 
         self._more_options_box.setVisible(False)
         left_layout.addWidget(self._more_options_box)
@@ -613,6 +654,14 @@ class ResourcePanel(QFrame):
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
         )
         summary_header.addWidget(self._selection_count_label)
+        self.estimate_label = QLabel(right_card)
+        self.estimate_label.setObjectName("small")
+        summary_header.addWidget(self.estimate_label)
+        self.remote_label = _ElidedLabel("", right_card)
+        self.remote_label.setObjectName("fieldLabel")
+        self.remote_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.remote_label.hide()
+        summary_header.addWidget(self.remote_label)
         right_layout.addLayout(summary_header)
 
         # Mini scrollable list of selected plans
@@ -693,11 +742,18 @@ class ResourcePanel(QFrame):
         self.cores_spin.valueChanged.connect(self._on_resource_spin_changed)
         self.ram_spin.valueChanged.connect(self._on_resource_spin_changed)
         self.dest_edit.textChanged.connect(self._on_paths_changed)
+        self.output_mode_combo.currentIndexChanged.connect(self._on_output_changed)
+        self.remote_btn.clicked.connect(self._browse_remote)
+        self.remote_edit.textChanged.connect(self._on_remote_changed)
         self.scratch_edit.textChanged.connect(self._on_paths_changed)
         self.dest_browse_btn.clicked.connect(self._browse_dest)
         self.dest_new_btn.clicked.connect(self.regenerate_sibling_dest)
         self.scratch_browse_btn.clicked.connect(self._browse_scratch)
         self.queue_order_combo.currentIndexChanged.connect(self._emit_settings_changed)
+        self.queue_order_combo.currentIndexChanged.connect(self._refresh_estimate)
+        self.workers_spin.valueChanged.connect(self._refresh_estimate)
+        for checkbox in (self.clear_geompre_check, self.force_geompre_check, self.smart_skip_check):
+            checkbox.toggled.connect(self._refresh_estimate)
         self.advanced_btn.clicked.connect(self.open_advanced_dialog)
 
         self.set_selection([])
@@ -739,7 +795,18 @@ class ResourcePanel(QFrame):
     def advanced_settings(self) -> AdvancedRunSettings:
         return self._advanced
 
+    @property
+    def output_mode(self) -> OutputMode:
+        return OutputMode(self.output_mode_combo.currentData())
+
+    @property
+    def remote_profile(self) -> Path | None:
+        raw = self.remote_edit.text().strip()
+        return Path(raw) if raw else None
+
     def dest_folder(self) -> Path | None:
+        if self.output_mode is OutputMode.IN_PLACE and self._project_prj is not None:
+            return self._project_prj.parent
         raw = self.dest_edit.text().strip()
         return Path(raw) if raw else None
 
@@ -750,6 +817,7 @@ class ResourcePanel(QFrame):
     def set_selection(self, plans: list[PlanDescriptor]) -> None:
         """Update the right-hand summary pane with the currently selected plans."""
         self._selected_plans = list(plans)
+        self._refresh_estimate()
         count = len(self._selected_plans)
         if count == 0:
             self._selection_count_label.setText("No plans selected")
@@ -817,7 +885,10 @@ class ResourcePanel(QFrame):
         self._hardware_info = info
         phys = max(1, int(info.physical_cores))
         logical = max(phys, int(info.logical_cores))
-        self.hw_label.setText(f"{phys} physical · {logical} logical")
+        p_cores = getattr(info, "p_cores", None)
+        e_cores = getattr(info, "e_cores", None)
+        layout = f" ({p_cores}P + {e_cores}E)" if p_cores and e_cores else ""
+        self.hw_label.setText(f"{phys} physical{layout} · {logical} logical")
         self.hw_label.setToolTip(
             f"Detected host hardware: {phys} physical cores, {logical} logical processors · "
             f"{info.available_ram_gb:.1f} / {info.total_ram_gb:.1f} GB available RAM"
@@ -878,6 +949,9 @@ class ResourcePanel(QFrame):
     def set_project_context(self, project_prj: Path, *, is_metric: bool) -> None:
         """Update suggested sibling destination and unit-aware WSEL default on project load."""
         self._project_prj = project_prj
+        self.output_mode_combo.setCurrentIndex(0)
+        self.remote_edit.clear()
+        self.external_check.setChecked(False)
         self._is_metric = is_metric
         self.dest_edit.setText(
             str(suggest_sibling_dest(project_prj, avoid=self.dest_folder()))
@@ -895,6 +969,7 @@ class ResourcePanel(QFrame):
     def regenerate_sibling_dest(self) -> Path | None:
         if self._project_prj is None:
             return None
+        self.output_mode_combo.setCurrentIndex(0)
         fresh = suggest_sibling_dest(self._project_prj, avoid=self.dest_folder())
         self.dest_edit.setText(str(fresh))
         return fresh
@@ -904,8 +979,10 @@ class ResourcePanel(QFrame):
             self.workers_spin,
             self.cores_spin,
             self.ram_spin,
-            self.dest_edit,
-            self.dest_browse_btn,
+            self.output_mode_combo,
+            self.remote_edit,
+            self.remote_btn,
+            self.external_check,
             self.scratch_edit,
             self.scratch_browse_btn,
             self.smart_skip_check,
@@ -917,7 +994,11 @@ class ResourcePanel(QFrame):
             self.more_options_btn,
         ):
             widget.setEnabled(enabled)
-        self.dest_new_btn.setEnabled(enabled and self._project_prj is not None)
+        self.dedup_check.setEnabled(enabled and self.remote_profile is None)
+        working = enabled and self.output_mode is OutputMode.WORKING_COPY
+        self.dest_edit.setEnabled(working)
+        self.dest_browse_btn.setEnabled(working)
+        self.dest_new_btn.setEnabled(working and self._project_prj is not None)
 
     def open_advanced_dialog(self) -> None:
         dialog = AdvancedSettingsDialog(
@@ -959,6 +1040,63 @@ class ResourcePanel(QFrame):
         self._refresh_disk_labels()
         self.settings_changed.emit()
 
+    def _on_output_changed(self) -> None:
+        in_place = self.output_mode is OutputMode.IN_PLACE
+        for widget in (self.dest_edit, self.dest_browse_btn, self.dest_new_btn):
+            widget.setVisible(not in_place)
+        self.dest_safe_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.dest_safe_note.setText(
+            f"Verified results will replace selected outputs in {self.dest_folder()}. "
+            "The project file and model definitions will not be edited."
+            if in_place else "Your original project stays untouched."
+        )
+        self.dest_safe_note.setStyleSheet(
+            f"color: {TOKENS.notice_fg}; font-weight: 600;" if in_place else ""
+        )
+        self._on_paths_changed()
+
+    def _browse_remote(self) -> None:
+        name, _ = QFileDialog.getOpenFileName(
+            self, "Choose HEC-RAS worker profile", "", "Worker profiles (*.json)"
+        )
+        if name:
+            self.remote_edit.setText(name)
+
+    def _on_remote_changed(self) -> None:
+        profile = self.remote_profile
+        self.remote_label.setVisible(profile is not None)
+        self.remote_label.set_full_text(f"Remote: {profile.name}" if profile else "")
+        self.remote_label.setToolTip(str(profile) if profile else "")
+        self.dedup_check.setEnabled(profile is None and self.remote_edit.isEnabled())
+        self.settings_changed.emit()
+
+    def _refresh_estimate(self) -> None:
+        """Estimate the queue makespan only when every pending plan has a prior runtime."""
+        skip = (
+            self.smart_skip_check.isChecked()
+            and not self.force_geompre_check.isChecked()
+            and not self.clear_geompre_check.isChecked()
+        )
+        times = [
+            p.prior_runtime_seconds for p in self._selected_plans
+            if not (skip and p.existing_status is ExistingResultStatus.COMPLETE)
+        ]
+        if not times or any(t is None or t <= 0 for t in times):
+            self.estimate_label.hide()
+            return
+        order = self.queue_order_combo.currentData()
+        if order != QueueOrder.TABLE_ORDER:
+            times.sort(reverse=order == QueueOrder.LONGEST_FIRST)
+        slots = [0.0] * self.max_workers
+        for duration in times:
+            slots[slots.index(min(slots))] += duration
+        self.estimate_label.setText(f"Prior runtimes suggest ~{format_duration(max(slots))}")
+        self.estimate_label.setToolTip(
+            "Based on prior plan runtimes, queue order, workers and expected skips. "
+            "Hardware, I/O, core counts and model changes can affect actual time."
+        )
+        self.estimate_label.show()
+
     def _on_more_options_toggled(self, expanded: bool) -> None:
         self._more_options_box.setVisible(expanded)
         chevron = "chevron-down" if expanded else "chevron-right"
@@ -997,9 +1135,9 @@ class ResourcePanel(QFrame):
         phys_cores = max(1, int(self._hardware_info.physical_cores))
         cpu_ratio = total_cores / phys_cores
         cpu_pct = min(100, int(round(cpu_ratio * 100)))
-        if total_cores > phys_cores:
+        if total_cores > self._hardware_info.logical_cores:
             cpu_color = TOKENS.danger_fg
-        elif total_cores > max(1, phys_cores - 1):
+        elif total_cores > phys_cores:
             cpu_color = "#B7791F"
         else:
             cpu_color = TOKENS.accent
@@ -1016,9 +1154,9 @@ class ResourcePanel(QFrame):
         else:
             ram_ratio = est_ram / avail_ram
             ram_pct = min(100, int(round(ram_ratio * 100)))
-            if ram_ratio > 0.90:
+            if ram_ratio > 0.95:
                 ram_color = TOKENS.danger_fg
-            elif ram_ratio > 0.70:
+            elif ram_ratio > 0.80:
                 ram_color = "#B7791F"
             else:
                 ram_color = TOKENS.accent
@@ -1047,5 +1185,5 @@ class ResourcePanel(QFrame):
             else ""
         )
         self.thresholds_label.setText(
-            f"Warn when Vol > {vol:.1f}% or WSEL > {wsel:.3g} {unit}{timeout}"
+            f"Warn when Vol > {vol:.1f}% or WSEL > {wsel:.6g} {unit}{timeout}"
         )

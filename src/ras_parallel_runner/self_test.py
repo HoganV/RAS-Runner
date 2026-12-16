@@ -208,6 +208,14 @@ def _check_engine_modules() -> dict[str, Any]:
     import importlib
 
     required_modules: dict[str, tuple[str, ...]] = {
+        "ras_parallel_runner.engine.geom_dedup": ("prepare_geometry", "seed_geometry"),
+        "ras_parallel_runner.engine.external_inputs": ("ExternalInputs",),
+        "ras_parallel_runner.engine.hardware": ("disjoint_affinity_masks",),
+        "ras_parallel_runner.engine.remote": ("RemotePlanRunner", "validate_profile"),
+        "ras_parallel_runner.ui.experiments": ("ExperimentsDialog",),
+        "ras_parallel_runner.ui.preferences": ("restore_preferences", "save_preferences"),
+        "ras_commander.geom": ("GeomPreprocessor",),
+        "ras_commander.remote": ("RasSlurm", "RasPortableDocker", "PsexecWorker"),
         "ras_parallel_runner.engine.project_loader": ("load_project",),
         "ras_parallel_runner.engine.hdf_qa": ("inspect_hdf", "classify_qa"),
         "ras_parallel_runner.engine.workspace": ("WorkspaceManager",),
@@ -215,6 +223,7 @@ def _check_engine_modules() -> dict[str, Any]:
         "ras_parallel_runner.engine.manifest": (
             "ManifestWriter",
             "export_csv",
+            "export_json",
             "export_markdown",
             "retry_plans",
         ),
@@ -231,7 +240,11 @@ def _check_engine_modules() -> dict[str, Any]:
             raise AssertionError(f"{module_name} missing required symbols: {missing}")
         verified[module_name] = list(symbols)
 
-    return {"modules": verified}
+    remote_module = importlib.import_module("ras_commander.remote")
+    launcher = Path(remote_module.__file__).with_name("portable_slurm_launcher.py")
+    if not launcher.is_file():
+        raise AssertionError("Portable Slurm launcher missing from installation.")
+    return {"modules": verified, "slurm_launcher": str(launcher)}
 
 
 class _SyntheticSmokeRasPrjFilter(logging.Filter):
@@ -392,6 +405,7 @@ def _check_qt_gui_offscreen(argv: Sequence[str] | None) -> dict[str, Any]:
     from PySide6.QtCore import QLibraryInfo
 
     from ras_parallel_runner.app import create_application, resolve_app_icon_path
+    from ras_parallel_runner.ui.engine_adapter import EngineServices
     from ras_parallel_runner.ui.main_window import MainWindow
 
     plugins_path = Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath))
@@ -411,13 +425,15 @@ def _check_qt_gui_offscreen(argv: Sequence[str] | None) -> dict[str, Any]:
     if icon_path is not None:
         assert icon_loaded, f"Application window icon failed to load from {icon_path}"
 
-    window = MainWindow()
+    # Exercise production services without reading or persisting user run preferences.
+    window = MainWindow(services=EngineServices())
     try:
         window.show()
         app.processEvents()
         title = window.windowTitle()
         assert "RAS Parallel Runner" in title, f"Unexpected window title: {title!r}"
         assert window.centralWidget() is not None, "MainWindow centralWidget is None"
+        assert not window.welcome_page.example_map.pixmap().isNull(), "Missing Baxter River map"
         return {
             "platform_name": app.platformName(),
             "plugins_path": str(plugins_path),

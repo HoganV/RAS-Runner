@@ -2,28 +2,35 @@
 
 from __future__ import annotations
 
+import math
 import multiprocessing
 import os
 import queue
+import signal
 import sys
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
 from datetime import datetime
+from multiprocessing.connection import wait
 from pathlib import Path
 from typing import Any
 
+import psutil
+
+from ras_parallel_runner.engine import hardware
 from ras_parallel_runner.engine._win_job import WindowsJobObject
 from ras_parallel_runner.engine._worker_proc import WorkerRequest, worker_main
 from ras_parallel_runner.engine.progress_parser import (
+    _GENERIC_INITIAL_STAGES,
     DEFAULT_BCO_POLL_MAX_BYTES,
     ProgressParser,
     ProgressSnapshot,
     classify_bco_log_level,
     is_notable_bco_line,
 )
-from ras_parallel_runner.models.config import BatchConfig
+from ras_parallel_runner.models.config import AffinityMode, BatchConfig
 from ras_parallel_runner.models.events import (
     LogEvent,
     PlanProgressEvent,
@@ -31,15 +38,50 @@ from ras_parallel_runner.models.events import (
 )
 from ras_parallel_runner.models.plan import PlanDescriptor
 
+_PROGRESS_INTERVAL_SECONDS = 0.5
+
 
 def _now_timestamp() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
+def _isolated_worker(target: Callable[..., None], *args: Any) -> None:
+    # POSIX development workers need their own process group before they can
+    # launch descendants. Windows workers are contained by the parent's Job Object.
+    if os.name == "posix":
+        os.setsid()
+    target(*args)
+
+
 def _format_worker_status(plan_tag: str, snap: ProgressSnapshot) -> str:
     if snap.percent is not None and snap.stage == "Unsteady Flow Simulation":
-        return f"{plan_tag}: {snap.stage} ({int(snap.percent)}%)"
+        return f"{plan_tag}: {snap.stage} ({round(snap.percent)}%)"
     return f"{plan_tag}: {snap.stage}"
+
+
+def _worker_affinity_mask(config: BatchConfig, worker_id: int) -> tuple[int, ...]:
+    if config.affinity_mode != AffinityMode.DISJOINT_PINNED:
+        return ()
+    if not 1 <= worker_id <= config.max_workers:
+        raise ValueError(f"No disjoint CPU affinity mask for worker slot {worker_id}.")
+    masks = config.affinity_masks
+    if masks:
+        if len(masks) != config.max_workers:
+            raise ValueError("Disjoint CPU affinity requires one mask per configured worker slot.")
+        hardware.validate_disjoint_affinity_masks(masks, config.num_cores)
+    else:
+        masks = hardware.disjoint_affinity_masks(config.max_workers, config.num_cores)
+    return masks[worker_id - 1]
+
+
+def _pin_worker(pid: int | None, mask: tuple[int, ...]) -> None:
+    if pid is None:
+        raise RuntimeError("The spawned worker has no PID.")
+    process = psutil.Process(pid)
+    process.cpu_affinity(list(mask))
+    actual = process.cpu_affinity()
+    if set(actual) != set(mask):
+        raise RuntimeError(f"Requested CPU IDs {mask}, but the OS applied {actual}.")
 
 
 def _norm_resolved_path(path: Path) -> str:
@@ -98,6 +140,7 @@ class PlanRunner:
         poll_interval_seconds: float = 0.2,
         bco_poll_interval_seconds: float = 1.0,
         bco_poll_max_bytes: int = DEFAULT_BCO_POLL_MAX_BYTES,
+        poll_bco: bool = True,
         teardown_grace_seconds: float = 5.0,
         worker_target: Callable[..., None] | None = None,
     ) -> None:
@@ -112,6 +155,7 @@ class PlanRunner:
         self._poll_interval = poll_interval_seconds
         self._bco_poll_interval = bco_poll_interval_seconds
         self._bco_poll_max_bytes = bco_poll_max_bytes
+        self._poll_bco = poll_bco
         self._teardown_grace = teardown_grace_seconds
         self._worker_target: Callable[..., None] = worker_target or worker_main
 
@@ -129,6 +173,8 @@ class PlanRunner:
         Raises:
             RuntimeError: On cancellation, timeout, worker crash, execution
                 failure, unverified compute completion, or invalid inputs.
+            ValueError: If disjoint CPU pinning is requested with invalid masks
+                or cannot safely be configured on this host.
         """
         plan_number = plan.plan_number
         plan_tag = plan.plan_tag
@@ -170,7 +216,9 @@ class PlanRunner:
             emit_log("ERROR", str(exc))
             raise
 
-        if config.max_runtime_seconds is not None and config.max_runtime_seconds <= 0:
+        if config.max_runtime_seconds is not None and (
+            not math.isfinite(config.max_runtime_seconds) or config.max_runtime_seconds <= 0
+        ):
             msg = (
                 f"Invalid max_runtime_seconds for {plan_tag}: "
                 f"{config.max_runtime_seconds!r} (must be > 0)."
@@ -178,10 +226,19 @@ class PlanRunner:
             emit_log("ERROR", msg)
             raise RuntimeError(msg)
 
+        try:
+            affinity_mask = _worker_affinity_mask(config, worker_id)
+        except ValueError as exc:
+            emit_worker_status(f"{plan_tag}: Failed")
+            emit_log("ERROR", str(exc))
+            raise
+
         # Derive staged plan & .bco paths strictly from staged_prj — never touch
         # plan.plan_file (which points to the protected source project).
         staged_plan_file = staged_prj.parent / f"{staged_prj.stem}.p{plan_number}"
-        staged_bco_file = staged_prj.parent / f"{staged_prj.stem}.bco{plan_number}"
+        staged_bco_file = (
+            staged_prj.parent / f"{staged_prj.stem}.bco{plan_number}" if self._poll_bco else None
+        )
 
         parser = ProgressParser(
             is_steady=plan.is_steady,
@@ -190,6 +247,8 @@ class PlanRunner:
         )
 
         last_progress_key: tuple[str, int | None, str] | None = None
+        last_progress_at = 0.0
+        has_emitted_sim_progress = False
         last_status_text: str = ""
         seen_log_lines: deque[str] = deque(maxlen=256)
         seen_log_set: set[str] = set()
@@ -206,21 +265,38 @@ class PlanRunner:
             return True
 
         def maybe_emit_progress(snap: ProgressSnapshot, *, force: bool = False) -> None:
-            nonlocal last_progress_key, last_status_text
-            rounded_pct = None if snap.percent is None else int(round(snap.percent * 2.0))
+            nonlocal last_progress_key, last_progress_at, has_emitted_sim_progress, last_status_text
+            percent = snap.percent
+            # The parser's startup zero is a default, before any work can be measured.
+            if percent == 0.0 and snap.stage in _GENERIC_INITIAL_STAGES:
+                percent = None
+            rounded_pct = None if percent is None else int(round(percent * 2.0))
             key = (snap.stage, rounded_pct, snap.sim_time)
-            if force or key != last_progress_key:
-                last_progress_key = key
-                emit(
-                    PlanProgressEvent(
-                        plan_number=plan_number,
-                        worker_id=worker_id,
-                        stage=snap.stage,
-                        percent=snap.percent,
-                        sim_time=snap.sim_time,
-                        eta_seconds=snap.eta_seconds,
-                    )
+            if key == last_progress_key:
+                return
+            now = time.monotonic()
+            stage_changed = last_progress_key is None or snap.stage != last_progress_key[0]
+            has_sim_progress = snap.stage == "Unsteady Flow Simulation" and (
+                bool(snap.sim_time) or (snap.percent is not None and snap.percent > 0.0)
+            )
+            first_sim_progress = has_sim_progress and not has_emitted_sim_progress
+            if not (force or stage_changed or first_sim_progress) and (
+                now - last_progress_at < _PROGRESS_INTERVAL_SECONDS
+            ):
+                return
+            last_progress_key = key
+            last_progress_at = now
+            has_emitted_sim_progress |= has_sim_progress
+            emit(
+                PlanProgressEvent(
+                    plan_number=plan_number,
+                    worker_id=worker_id,
+                    stage=snap.stage,
+                    percent=percent,
+                    sim_time=snap.sim_time,
+                    eta_seconds=snap.eta_seconds,
                 )
+            )
             status_text = _format_worker_status(plan_tag, snap)
             if force or status_text != last_status_text:
                 last_status_text = status_text
@@ -235,6 +311,10 @@ class PlanRunner:
             ),
         )
 
+        ctx = multiprocessing.get_context("spawn")
+        cancel_reader = cancel_writer = None
+        if sys.platform == "win32" and self._worker_target is worker_main:
+            cancel_reader, cancel_writer = ctx.Pipe(duplex=False)
         request = WorkerRequest(
             plan_number=plan_number,
             is_steady=plan.is_steady,
@@ -247,14 +327,14 @@ class PlanRunner:
             max_runtime_seconds=config.max_runtime_seconds,
             disable_omp_affinity=config.disable_omp_affinity,
             worker_id=worker_id,
+            cancel_reader=cancel_reader,
         )
 
-        ctx = multiprocessing.get_context("spawn")
         msg_queue = ctx.Queue()
         start_gate = ctx.Event()
         proc = ctx.Process(
-            target=self._worker_target,
-            args=(request, msg_queue, start_gate),
+            target=_isolated_worker,
+            args=(self._worker_target, request, msg_queue, start_gate),
             name=f"ras-worker-{worker_id}-{plan_tag}",
         )
 
@@ -291,23 +371,35 @@ class PlanRunner:
             elif kind == "exception":
                 worker_exception = msg
 
-        def drain_queue(*, initial_wait: float = 0.0, max_items: int | None = 200) -> None:
-            count = 0
-            while max_items is None or count < max_items:
+        def drain_queue(*, initial_wait: float = 0.0) -> bool:
+            """Drain one bounded burst, returning True if there may be more."""
+            for count in range(200):
                 try:
                     if count == 0 and initial_wait > 0.0:
                         item = msg_queue.get(timeout=initial_wait)
                     else:
                         item = msg_queue.get_nowait()
                 except queue.Empty:
-                    break
-                count += 1
+                    return False
                 if isinstance(item, dict):
                     handle_worker_message(item)
+            return True
+
+        def stop_posix_group() -> None:
+            if os.name != "posix" or proc.pid is None:
+                return
+            try:
+                # Check before reaping the leader. Startup cancellation can
+                # precede setsid(), in which case the group is not ours.
+                if os.getpgid(proc.pid) == proc.pid:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
         def terminate_owned_tree(job: WindowsJobObject) -> None:
             """Forcefully stop ONLY this worker process and its descendants."""
             job.terminate(exit_code=1)
+            stop_posix_group()
             if proc.is_alive():
                 try:
                     proc.terminate()
@@ -344,18 +436,29 @@ class PlanRunner:
                         emit_log("ERROR", msg)
                         raise RuntimeError(msg)
 
+                if affinity_mask and not cancel.is_set():
+                    try:
+                        _pin_worker(proc.pid, affinity_mask)
+                    except (AttributeError, OSError, psutil.Error, RuntimeError, ValueError) as exc:
+                        terminate_owned_tree(job)
+                        msg = (
+                            f"Failed to apply disjoint CPU affinity to worker {worker_id} "
+                            f"(PID {proc.pid}) for {plan_tag}; aborted before launch: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                        emit_worker_status(f"{plan_tag}: Failed")
+                        emit_log("ERROR", msg)
+                        raise RuntimeError(msg) from exc
                 if cancel.is_set():
                     terminate_owned_tree(job)
                     emit_worker_status(f"{plan_tag}: Cancelled")
                     emit_log("WARNING", f"Plan {plan_tag} cancelled before launch.")
                     raise RuntimeError(f"Plan {plan_tag} was cancelled before launch.")
 
-                # Release the child only AFTER Job Object attachment succeeds and
-                # cancellation is confirmed clear, so every HEC-RAS subprocess
-                # inherits this Job Object.
-                start_gate.set()
-
+                # Any solver launched after this point inherits the worker's
+                # containment and, when requested, its verified affinity mask.
                 run_started_at = time.monotonic()
+                start_gate.set()
                 last_bco_poll = run_started_at
                 bco_catchup = False
 
@@ -374,11 +477,21 @@ class PlanRunner:
                         remaining = config.max_runtime_seconds - (
                             time.monotonic() - run_started_at
                         )
-                        wait_seconds = min(wait_seconds, max(0.02, remaining))
-                    drain_queue(initial_wait=wait_seconds)
+                        wait_seconds = min(wait_seconds, max(0.0, remaining))
+                    # Wait on the sentinel instead of reaping the group leader.
+                    # If it has exited, the feeder has finished flushing the queue.
+                    exited = bool(wait([proc.sentinel], timeout=0))
+                    more = drain_queue(initial_wait=0.0 if exited else wait_seconds)
 
                     if cancel.is_set():
+                        if cancel_writer is not None and not exited:
+                            try:
+                                cancel_writer.send_bytes(b"cancel")
+                                wait([proc.sentinel], timeout=0.45)
+                            except OSError:
+                                pass
                         terminate_owned_tree(job)
+                        maybe_emit_progress(parser.snapshot, force=True)
                         emit_worker_status(f"{plan_tag}: Cancelled")
                         emit_log(
                             "WARNING",
@@ -387,15 +500,32 @@ class PlanRunner:
                         raise RuntimeError(f"Plan {plan_tag} was cancelled.")
 
                     now = time.monotonic()
-                    if bco_catchup or (now - last_bco_poll >= self._bco_poll_interval):
+                    # The supervisor must receive a terminal result by the deadline.
+                    # A late result in the same IPC burst cannot undo a timeout.
+                    if (
+                        config.max_runtime_seconds is not None
+                        and now - run_started_at >= config.max_runtime_seconds
+                    ):
+                        terminate_owned_tree(job)
+                        maybe_emit_progress(parser.snapshot, force=True)
+                        emit_worker_status(f"{plan_tag}: Timed out")
+                        msg = (
+                            f"Plan {plan_tag} timed out after "
+                            f"{config.max_runtime_seconds:.1f}s; "
+                            f"terminated worker {worker_id} process tree."
+                        )
+                        emit_log("ERROR", msg)
+                        raise RuntimeError(msg)
+                    if staged_bco_file is not None and (
+                        bco_catchup or now - last_bco_poll >= self._bco_poll_interval
+                    ):
                         last_bco_poll = now
                         prev_bco_offset = parser.bco_offset
-                        new_lines, snap = parser.poll_bco_file(
+                        new_lines, _ = parser.poll_bco_file(
                             staged_bco_file,
                             max_bytes=self._bco_poll_max_bytes,
                             notable_only=True,
                         )
-                        maybe_emit_progress(snap)
                         for line in new_lines:
                             if remember_log_line(line):
                                 emit_log(classify_bco_log_level(line), line)
@@ -404,8 +534,13 @@ class PlanRunner:
                             and parser.has_unread_bco_bytes(staged_bco_file)
                         )
 
+                    # Publish the newest deferred snapshot when the interval
+                    # elapses, even if no new callback or file bytes arrive.
+                    maybe_emit_progress(parser.snapshot)
+
                     if cancel.is_set():
                         terminate_owned_tree(job)
+                        maybe_emit_progress(parser.snapshot, force=True)
                         emit_worker_status(f"{plan_tag}: Cancelled")
                         emit_log(
                             "WARNING",
@@ -418,36 +553,17 @@ class PlanRunner:
                         # teardown wait instead of waiting for max_runtime_seconds.
                         break
 
-                    if (
-                        config.max_runtime_seconds is not None
-                        and (now - run_started_at) >= config.max_runtime_seconds
-                        and proc.is_alive()
-                    ):
-                        # Drain once more in case the child just finished right at the limit.
-                        drain_queue(max_items=None)
-                        if worker_result is not None or worker_exception is not None:
-                            break
-                        if proc.is_alive():
-                            terminate_owned_tree(job)
-                            emit_worker_status(f"{plan_tag}: Timed out")
-                            msg = (
-                                f"Plan {plan_tag} timed out after "
-                                f"{config.max_runtime_seconds:.1f}s; "
-                                f"terminated worker {worker_id} process tree."
-                            )
-                            emit_log("ERROR", msg)
-                            raise RuntimeError(msg)
-
-                    if not proc.is_alive():
+                    if exited and not more:
                         break
 
                 # Bounded wait for graceful worker exit so a hung teardown after
                 # sending a terminal message can never hang the scheduler.
                 teardown_deadline = time.monotonic() + self._teardown_grace
                 forced_teardown_kill = False
-                while proc.is_alive():
+                while not wait([proc.sentinel], timeout=0):
                     if cancel.is_set():
                         terminate_owned_tree(job)
+                        maybe_emit_progress(parser.snapshot, force=True)
                         emit_worker_status(f"{plan_tag}: Cancelled")
                         emit_log(
                             "WARNING",
@@ -459,46 +575,55 @@ class PlanRunner:
                         forced_teardown_kill = True
                         terminate_owned_tree(job)
                         break
-                    proc.join(timeout=min(self._poll_interval, remaining_teardown))
-                    drain_queue(max_items=None)
+                    if wait([proc.sentinel], timeout=min(self._poll_interval, remaining_teardown)):
+                        break
+                    drain_queue()
 
-                if not proc.is_alive():
-                    proc.join(timeout=0.5)
-
-                # Final drain after child exit to guarantee we receive the terminal
-                # result/exception message flushed by the child's queue feeder thread.
-                if worker_result is None and worker_exception is None:
-                    drain_queue(initial_wait=0.1, max_items=None)
-                drain_queue(max_items=None)
+                if not forced_teardown_kill:
+                    stop_posix_group()
+                proc.join(timeout=0.5)
+                if proc.is_alive():
+                    raise RuntimeError(f"Plan {plan_tag} worker did not exit after termination")
+                # KILL_ON_JOB_CLOSE also covers a descendant left by a normally
+                # exited worker. Close before reading the final telemetry or HDF.
+                job.close()
+                if not forced_teardown_kill:
+                    while not cancel.is_set() and drain_queue():
+                        pass
 
                 # Final `.bco##` flush in bounded chunks so cancellation stays
                 # responsive and memory stays bounded on very large `.bco##` files.
                 final_snap = parser.snapshot
-                while not cancel.is_set() and parser.has_unread_bco_bytes(staged_bco_file):
-                    prev_bco_offset = parser.bco_offset
-                    chunk_lines, final_snap = parser.poll_bco_file(
-                        staged_bco_file,
-                        max_bytes=self._bco_poll_max_bytes,
-                        notable_only=True,
-                    )
-                    maybe_emit_progress(final_snap)
-                    for line in chunk_lines:
-                        if remember_log_line(line):
-                            emit_log(classify_bco_log_level(line), line)
-                    if parser.bco_offset == prev_bco_offset:
-                        break
+                if staged_bco_file is not None:
+                    try:
+                        final_size = staged_bco_file.stat().st_size
+                    except OSError:
+                        final_size = 0
+                    while not cancel.is_set() and parser.bco_offset < final_size:
+                        prev_bco_offset = parser.bco_offset
+                        chunk_lines, final_snap = parser.poll_bco_file(
+                            staged_bco_file,
+                            max_bytes=self._bco_poll_max_bytes,
+                            notable_only=True,
+                        )
+                        maybe_emit_progress(final_snap)
+                        for line in chunk_lines:
+                            if remember_log_line(line):
+                                emit_log(classify_bco_log_level(line), line)
+                        if parser.bco_offset == prev_bco_offset:
+                            break
 
-                if not cancel.is_set():
-                    final_lines, final_snap = parser.poll_bco_file(
-                        staged_bco_file,
-                        flush=True,
-                        notable_only=True,
-                    )
-                    maybe_emit_progress(final_snap)
-                    for line in final_lines:
-                        if remember_log_line(line):
-                            emit_log(classify_bco_log_level(line), line)
+                    if not cancel.is_set():
+                        final_lines, final_snap = parser.poll_bco_file(
+                            staged_bco_file,
+                            flush=True,
+                            notable_only=True,
+                        )
+                        for line in final_lines:
+                            if remember_log_line(line):
+                                emit_log(classify_bco_log_level(line), line)
 
+                maybe_emit_progress(final_snap, force=True)
                 if cancel.is_set():
                     emit_worker_status(f"{plan_tag}: Cancelled")
                     emit_log("WARNING", f"Plan {plan_tag} was cancelled.")
@@ -567,6 +692,9 @@ class PlanRunner:
                 # Always ensure no child/grandchild survives and queue resources do not hang.
                 if proc.is_alive():
                     terminate_owned_tree(job)
+                for pipe in (cancel_reader, cancel_writer):
+                    if pipe is not None:
+                        pipe.close()
                 try:
                     msg_queue.close()
                     msg_queue.cancel_join_thread()

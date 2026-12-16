@@ -5,8 +5,10 @@ from __future__ import annotations
 import ctypes
 import importlib
 import logging
+import math
 import os
 import sys
+import threading
 import traceback
 from collections.abc import Callable, Sequence
 from ctypes import wintypes
@@ -26,6 +28,42 @@ logger = logging.getLogger(__name__)
 # processes do not inherit PyInstaller's DLL search path.
 _FROZEN_PRELOAD_MODULES: tuple[str, ...] = ("numpy", "h5py", "psutil")
 _DLL_DIR_HANDLES: list[Any] = []
+
+_WINDOWS_PROGRESS_POLL_INTERVAL_SECONDS: float = 0.75
+_SAMPLER_JOIN_TIMEOUT_SECONDS: float = 0.05
+_DEFAULT_PROGRESS_READER: Any = object()
+
+ProgressReader = Callable[[int, float], str | None]
+
+
+def _extract_trusted_launch_identity(
+    launch_details: dict[str, Any] | None,
+) -> tuple[int, float] | None:
+    """Extract verified ``(launcher_pid, launcher_create_time)`` for scoped sampling."""
+    if not isinstance(launch_details, dict):
+        return None
+    raw_pid = launch_details.get("launcher_pid")
+    raw_create_time = launch_details.get("launcher_create_time")
+    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+        return None
+    if isinstance(raw_create_time, bool) or not isinstance(raw_create_time, (int, float)):
+        return None
+    create_time = float(raw_create_time)
+    if not math.isfinite(create_time) or create_time <= 0.0:
+        return None
+    return raw_pid, create_time
+
+
+def _load_windows_progress_reader() -> ProgressReader | None:
+    """Lazily import the Windows solver progress reader when supported."""
+    if sys.platform != "win32":
+        return None
+    try:
+        from ras_parallel_runner.engine._windows_progress import read_solver_progress
+    except Exception:
+        logger.debug("Windows solver progress reader unavailable", exc_info=True)
+        return None
+    return read_solver_progress if callable(read_solver_progress) else None
 
 
 @dataclass(frozen=True)
@@ -48,19 +86,128 @@ class WorkerRequest:
     max_runtime_seconds: float | None
     disable_omp_affinity: bool
     worker_id: int
+    cancel_reader: Any | None = None
 
 
 class _QueueExecutionCallback:
     """Adapter implementing ``ras_commander.ExecutionCallback`` over a message sink."""
 
-    def __init__(self, send: Callable[[dict[str, Any]], None]) -> None:
+    def __init__(
+        self,
+        send: Callable[[dict[str, Any]], None],
+        *,
+        progress_reader: ProgressReader | None = _DEFAULT_PROGRESS_READER,
+        poll_interval_seconds: float | None = None,
+    ) -> None:
         self._send = send
+        self._progress_reader = progress_reader
+        interval = (
+            _WINDOWS_PROGRESS_POLL_INTERVAL_SECONDS
+            if poll_interval_seconds is None
+            else poll_interval_seconds
+        )
+        self._poll_interval_seconds = max(0.01, float(interval))
+        self._lock = threading.Lock()
+        self._closed = False
+        self._saw_exec_message = False
+        self._launched_stage_sent = False
+        self._last_sampled_line: str | None = None
+        self._sampler_stop: threading.Event | None = None
+        self._sampler_thread: threading.Thread | None = None
 
     def _safe_send(self, payload: dict[str, Any]) -> None:
         try:
             self._send(payload)
         except Exception:
             pass
+
+    def _resolve_progress_reader(self) -> ProgressReader | None:
+        if self._progress_reader is _DEFAULT_PROGRESS_READER:
+            return _load_windows_progress_reader()
+        return self._progress_reader if callable(self._progress_reader) else None
+
+    def _stop_sampler(self, *, mark_closed: bool) -> None:
+        with self._lock:
+            if mark_closed:
+                self._closed = True
+            stop_event = self._sampler_stop
+            thread = self._sampler_thread
+            self._sampler_stop = None
+            self._sampler_thread = None
+        if stop_event is not None:
+            stop_event.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=_SAMPLER_JOIN_TIMEOUT_SECONDS)
+
+    def close(self) -> None:
+        """Stop scoped progress sampling and prevent further progress emissions."""
+        self._stop_sampler(mark_closed=True)
+
+    def _emit_bco_text_locked(self, message: str) -> None:
+        for raw_line in str(message).splitlines():
+            cleaned = raw_line.strip()
+            if cleaned and is_relevant_bco_line(cleaned):
+                self._saw_exec_message = True
+                self._safe_send({"kind": "bco_msg", "text": cleaned})
+
+    def _poll_solver_progress(
+        self,
+        reader: ProgressReader,
+        pid: int,
+        create_time: float,
+        stop_event: threading.Event,
+    ) -> None:
+        while not stop_event.is_set():
+            try:
+                sample = reader(pid, create_time)
+            except Exception:
+                logger.debug("Scoped solver progress sample failed", exc_info=True)
+                sample = None
+            if stop_event.is_set():
+                break
+            if isinstance(sample, str):
+                cleaned = " ".join(sample.split())
+                if cleaned:
+                    with self._lock:
+                        if self._closed or stop_event.is_set():
+                            break
+                        if cleaned != self._last_sampled_line:
+                            self._last_sampled_line = cleaned
+                            self._emit_bco_text_locked(cleaned)
+            if stop_event.wait(self._poll_interval_seconds):
+                break
+
+    def _start_sampler(
+        self,
+        plan_number: str,
+        pid: int,
+        create_time: float,
+    ) -> None:
+        reader = self._resolve_progress_reader()
+        if reader is None:
+            return
+        self._stop_sampler(mark_closed=False)
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=self._poll_solver_progress,
+            args=(reader, pid, create_time, stop_event),
+            name=f"ras-progress-p{plan_number}",
+            daemon=True,
+        )
+        with self._lock:
+            if self._closed:
+                return
+            self._sampler_stop = stop_event
+            self._sampler_thread = thread
+            self._last_sampled_line = None
+        try:
+            thread.start()
+        except Exception:
+            logger.debug("Failed to start scoped solver progress sampler", exc_info=True)
+            with self._lock:
+                if self._sampler_thread is thread:
+                    self._sampler_stop = None
+                    self._sampler_thread = None
 
     def on_prep_start(self, plan_number: str) -> None:
         self._safe_send(
@@ -118,17 +265,34 @@ class _QueueExecutionCallback:
             text = f"{text} (PID {pid})"
         self._safe_send({"kind": "log", "level": "INFO", "text": text})
 
+        with self._lock:
+            if not self._closed and not self._saw_exec_message and not self._launched_stage_sent:
+                self._launched_stage_sent = True
+                self._safe_send(
+                    {
+                        "kind": "stage",
+                        "stage": "Running HEC-RAS",
+                        "status_text": f"p{plan_number}: Running HEC-RAS",
+                    }
+                )
+
+        identity = _extract_trusted_launch_identity(launch_details)
+        if identity is not None:
+            launcher_pid, launcher_create_time = identity
+            self._start_sampler(plan_number, launcher_pid, launcher_create_time)
+
     def on_exec_message(self, plan_number: str, message: str) -> None:
         if not message:
             return
-        for raw_line in str(message).splitlines():
-            cleaned = raw_line.strip()
-            if cleaned and is_relevant_bco_line(cleaned):
-                self._safe_send({"kind": "bco_msg", "text": cleaned})
+        with self._lock:
+            if self._closed:
+                return
+            self._emit_bco_text_locked(message)
 
     def on_exec_complete(
         self, plan_number: str, success: bool, duration: float = 0.0
     ) -> None:
+        self.close()
         self._safe_send(
             {
                 "kind": "stage",
@@ -303,6 +467,25 @@ def _sanitize_frozen_dll_search_path() -> bool:
         return False
 
 
+def _watch_cancel(request: WorkerRequest, project: Any, finished: threading.Event) -> None:
+    """Request an exact staged-plan cancellation while the parent owns a hard deadline."""
+    from ras_commander import RasCmdr
+
+    reader = request.cancel_reader
+    try:
+        while not finished.is_set():
+            if reader.poll(0.1):
+                if reader.recv_bytes() == b"cancel" and not finished.is_set():
+                    RasCmdr.cancel_plan(
+                        request.plan_number, ras_object=project, timeout_seconds=0.2
+                    )
+                break
+    except Exception:
+        # The supervisor always enforces Job Object termination, including when
+        # exact matching is unavailable or the worker is already exiting.
+        logger.debug("Exact cancellation unavailable", exc_info=True)
+
+
 def execute_ras_plan(
     request: WorkerRequest,
     send: Callable[[dict[str, Any]], None],
@@ -363,19 +546,33 @@ def execute_ras_plan(
 
     callback = _QueueExecutionCallback(send)
 
-    result = compute_plan_fn(
-        plan_number=request.plan_number,
-        ras_object=worker_prj,
-        clear_geompre=request.clear_geompre,
-        force_geompre=request.force_geompre,
-        force_rerun=True,
-        num_cores=request.num_cores,
-        verify=True,
-        stream_callback=callback,
-        dialog_watchdog=True,
-        max_runtime=request.max_runtime_seconds,
-        disable_omp_affinity=request.disable_omp_affinity,
-    )
+    finished = threading.Event()
+    if request.cancel_reader is not None:
+        if request.cancel_reader.poll():
+            raise RuntimeError("Cancelled before HEC-RAS launch.")
+        threading.Thread(
+            target=_watch_cancel,
+            args=(request, worker_prj, finished),
+            name="ras-plan-cancel",
+            daemon=True,
+        ).start()
+    try:
+        result = compute_plan_fn(
+            plan_number=request.plan_number,
+            ras_object=worker_prj,
+            clear_geompre=request.clear_geompre,
+            force_geompre=request.force_geompre,
+            force_rerun=True,
+            num_cores=request.num_cores,
+            verify=True,
+            stream_callback=callback,
+            dialog_watchdog=True,
+            max_runtime=request.max_runtime_seconds,
+            disable_omp_affinity=request.disable_omp_affinity,
+        )
+    finally:
+        callback.close()
+        finished.set()
 
     success = bool(getattr(result, "success", result))
     completion_verified = getattr(result, "completion_verified", None)
@@ -409,8 +606,8 @@ def worker_main(
 ) -> None:
     """Top-level ``multiprocessing`` ``spawn`` entrypoint for a single plan run.
 
-    Waits on ``start_gate`` so the parent process can attach this child to its
-    dedicated Windows Job Object before any HEC-RAS subprocesses are spawned.
+    Waits on ``start_gate`` for the parent to set up containment and any CPU
+    affinity mask before spawning HEC-RAS.
     """
     ensure_standard_streams()
     # Keep root logging silent/safe in windowed child processes so third-party
@@ -429,7 +626,7 @@ def worker_main(
                     "kind": "exception",
                     "error": (
                         f"Worker {request.worker_id} for p{request.plan_number} "
-                        "timed out waiting for parent Job Object start gate."
+                        "timed out waiting for the parent start gate."
                     ),
                     "traceback": "",
                 }

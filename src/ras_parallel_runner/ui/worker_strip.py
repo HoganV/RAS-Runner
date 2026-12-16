@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 from PySide6.QtCore import QSize, Qt, Signal
@@ -21,6 +22,8 @@ from ras_parallel_runner.models import PlanProgressEvent, WorkerStatusEvent
 from ras_parallel_runner.ui.design import TOKENS
 from ras_parallel_runner.ui.formatting import format_duration
 
+_TRAILING_PERCENT_SUFFIX_RE = re.compile(r"\s+\((\d{1,3})%\)$")
+
 
 class _ElidingLabel(QLabel):
     """Single-line label that elides visually without mutating ``text()``."""
@@ -34,13 +37,34 @@ class _ElidingLabel(QLabel):
         hint = super().minimumSizeHint()
         return QSize(0, hint.height())
 
+    def elided_text(self, width: int | None = None) -> str:
+        avail = self.contentsRect().width() if width is None else width
+        text = self.text()
+        if avail <= 0 or not text:
+            return ""
+        metrics = QFontMetrics(self.font())
+        if metrics.horizontalAdvance(text) <= avail:
+            return text
+        match = _TRAILING_PERCENT_SUFFIX_RE.search(text)
+        if match is not None:
+            suffix = match.group(0)
+            prefix = text[: match.start()]
+            suffix_width = metrics.horizontalAdvance(suffix)
+            if prefix and avail > suffix_width:
+                elided_prefix = metrics.elidedText(
+                    prefix,
+                    Qt.TextElideMode.ElideRight,
+                    avail - suffix_width,
+                )
+                return f"{elided_prefix}{suffix}"
+        return metrics.elidedText(text, Qt.TextElideMode.ElideRight, avail)
+
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: ARG002
         painter = QPainter(self)
         rect = self.contentsRect()
         if rect.width() <= 0 or rect.height() <= 0:
             return
-        metrics = QFontMetrics(self.font())
-        elided = metrics.elidedText(self.text(), Qt.TextElideMode.ElideRight, rect.width())
+        elided = self.elided_text(rect.width())
         painter.setPen(self.palette().color(self.foregroundRole()))
         painter.setFont(self.font())
         painter.drawText(rect, int(self.alignment()) | Qt.TextFlag.TextSingleLine, elided)
@@ -55,7 +79,6 @@ class WorkerCard(QFrame):
         super().__init__(parent)
         self.worker_id = worker_id
         self._plan_number: str | None = None
-        self._status_text: str = "Idle"
         self._started_at: datetime | None = None
         self._selected: bool = False
 
@@ -94,6 +117,7 @@ class WorkerCard(QFrame):
         self.progress_bar = QProgressBar(self)
         self.progress_bar.setFixedHeight(4)
         self.progress_bar.setTextVisible(False)
+        self.progress_bar.setAccessibleName(f"Worker {worker_id} progress")
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         layout.addWidget(self.progress_bar)
@@ -114,42 +138,53 @@ class WorkerCard(QFrame):
         super().keyPressEvent(event)
 
     def set_selected(self, selected: bool) -> None:
+        if selected == self._selected:
+            return
         self._selected = selected
         self._update_tooltips()
         self._apply_style(active=self._plan_number is not None)
 
     def set_status(self, plan_number: str | None, status_text: str) -> None:
-        if plan_number != self._plan_number:
+        plan_changed = plan_number != self._plan_number
+        active = plan_number is not None
+        active_changed = active != (self._plan_number is not None)
+        if plan_changed:
             self._plan_number = plan_number
-            self._started_at = datetime.now() if plan_number is not None else None
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(0)
-            self.elapsed_label.setText("--:--" if plan_number is None else format_duration(0.0))
-        self._status_text = status_text or ("Idle" if plan_number is None else "Running")
+            self._started_at = datetime.now() if active else None
+            self.elapsed_label.setText(format_duration(0.0) if active else "--:--")
+        if active_changed:
+            self._apply_style(active=active)
 
         if plan_number is None:
             self.title_label.setText(f"W{self.worker_id}")
-            self.status_label.setText(self._status_text)
-            self._apply_style(active=False)
-        else:
-            tag = f"p{plan_number}" if not plan_number.startswith("p") else plan_number
-            self.title_label.setText(f"W{self.worker_id}: {tag}")
-            self.status_label.setText(self._status_text)
-            self._apply_style(active=True)
+            self.status_label.setText(status_text or "Idle")
+            self._set_bar_value(0)
+            self._update_tooltips()
+            return
 
-        self._update_tooltips()
+        tag = plan_number if plan_number.startswith("p") else f"p{plan_number}"
+        self.title_label.setText(f"W{self.worker_id}: {tag}")
+        stage = status_text.removeprefix(f"{tag}: ") or "Running"
+        suffix = _TRAILING_PERCENT_SUFFIX_RE.search(stage)
+        if suffix:
+            self.set_progress(stage[: suffix.start()], float(suffix[1]))
+        elif plan_changed or stage != _TRAILING_PERCENT_SUFFIX_RE.sub("", self.status_label.text()):
+            self.set_progress(stage, None)
 
     def set_progress(self, stage: str, percent: float | None) -> None:
-        if stage:
-            pct_suffix = f" ({int(round(percent))}%)" if percent is not None else ""
-            self._status_text = f"{stage}{pct_suffix}"
-            self.status_label.setText(self._status_text)
-            self._update_tooltips()
-        if percent is None:
-            self.progress_bar.setRange(0, 0)
-        else:
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(max(0, min(100, int(round(percent)))))
+        value = None if percent is None else max(0, min(100, round(percent)))
+        stage = stage or _TRAILING_PERCENT_SUFFIX_RE.sub("", self.status_label.text())
+        suffix = "" if value is None else f" ({value}%)"
+        self.status_label.setText(f"{stage}{suffix}")
+        self._set_bar_value(value)
+        self._update_tooltips()
+
+    def _set_bar_value(self, value: int | None) -> None:
+        maximum = 0 if value is None else 100
+        if self.progress_bar.maximum() != maximum:
+            self.progress_bar.setRange(0, maximum)
+        if value is not None:
+            self.progress_bar.setValue(value)
 
     def tick(self) -> None:
         if self._started_at is not None and self._plan_number is not None:
@@ -180,6 +215,7 @@ class WorkerCard(QFrame):
         self.setToolTip(full_tip)
         self.status_label.setToolTip(stage_text)
         self.title_label.setToolTip(header)
+        self.progress_bar.setAccessibleDescription(stage_text)
         state_desc = "filtered" if self._selected else ("active" if self._plan_number else "idle")
         self.setAccessibleDescription(f"{header}, {stage_text}, {state_desc}")
 
@@ -362,6 +398,12 @@ class WorkerStrip(QWidget):
             card.set_status(event.plan_number, event.stage or "Running")
         card.set_progress(event.stage, event.percent)
         self._update_summary()
+
+    def clear_plan(self, plan_number: str, worker_id: int | None) -> None:
+        card = self._cards.get(worker_id) if worker_id is not None else None
+        if card is not None and card._plan_number == plan_number:
+            card.reset_idle()
+            self._update_summary()
 
     def tick(self) -> None:
         for card in self._cards.values():

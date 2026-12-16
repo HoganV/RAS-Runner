@@ -8,14 +8,16 @@ import threading
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
+import h5py
 import pytest
 
 from ras_parallel_runner.engine import workspace as ws_mod
 from ras_parallel_runner.engine._workspace_fs import (
-    create_junction,
     file_digest,
     is_junction,
+    is_link_or_junction,
     normalized_real_path,
 )
 from ras_parallel_runner.engine.workspace import (
@@ -27,6 +29,8 @@ from ras_parallel_runner.engine.workspace import (
 )
 from ras_parallel_runner.models.config import BatchConfig, OutputMode
 from ras_parallel_runner.models.plan import PlanDescriptor
+
+from .fs_helpers import create_directory_link
 
 _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
 
@@ -122,6 +126,9 @@ def _make_config(
     max_workers: int = 2,
     selected_plans: list[str] | None = None,
     compute_sha256: bool = False,
+    in_place_confirmed: bool = False,
+    import_external_inputs: bool = False,
+    remote_profile: Path | None = None,
 ) -> BatchConfig:
     return BatchConfig(
         project_prj=prj,
@@ -134,6 +141,9 @@ def _make_config(
         dest_folder=dest,
         scratch_root=scratch,
         compute_sha256=compute_sha256,
+        in_place_confirmed=in_place_confirmed,
+        import_external_inputs=import_external_inputs,
+        remote_profile=remote_profile,
     )
 
 
@@ -143,6 +153,16 @@ def _tree_digests(root: Path) -> dict[str, str]:
         if p.is_file():
             digests[p.relative_to(root).as_posix()] = file_digest(p)
     return digests
+
+
+def _assert_static_asset(slot: Path, destination: Path) -> None:
+    if os.name == "nt":
+        assert is_junction(slot)
+        assert normalized_real_path(slot) == normalized_real_path(destination)
+    else:
+        assert slot.is_dir() and not is_link_or_junction(slot)
+        assert not slot.samefile(destination)
+        assert _tree_digests(slot) == _tree_digests(destination)
 
 
 # ---------------------------------------------------------------------------
@@ -280,7 +300,7 @@ def test_prepare_warns_on_cloud_sync_path(tmp_path: Path) -> None:
 def test_prepare_rejects_recursive_junction_in_source(tmp_path: Path) -> None:
     src = tmp_path / "src"
     prj = _build_sample_project(src)
-    create_junction(src, src / "LoopBack")
+    create_directory_link(src, src / "LoopBack")
 
     wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", tmp_path / "dest"))
     with pytest.raises(WorkspaceSafetyError, match="junction|symlink"):
@@ -299,6 +319,10 @@ def test_prepare_rejects_recursive_junction_in_source(tmp_path: Path) -> None:
             "Coastal.u01",
             "DSS File=..\\Shared\\Inflow.dss\nDSS Path=/A/B/C/D/E/F/\n",
         ),
+        ("Coastal.u01", "DSS File=/data/a/b/c/d/e/file.dss\n"),
+        ("Coastal.u01", "DSS File=C: relative.dss\n"),
+        ("Coastal.u01", "DSS File=../src/Boundary.dss\n"),
+        ("Coastal.p01", "Output Folder=..\\src/Results\n"),
         (
             "Coastal.u01",
             "DSS File=\\\\fileserver\\share\\Inflow.dss\n",
@@ -350,7 +374,7 @@ def test_stage_uses_dest_junctions_private_dss_and_scoped_geom_cache(tmp_path: P
     scratch = tmp_path / "scratch"
     wm = WorkspaceManager(_make_config(prj, scratch, dest))
     warnings = wm.prepare()
-    assert not any("falling back" in w for w in warnings)
+    assert any("falling back" in w for w in warnings) == (os.name != "nt")
 
     # Stale plan outputs were NOT copied to destination.
     assert not (dest / "Coastal.p01.hdf").exists()
@@ -374,9 +398,8 @@ def test_stage_uses_dest_junctions_private_dss_and_scoped_geom_cache(tmp_path: P
 
     # Worker junctions point to WORKING-COPY DESTINATION, NEVER directly to source.
     for slot in (slot1, slot2):
-        assert is_junction(slot / "Terrain")
-        assert is_junction(slot / "LandCover")
-        assert normalized_real_path(slot / "Terrain") == normalized_real_path(dest / "Terrain")
+        _assert_static_asset(slot / "Terrain", dest / "Terrain")
+        _assert_static_asset(slot / "LandCover", dest / "LandCover")
         assert normalized_real_path(slot / "Terrain") != normalized_real_path(src / "Terrain")
         # Non-static DSS subdir is a private real directory, NOT a junction.
         assert not is_junction(slot / "DSS")
@@ -411,6 +434,21 @@ def test_stage_uses_dest_junctions_private_dss_and_scoped_geom_cache(tmp_path: P
     assert _tree_digests(src) == src_before
 
 
+def test_local_terrain_cannot_read_raster_outside_private_workspace(tmp_path: Path) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    (tmp_path / "sibling.tif").write_bytes(b"unshared")
+    (prj.parent / "Terrain" / "DEM.vrt").write_text(
+        '<VRTDataset><SourceFilename relativeToVRT="1">../../sibling.tif</SourceFilename>'
+        '</VRTDataset>'
+    )
+    config = _make_config(prj, tmp_path / "scratch", tmp_path / "dest")
+    config.smart_skip = False
+    config.import_external_inputs = True
+    with pytest.raises(WorkspaceSafetyError, match="Terrain preflight.*sibling.tif"):
+        WorkspaceManager(config).prepare()
+    assert not (tmp_path / "dest").exists()
+
+
 def test_terrain_dir_with_dss_is_not_junctioned(tmp_path: Path) -> None:
     src = tmp_path / "src"
     prj = _build_sample_project(src)
@@ -423,9 +461,46 @@ def test_terrain_dir_with_dss_is_not_junctioned(tmp_path: Path) -> None:
 
     assert not is_junction(prj1.parent / "Terrain")
     assert (prj1.parent / "Terrain" / "precip.dss").is_file()
-    assert is_junction(prj1.parent / "LandCover")
+    _assert_static_asset(prj1.parent / "LandCover", wm.destination / "LandCover")
 
     wm.cleanup(1)
+    wm.close()
+
+
+def test_future_dss_output_prevents_sharing_a_static_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    with prj.open("a", encoding="utf-8") as f:
+        f.write("DSS Export Filename=.\\Terrain\\future.dss\n")
+    linked = []
+    original = ws_mod.create_junction
+
+    def record(target: Path, link: Path) -> None:
+        linked.append(target.name)
+        original(target, link)
+
+    monkeypatch.setattr(ws_mod, "create_junction", record)
+    wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", tmp_path / "dest"))
+    wm.prepare()
+    try:
+        a = wm.stage(1, PlanDescriptor("01")).parent / "Terrain"
+        b = wm.stage(2, PlanDescriptor("02")).parent / "Terrain"
+        assert "Terrain" not in linked
+        (a / "future.dss").write_bytes(b"only worker 1")
+        assert not (b / "future.dss").exists()
+        assert not (wm.destination / "Terrain" / "future.dss").exists()
+    finally:
+        wm.close()
+
+
+def test_staging_rejects_a_required_input_filtered_as_prior_output(tmp_path: Path) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", tmp_path / "dest"))
+    wm.prepare()
+    plan = PlanDescriptor("02", input_files=(prj.parent / "Coastal.p01.hdf",))
+    with pytest.raises(ws_mod.WorkspaceError, match="Required model input"):
+        wm.stage(1, plan)
     wm.close()
 
 
@@ -441,6 +516,11 @@ def test_junction_fallback_copies_static_dirs_with_warning(
 
     monkeypatch.setattr(ws_mod, "create_junction", _no_junction)
 
+    # Once seeded, there is room for two private copies plus headroom, not a third.
+    (src / "Terrain" / "big.tif").write_bytes(b"X" * 1_000_000)
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda _p: _DiskUsage(4_000_000, 1_000_000, 3_000_000)
+    )
     wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", tmp_path / "dest"))
     warnings = wm.prepare()
     assert any("falling back" in w for w in warnings)
@@ -475,6 +555,27 @@ def test_source_deletion_after_prepare_does_not_affect_workers(tmp_path: Path) -
 
     wm.cleanup(1)
     wm.close()
+
+
+@pytest.mark.parametrize("collision", ["Coastal.prj", "Terrain"])
+def test_seed_rollback_does_not_remove_another_writers_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, collision: str
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest))
+    seed = wm._seed_destination
+
+    def seed_after_write(*args: Any) -> None:
+        (dest / collision).write_bytes(b"user data")
+        seed(*args)
+
+    monkeypatch.setattr(wm, "_seed_destination", seed_after_write)
+    with pytest.raises(FileExistsError):
+        wm.prepare()
+    assert list(dest.iterdir()) == [dest / collision]
+    assert (dest / collision).read_bytes() == b"user data"
 
 
 def test_source_mutation_during_prepare_fails_and_rolls_back(
@@ -543,14 +644,16 @@ def test_consolidate_copies_plan_outputs_without_overwriting_shared_dss(tmp_path
     wm.close()
 
 
+@pytest.mark.parametrize("failure", ["hdf", "auxiliary", "checksum"])
 def test_consolidate_atomic_failure_preserves_prior_dest_and_worker_slot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
     src = tmp_path / "src"
     prj = _build_sample_project(src)
     dest = tmp_path / "dest"
-    wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest))
+    wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest, compute_sha256=True))
     wm.prepare()
 
     prior_hdf = dest / "Coastal.p01.hdf"
@@ -561,10 +664,19 @@ def test_consolidate_atomic_failure_preserves_prior_dest_and_worker_slot(
     slot1 = prj1.parent
     (slot1 / "Coastal.p01.hdf").write_bytes(b"NEW-WORKER-HDF")
 
-    def _fail_replace(_a: object, _b: object) -> None:
-        raise PermissionError("destination file locked")
+    original_replace = os.replace
 
-    monkeypatch.setattr(os, "replace", _fail_replace)
+    def _fail_replace(src: Path, dst: Path) -> None:
+        if dst.suffix == (".bco01" if failure == "auxiliary" else ".hdf"):
+            raise PermissionError("destination file locked")
+        original_replace(src, dst)
+
+    if failure == "checksum":
+        monkeypatch.setattr(ws_mod, "file_digest", lambda path: "wrong-digest")
+    else:
+        if failure == "auxiliary":
+            (slot1 / "Coastal.bco01").write_bytes(b"aux")
+        monkeypatch.setattr(os, "replace", _fail_replace)
     with pytest.raises(WorkspaceConsolidationError, match="Atomic consolidation failed"):
         wm.consolidate(1, plan1)
 
@@ -736,7 +848,7 @@ def test_shapefile_prj_in_gis_dir_stays_pure_static_and_empty_dest_allowed(tmp_p
     wm.prepare()
 
     staged_prj = wm.stage(1, PlanDescriptor(plan_number="01", geometry_number="01"))
-    assert is_junction(staged_prj.parent / "GIS")
+    _assert_static_asset(staged_prj.parent / "GIS", dest / "GIS")
     wm.cleanup(1)
     wm.close()
 
@@ -977,8 +1089,7 @@ def test_stage_rerun_from_completed_destination_excludes_prior_outputs(tmp_path:
     assert not (slot_rerun / "Coastal.bco01").exists()
     assert not (slot_rerun / "Coastal.o01").exists()
     assert not (slot_rerun / "Coastal.p01.log").exists()
-    assert is_junction(slot_rerun / "GIS_Data")
-    assert normalized_real_path(slot_rerun / "GIS_Data") == normalized_real_path(dest1 / "GIS_Data")
+    _assert_static_asset(slot_rerun / "GIS_Data", dest1 / "GIS_Data")
     wm1.cleanup(1)
     wm1.close()
 
@@ -997,6 +1108,7 @@ def test_stage_rerun_from_completed_destination_excludes_prior_outputs(tmp_path:
     ):
         (dest1 / artifact).write_bytes(b"PRIOR-OUTPUT")
 
+    (dest1 / "run_manifest.json").write_text("{}", encoding="utf-8")
     dest1_before = _tree_digests(dest1)
     dest2 = tmp_path / "dest2"
     wm2 = WorkspaceManager(_make_config(dest1 / "Coastal.prj", tmp_path / "scratch2", dest2))
@@ -1004,6 +1116,7 @@ def test_stage_rerun_from_completed_destination_excludes_prior_outputs(tmp_path:
 
     # None of the prior plan outputs may exist in dest2 or staged worker slots.
     for forbidden in (
+        "run_manifest.json",
         "Coastal.p01.hdf",
         "Coastal.p01.tmp.hdf",
         "Coastal.p01.hdf.bak",
@@ -1025,12 +1138,10 @@ def test_stage_rerun_from_completed_destination_excludes_prior_outputs(tmp_path:
     for slot in (s1, s2):
         assert not any(p.name.lower().endswith(".p01.hdf") for p in slot.iterdir())
         assert not any(p.name.lower().endswith(".p02.hdf") for p in slot.iterdir())
-        assert is_junction(slot / "Terrain")
-        assert is_junction(slot / "GIS_Data")
-        assert normalized_real_path(slot / "Terrain") == normalized_real_path(dest2 / "Terrain")
+        _assert_static_asset(slot / "Terrain", dest2 / "Terrain")
+        _assert_static_asset(slot / "GIS_Data", dest2 / "GIS_Data")
         assert normalized_real_path(slot / "Terrain") != normalized_real_path(dest1 / "Terrain")
         assert normalized_real_path(slot / "Terrain") != normalized_real_path(src / "Terrain")
-        assert normalized_real_path(slot / "GIS_Data") == normalized_real_path(dest2 / "GIS_Data")
 
     assert (s1 / "Coastal.g01.hdf").is_file() and not (s1 / "Coastal.g02.hdf").exists()
     assert (s2 / "Coastal.g02.hdf").is_file() and not (s2 / "Coastal.g01.hdf").exists()
@@ -1081,13 +1192,14 @@ def test_close_retries_already_emptied_orphan_slot_and_removes_run_dir(
     assert list(slot1.iterdir()) == []
     assert slot1 in wm._orphan_slots
 
-    # Ensure close() uses only os.rmdir (no recursive delete, no unlink, no directory scan).
-    def _forbid(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("close() must not scan directories or delete files")
+    # Allow close to remove its private seed; orphan retry must use os.rmdir alone.
+    real_rmtree = ws_mod.safe_rmtree
 
-    monkeypatch.setattr(ws_mod, "safe_rmtree", _forbid)
-    monkeypatch.setattr(os, "scandir", _forbid)
-    monkeypatch.setattr(os, "unlink", _forbid)
+    def _seed_only(path: Path) -> None:
+        assert path == run_dir / "_model_seed"
+        real_rmtree(path)
+
+    monkeypatch.setattr(ws_mod, "safe_rmtree", _seed_only)
 
     lock_slot1 = False
     wm.close()
@@ -1147,3 +1259,281 @@ def test_close_preserves_nonempty_orphan_slot_and_untracked_or_retained_dirs(
     assert slot1 in wm._orphan_slots
     assert (retained / "failure.log").read_text(encoding="utf-8") == "diverged"
     assert untracked_empty.is_dir()
+
+
+def test_in_place_publishes_selected_results_and_preserves_the_model(tmp_path: Path) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    (prj.parent / "Coastal.g01.hdf").unlink()
+    model = _tree_digests(prj.parent)
+    wm = WorkspaceManager(
+        _make_config(
+            prj,
+            tmp_path / "scratch",
+            prj.parent,
+            output_mode=OutputMode.IN_PLACE,
+            in_place_confirmed=True,
+            selected_plans=["01"],
+        )
+    )
+    wm.prepare()
+    assert wm.destination == prj.parent
+    assert wm.manifest_dir == wm.run_dir
+    with pytest.raises(WorkspaceSafetyError, match="not selected"):
+        wm.stage(8, PlanDescriptor("02"))
+    plan = PlanDescriptor("01", geometry_number="01")
+    staged = wm.stage(1, plan)
+    slot = staged.parent
+    assert normalized_real_path(slot / "Terrain") != normalized_real_path(prj.parent / "Terrain")
+    assert not (slot / "Coastal.p01.hdf").exists()
+    staged.write_bytes(b"worker metadata")
+    (slot / "Boundary.dss").write_bytes(b"worker input")
+    outputs = (
+        "Coastal.p01.hdf",
+        "Coastal.p01.rst",
+        "Coastal.c01",
+        "Coastal.x01",
+        "Coastal.g01.hdf",
+    )
+    for name in (*outputs, "Coastal.p02.hdf"):
+        (slot / name).write_bytes(b"newly generated")
+    with h5py.File(slot / "Coastal.g01.hdf", "w") as geo:
+        geo.create_dataset("Geometry/Cross Sections/Attributes", data=[1])
+    assert wm.consolidate(1, plan) == prj.parent / "Coastal.p01.hdf"
+    for name in outputs:
+        assert (prj.parent / name).read_bytes() == (slot / name).read_bytes()
+    assert not (prj.parent / "Coastal.p02.hdf").exists()
+    assert {
+        name: digest for name, digest in _tree_digests(prj.parent).items() if name not in outputs
+    } == {name: digest for name, digest in model.items() if name not in outputs}
+
+    wm.reset_slot(1)
+    again = wm.stage(1, plan)
+    assert again.parent == slot
+    assert again.read_bytes() == prj.read_bytes()
+    assert (slot / "Coastal.c01").read_bytes() == b"PREPROC-C01"
+    assert not (slot / "Coastal.g01.hdf").exists()
+    assert not (slot / "Coastal.p01.rst").exists()
+    wm.reset_slot(1)
+    (wm.manifest_dir / "run_manifest.json").write_text("{}")
+    wm.close()
+    assert list(wm.manifest_dir.iterdir()) == [wm.manifest_dir / "run_manifest.json"]
+
+
+def test_in_place_rejects_wrong_destination_and_selected_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    options = {"output_mode": OutputMode.IN_PLACE, "in_place_confirmed": True}
+    scratch = tmp_path / "scratch"
+    with pytest.raises(WorkspacePreflightError, match="parent folder"):
+        WorkspaceManager(_make_config(prj, scratch, tmp_path / "elsewhere", **options)).prepare()
+    monkeypatch.setattr(
+        ws_mod.project_loader, "_is_file_write_locked", lambda path: path.name == "Coastal.p01.hdf"
+    )
+    with pytest.raises(WorkspacePreflightError, match="write-locked"):
+        WorkspaceManager(_make_config(prj, scratch, **options)).prepare()
+    wm = WorkspaceManager(_make_config(prj, scratch, selected_plans=["02"], **options))
+    wm.prepare()
+    wm.close()
+
+
+@pytest.mark.parametrize("failure", ["source edit", "edit during copy", "locked output"])
+def test_in_place_preserves_prior_result_and_saves_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    wm = WorkspaceManager(
+        _make_config(
+            prj,
+            tmp_path / "scratch",
+            output_mode=OutputMode.IN_PLACE,
+            in_place_confirmed=True,
+        )
+    )
+    wm.prepare()
+    plan = PlanDescriptor("01")
+    slot = wm.stage(1, plan).parent
+    filename = "Coastal.p01.hdf"
+    (slot / filename).write_bytes(b"new result")
+    if failure == "source edit":
+        prj.write_bytes(b"source edited during execution")
+    elif failure == "edit during copy":
+        original_copy = ws_mod.atomic_copy_file
+
+        def edit_source_after_copy(src: Path, dst: Path, **kwargs: Any) -> int:
+            written = original_copy(src, dst, **kwargs)
+            prj.write_bytes(b"source edited while writing copy")
+            return written
+
+        monkeypatch.setattr(ws_mod, "atomic_copy_file", edit_source_after_copy)
+    else:
+        original_replace = os.replace
+
+        def locked_replace(src: Path, dst: Path) -> None:
+            if dst == prj.parent / filename:
+                raise PermissionError("locked")
+            original_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", locked_replace)
+    with pytest.raises(WorkspaceConsolidationError, match="Recovery folder") as err:
+        wm.consolidate(1, plan)
+    (recovered,) = (wm.run_dir / "_pending_copyback").glob(f"*/{filename}")
+    assert str(recovered.parent) in str(err.value)
+    assert recovered.read_bytes() == b"new result"
+    assert (prj.parent / filename).read_bytes() == b"STALE-P01-HDF"
+    wm.cleanup(1)
+    wm.close()
+    assert recovered.is_file()
+
+
+@pytest.mark.parametrize("mode", [OutputMode.IN_PLACE, OutputMode.WORKING_COPY])
+@pytest.mark.parametrize(
+    ("output", "second_plan", "routed"),
+    [
+        ("dss", "", False),
+        ("Result.dss", "DSS File=RESULT.dss\n", True),
+        ("Boundary.dss", "", True),
+        ("DSS/Observed.dss", "", True),
+    ],
+)
+def test_dss_copyback_uses_plan_declarations_and_protects_inputs(
+    tmp_path: Path, mode: OutputMode, output: str, second_plan: str, routed: bool
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    with (prj.parent / "Coastal.p01").open("a", encoding="utf-8") as plan:
+        plan.write(f"DSS File={output}\n")
+    with (prj.parent / "Coastal.p02").open("a", encoding="utf-8") as plan:
+        plan.write(second_plan)
+    wm = WorkspaceManager(
+        _make_config(prj, tmp_path / "scratch", output_mode=mode, in_place_confirmed=True),
+    )
+    warnings = wm.prepare()
+    assert any("DSS output" in warning for warning in warnings) == routed
+    plan = PlanDescriptor("01")
+    slot = wm.stage(1, plan).parent
+    relative = Path("Coastal.dss" if output == "dss" else output)
+    input_path = prj.parent / relative
+    expected_input = input_path.read_bytes() if input_path.is_file() else None
+    (slot / relative).write_bytes(b"new DSS results")
+    (slot / "Project.dss").write_bytes(b"do not publish")
+    (slot / "Coastal.p01.hdf").write_bytes(b"verified")
+    wm.consolidate(1, plan)
+    target = wm.destination / ("_dss_outputs/p01" if routed else "") / relative
+    assert target.read_bytes() == b"new DSS results"
+    assert (wm.destination / "Project.dss").read_bytes() == b"PROJECT-DSS-SHARED-ORIGINAL"
+    if expected_input is not None:
+        assert (wm.destination / relative).read_bytes() == expected_input
+    wm.reset_slot(1)
+    slot = wm.stage(1, plan).parent
+    assert not (slot / "_dss_outputs").exists()
+    if expected_input is None:
+        assert not (slot / relative).exists()
+    wm.cleanup(1)
+    wm.close()
+
+
+def test_external_dss_input_is_rewritten_only_in_private_model(tmp_path: Path) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    external = tmp_path / "external.dss"
+    external.write_bytes(b"boundary records")
+    flow = prj.parent / "Coastal.u01"
+    original = b"Use DSS=True\nDSS File=..\\external.dss\n"
+    flow.write_bytes(original)
+    wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", import_external_inputs=True))
+    wm.prepare()
+    slot = wm.stage(1, PlanDescriptor("01", input_files=(external,))).parent
+    assert b"..\\external.dss" not in (slot / flow.name).read_bytes()
+    (imported,) = slot.glob("_external_inputs/*/external.dss")
+    assert imported.read_bytes() == external.read_bytes()
+    assert flow.read_bytes() == original
+    wm.cleanup(1)
+    wm.close()
+
+
+def test_in_place_rejects_changed_external_boundary_and_keeps_results(tmp_path: Path) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    external = tmp_path / "boundary.dss"
+    external.write_bytes(b"original")
+    prj.with_suffix(".u01").write_bytes(b"Use DSS=True\nDSS File=..\\boundary.dss\n")
+    original = _tree_digests(prj.parent)
+    wm = WorkspaceManager(
+        _make_config(
+            prj, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE,
+            in_place_confirmed=True, import_external_inputs=True,
+        )
+    )
+    wm.prepare()
+    plan = PlanDescriptor("01", input_files=(external,))
+    result = wm.stage(1, plan).with_suffix(".p01.hdf")
+    result.write_bytes(b"verified")
+    external.write_bytes(b"new boundary conditions")
+    with pytest.raises(WorkspaceConsolidationError, match="External input changed"):
+        wm.consolidate(1, plan)
+    wm.cleanup(1)
+    wm.close()
+    assert _tree_digests(prj.parent) == original
+    (pending,) = (wm.run_dir / "_pending_copyback").glob(f"*/{result.name}")
+    assert pending.read_bytes() == b"verified"
+
+
+def test_remote_profile_budgets_and_stages_private_static_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    (prj.parent / "Terrain" / "big.tif").write_bytes(b"X" * 1_000_000)
+    cfg = _make_config(
+        prj,
+        tmp_path / "scratch",
+        remote_profile=tmp_path / "remote.json",
+    )
+
+    def reject_junction(target: Path, link: Path) -> None:
+        pytest.fail(f"Remote staging tried to create a link: {link} -> {target}")
+
+    monkeypatch.setattr(ws_mod, "create_junction", reject_junction)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: _DiskUsage(4_000_000, 2_000_000, 2_000_000))
+    with pytest.raises(WorkspacePreflightError, match="Insufficient disk space"):
+        WorkspaceManager(cfg).prepare()
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: _DiskUsage(10_000_000, 0, 10_000_000))
+    wm = WorkspaceManager(cfg)
+    wm.prepare()
+    slot = wm.stage(1, PlanDescriptor("01")).parent
+    assert not is_link_or_junction(slot / "Terrain")
+    assert _tree_digests(slot / "Terrain") == _tree_digests(wm.destination / "Terrain")
+    wm.cleanup(1)
+    wm.close()
+
+
+def test_in_place_rerun_excludes_old_dss_exports_but_keeps_restart_inputs(tmp_path: Path) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    with (prj.parent / "Coastal.p01").open("a", encoding="utf-8") as plan:
+        plan.write("DSS Export Filename=Export.dss\n")
+    with (prj.parent / "Coastal.u01").open("a", encoding="utf-8") as flow:
+        flow.write("Use Restart=True\nRestart Filename=Coastal.p01.rst\n")
+    export = prj.parent / "Export.dss"
+    export.write_bytes(b"previous export")
+    restart = prj.parent / "Coastal.p01.rst"
+    restart.write_bytes(b"input restart")
+    for folder in ("_dss_outputs/p02", "_pending_copyback/p02", "_failed_workers/p02"):
+        artifact = prj.parent / folder / "old.dss"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_bytes(b"old runner artifact")
+    wm = WorkspaceManager(
+        _make_config(
+            prj, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE, in_place_confirmed=True
+        )
+    )
+    wm.prepare()
+    plan = PlanDescriptor("01", input_files=(export, restart))
+    slot = wm.stage(1, plan).parent
+    assert not any(path.name.startswith("_") for path in slot.iterdir())
+    assert not (slot / export.name).exists()
+    assert (slot / restart.name).read_bytes() == b"input restart"
+    (slot / restart.name).write_bytes(b"new restart")
+    (slot / export.name).write_bytes(b"updated export")
+    (slot / "Coastal.p01.hdf").write_bytes(b"updated plan HDF")
+    wm.consolidate(1, plan)
+    assert export.read_bytes() == b"updated export"
+    assert restart.read_bytes() == b"input restart"
+    wm.cleanup(1)
+    wm.close()

@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+from threading import Event
+from time import monotonic
 
+import h5py
+import numpy as np
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThreadPool
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QPushButton
 
+from ras_parallel_runner.engine.qa_details import load_qa_details
 from ras_parallel_runner.models import (
     ExistingResultStatus,
     PlanDescriptor,
@@ -399,5 +405,199 @@ def test_qa_dialog_uses_plain_text_for_external_labels(qapp) -> None:
 
         assert dlg.copy_msgs_btn.text() == "Copy Messages"
         assert "Line 1: <tag> literal" in dlg.messages_edit.toPlainText()
+    finally:
+        dlg.close()
+
+
+def _wait_for(predicate) -> None:
+    deadline = monotonic() + 5
+    while not predicate():
+        assert monotonic() < deadline, "Timed out waiting for Qt details worker"
+        QTest.qWait(10)
+
+
+@pytest.mark.gui
+@pytest.mark.parametrize("state", [PlanState.PENDING, PlanState.COMPLETED, PlanState.FAILED])
+def test_load_details_shows_selected_hdf_log_volume_and_runtime(
+    qapp, tmp_path: Path, state: PlanState
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    selected = source if state is PlanState.PENDING else tmp_path
+    hdf = selected / "Model.p01.hdf"
+    log = "First <tag> line\n" + ("some computation output\n" * 3000) + "Final line\n"
+    with h5py.File(hdf, "w") as handle:
+        summary = handle.create_group("Results/Summary")
+        summary["Compute Messages (text)"] = log
+        summary["Compute Processes"] = np.array(
+            [(b"Preprocessing Geometry", 1.5), (b"Unsteady Flow Computations", 70.0),
+             (b"Post Processor", 0.25)],
+            dtype=[("Process", "S32"), ("Compute Time (s)", "f8")],
+        )
+        unsteady = handle.create_group("Results/Unsteady/Summary")
+        unsteady.attrs.update({"Maximum WSEL Error": 0.125, "Maximum Iterations": 13})
+        volume = unsteady.create_group("Volume Accounting")
+        volume.attrs.update({"Error Percent": 0.5, "Vol Accounting in": "Acre Feet"})
+
+    source_hdf = source / hdf.name
+    if selected != source:
+        source_hdf.write_bytes(b"stale source")
+    qa = PlanQaMetrics(compute_messages_tail=["Saved tail"])
+    if state is PlanState.COMPLETED:
+        qa.output_hdf = hdf
+    if state is PlanState.FAILED:
+        qa.retained_worker_dir = selected
+    job = PlanJob(
+        PlanDescriptor(plan_number="01", plan_file=source / "Model.p01", hdf_file=source_hdf),
+        state=state, qa=qa,
+    )
+    dlg = PlanQaDialog(job, is_metric=False, max_vol_warn=1.0, max_wsel_warn=0.1)
+    try:
+        assert dlg.messages_edit.toPlainText() == "Saved tail"
+        assert dlg.full_messages_edit.toPlainText() == ""
+        dlg.tabs.setCurrentIndex(1)
+        dlg.load_details_btn.click()
+        _wait_for(dlg.load_details_btn.isEnabled)
+        assert str(hdf) in dlg.log_source.text()
+        assert dlg.full_messages_edit.toPlainText().startswith("First <tag> line")
+        assert dlg.next_log_btn.isEnabled()
+        dlg.next_log_btn.click()
+        assert dlg.full_messages_edit.toPlainText().endswith("Final line\n")
+        dlg.copy_full_log_btn.click()
+        assert qapp.clipboard().text() == log
+        assert dlg.messages_edit.toPlainText() == "Saved tail"
+        assert dlg.volume_table.item(0, 1).text() == "0.5"
+        runtime = {
+            dlg.runtime_table.item(i, 0).text(): dlg.runtime_table.item(i, 1).text()
+            for i in range(dlg.runtime_table.rowCount())
+        }
+        assert runtime["Geometry preprocessor"] == "1.5 s"
+        assert runtime["Unsteady flow"] == "70 s"
+        assert runtime["Post-processing"] == "0.25 s"
+        assert runtime["Maximum WSEL Error"] == "0.125"
+        assert runtime["Maximum Iterations"] == "13"
+    finally:
+        dlg.close()
+
+
+@pytest.mark.gui
+@pytest.mark.parametrize("corrupt_hdf", [False, True])
+def test_failed_details_fall_back_to_only_this_plans_retained_text_log(
+    qapp, tmp_path: Path, corrupt_hdf: bool
+) -> None:
+    if corrupt_hdf:
+        (tmp_path / "Model.p01.hdf").write_bytes(b"broken HDF")
+    (tmp_path / "Model.p02.computeMsgs.txt").write_text("Wrong plan\n", encoding="utf-8")
+    (tmp_path / "Other.p01.computeMsgs.txt").write_text("Wrong project\n", encoding="utf-8")
+    (tmp_path / "Model.p01.computeMsgs.txt").write_bytes(b"Bad binary\0\0")
+    (tmp_path / "Model.bco01").write_text("Solver failed: WSEL < 0\n", encoding="utf-16")
+    dlg = PlanQaDialog(
+        PlanJob(
+            PlanDescriptor(plan_number="01", plan_file=Path("Model.p01")),
+            state=PlanState.FAILED,
+            qa=PlanQaMetrics(retained_worker_dir=tmp_path, summary_message="Run failed"),
+        ),
+        is_metric=False, max_vol_warn=1.0, max_wsel_warn=0.1,
+    )
+    try:
+        dlg.load_details_btn.click()
+        _wait_for(dlg.load_details_btn.isEnabled)
+        assert dlg.full_messages_edit.toPlainText() == "Solver failed: WSEL < 0\n"
+        assert "Model.bco01" in dlg.log_source.text()
+        assert "binary data" in dlg.details_status.text()
+        if corrupt_hdf:
+            assert "Could not read HDF" in dlg.details_status.text()
+        assert dlg.summary_label.text() == "Run failed"
+    finally:
+        dlg.close()
+
+
+@pytest.mark.gui
+@pytest.mark.parametrize("action", ["cancel", "close", "destroy"])
+def test_details_cancel_or_close_while_worker_is_busy(
+    qapp, tmp_path: Path, monkeypatch, action: str
+) -> None:
+    started = Event()
+    finish = Event()
+    observed_cancel = Event()
+
+    def delayed_load(hdf_path, *, cancel, **kwargs):
+        started.set()
+        if finish.wait(5) and cancel.is_set():
+            observed_cancel.set()
+        return load_qa_details(hdf_path, cancel=cancel, **kwargs)
+
+    monkeypatch.setattr("ras_parallel_runner.ui.qa_dialog.load_qa_details", delayed_load)
+    dlg = PlanQaDialog(
+        PlanJob(PlanDescriptor(plan_number="01", hdf_file=tmp_path / "Model.p01.hdf")),
+        is_metric=False, max_vol_warn=1.0, max_wsel_warn=0.1,
+    )
+    dlg.show()
+    try:
+        dlg.load_details_btn.click()
+        _wait_for(started.is_set)
+        assert not dlg.load_details_btn.isEnabled()
+        if action == "close":
+            dlg.close()
+            assert not dlg.isVisible()
+        elif action == "destroy":
+            dlg.deleteLater()
+        else:
+            dlg.cancel_details_btn.click()
+            assert "Cancelling" in dlg.details_status.text()
+        if action == "destroy":
+            _wait_for(dlg._details_cancel.is_set)
+        finish.set()
+        _wait_for(observed_cancel.is_set)
+        if action == "cancel":
+            _wait_for(dlg.load_details_btn.isEnabled)
+            assert dlg.details_status.text() == "Details load cancelled."
+            assert dlg.full_messages_edit.toPlainText() == ""
+    finally:
+        finish.set()
+        assert QThreadPool.globalInstance().waitForDone(5000)
+        if action == "cancel":
+            dlg.close()
+
+
+@pytest.mark.gui
+@pytest.mark.parametrize(
+    ("value", "is_metric", "expected"),
+    [
+        (0.0, False, "0.0000 ft"),
+        (-0.0, True, "0.0000 m"),
+        (0.00999765, False, "0.00999765 ft"),
+        (-0.055, True, "-0.0550 m"),
+        (1e-5, False, "1e-05 ft"),
+    ],
+)
+def test_wsel_precision_consistent_across_qa_cell_tooltip_and_dialog(
+    qapp, value: float, is_metric: bool, expected: str
+) -> None:
+    desc = PlanDescriptor(plan_number="01", plan_title="WSEL Precision")
+    qa = PlanQaMetrics(completion_verified=True, volume_error_pct=0.0, max_wsel_error=value)
+    job = PlanJob(descriptor=desc, state=PlanState.COMPLETED_WITH_WARNINGS, qa=qa)
+
+    # Table cell formatting when value exceeds threshold
+    if value != 0.0:
+        cell = format_qa_cell(job, is_metric=is_metric, max_vol_warn=1.0, max_wsel_warn=0.0)
+        assert cell == f"WSEL {expected}"
+
+    # Table tooltip formatting
+    model = PlanTableModel()
+    model.set_plans([desc], is_metric=is_metric, max_vol_warn=1.0, max_wsel_warn=0.0)
+    model_job = model.job_for_plan("01")
+    assert model_job is not None
+    model_job.state = PlanState.COMPLETED_WITH_WARNINGS
+    model_job.qa = qa
+    tooltip = model.data(
+        model.index(0, PlanTableModel.COL_QA), Qt.ItemDataRole.ToolTipRole
+    )
+    assert f"Max WSEL Err {expected}" in tooltip
+
+    # QA dialog metric card formatting
+    dlg = PlanQaDialog(job, is_metric=is_metric, max_vol_warn=1.0, max_wsel_warn=0.0)
+    try:
+        assert expected in _all_label_texts(dlg)
     finally:
         dlg.close()

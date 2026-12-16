@@ -8,6 +8,7 @@ import os
 import struct
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import psutil
 
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 _BYTES_PER_GB = float(1024**3)
 _SEVERITY_ORDER = {"green": 0, "amber": 1, "red": 2}
+_LINUX_CPU_ROOT = Path("/sys/devices/system/cpu")
 
 
 @dataclass(frozen=True)
@@ -54,64 +56,82 @@ def _detect_hybrid_core_counts_windows() -> tuple[int | None, int | None]:
         return None, None
 
     try:
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        get_cpu_sets = kernel32.GetSystemCpuSetInformation
-        get_cpu_sets.argtypes = [
-            ctypes.c_void_p,
-            wintypes.ULONG,
-            ctypes.POINTER(wintypes.ULONG),
-            wintypes.HANDLE,
-            wintypes.ULONG,
-        ]
-        get_cpu_sets.restype = wintypes.BOOL
-
-        returned_length = wintypes.ULONG(0)
-        get_cpu_sets(None, 0, ctypes.byref(returned_length), None, 0)
-        buf_size = returned_length.value
-        if buf_size == 0:
-            return None, None
-
-        buffer = ctypes.create_string_buffer(buf_size)
-        ok = get_cpu_sets(buffer, buf_size, ctypes.byref(returned_length), None, 0)
-        if not ok:
-            return None, None
-
-        raw = buffer.raw[: returned_length.value]
-        return _parse_cpu_set_buffer(raw)
+        return _parse_cpu_set_buffer(_read_windows_cpu_sets())
     except Exception as exc:  # pragma: no cover - defensive fallback
         logger.debug("Hybrid CPU core detection skipped: %s", exc)
         return None, None
 
 
-def _parse_cpu_set_buffer(raw: bytes) -> tuple[int | None, int | None]:
-    """Parse raw SYSTEM_CPU_SET_INFORMATION records into ``(p_cores, e_cores)``."""
-    core_efficiency: dict[tuple[int, int], int] = {}
-    offset = 0
-    total_len = len(raw)
+def _read_windows_cpu_sets() -> bytes:
+    from ctypes import wintypes
 
-    while offset + 8 <= total_len:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_cpu_sets = kernel32.GetSystemCpuSetInformation
+    get_cpu_sets.argtypes = [
+        ctypes.c_void_p,
+        wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+        wintypes.HANDLE,
+        wintypes.ULONG,
+    ]
+    get_cpu_sets.restype = wintypes.BOOL
+
+    returned_length = wintypes.ULONG(0)
+    get_cpu_sets(None, 0, ctypes.byref(returned_length), None, 0)
+    buf_size = returned_length.value
+    if buf_size == 0:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    buffer = ctypes.create_string_buffer(buf_size)
+    if not get_cpu_sets(buffer, buf_size, ctypes.byref(returned_length), None, 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return buffer.raw[: returned_length.value]
+
+
+@dataclass(frozen=True)
+class _WindowsCpuSet:
+    group: int
+    logical_index: int
+    core_index: int
+    efficiency_class: int
+    flags: int
+
+
+def _cpu_set_records(raw: bytes) -> list[_WindowsCpuSet]:
+    records: list[_WindowsCpuSet] = []
+    offset = 0
+    while offset < len(raw):
+        if offset + 8 > len(raw):
+            raise ValueError("truncated Win32 CPU set header")
         size, info_type = struct.unpack_from("<II", raw, offset)
-        if size == 0 or offset + size > total_len:
-            break
-        # CpuSetInformation == 0; EfficiencyClass sits at offset + 18.
-        if info_type == 0 and size >= 20:
+        if size < 8 or offset + size > len(raw):
+            raise ValueError("invalid Win32 CPU set record size")
+        if info_type == 0:
+            if size < 20:
+                raise ValueError("truncated Win32 CPU set record")
             (
                 _cpu_id,
                 group,
-                _logical_idx,
-                core_idx,
+                logical_index,
+                core_index,
                 _llc_idx,
                 _numa_idx,
                 efficiency_class,
-            ) = struct.unpack_from("<IHBBBBB", raw, offset + 8)
-            core_key = (group, core_idx)
-            # Keep the max efficiency class seen for a physical core.
-            prev = core_efficiency.get(core_key)
-            if prev is None or efficiency_class > prev:
-                core_efficiency[core_key] = efficiency_class
+                flags,
+            ) = struct.unpack_from("<IHBBBBBB", raw, offset + 8)
+            records.append(
+                _WindowsCpuSet(group, logical_index, core_index, efficiency_class, flags)
+            )
         offset += size
+    return records
+
+
+def _parse_cpu_set_buffer(raw: bytes) -> tuple[int | None, int | None]:
+    """Parse raw SYSTEM_CPU_SET_INFORMATION records into ``(p_cores, e_cores)``."""
+    core_efficiency: dict[tuple[int, int], int] = {}
+    for cpu in _cpu_set_records(raw):
+        core_key = (cpu.group, cpu.core_index)
+        core_efficiency[core_key] = max(core_efficiency.get(core_key, 0), cpu.efficiency_class)
 
     distinct_classes = set(core_efficiency.values())
     if len(distinct_classes) < 2:
@@ -121,6 +141,98 @@ def _parse_cpu_set_buffer(raw: bytes) -> tuple[int | None, int | None]:
     p_cores = sum(1 for eff in core_efficiency.values() if eff == max_efficiency)
     e_cores = sum(1 for eff in core_efficiency.values() if eff < max_efficiency)
     return p_cores, e_cores
+
+
+def _windows_physical_cpus() -> dict[int, tuple[int, int]]:
+    """Map available logical CPU IDs to (physical core, efficiency class)."""
+    records = _cpu_set_records(_read_windows_cpu_sets())
+    if any(cpu.group != 0 for cpu in records):
+        raise ValueError("multiple Windows processor groups are unsupported by psutil affinity")
+    available = set(psutil.Process().cpu_affinity())
+    if any(not 0 <= cpu < ctypes.sizeof(ctypes.c_void_p) * 8 for cpu in available):
+        raise ValueError("available processor IDs exceed the Windows affinity mask width")
+    by_id = {cpu.logical_index: cpu for cpu in records}
+    if len(by_id) != len(records) or not available.issubset(by_id):
+        raise ValueError("Win32 CPU topology does not match the process affinity mask")
+    return {
+        cpu: (by_id[cpu].core_index, by_id[cpu].efficiency_class)
+        for cpu in available
+        # Bit 1 indicates a CPU allocated by the OS to a restricted set of processes.
+        if not by_id[cpu].flags & 0b10
+    }
+
+
+def _linux_physical_cpus() -> dict[int, tuple[int, int]]:
+    topology: dict[int, frozenset[int]] = {}
+    for cpu in os.sched_getaffinity(0):
+        # This list includes SMT siblings outside our cpuset; its first CPU is
+        # a stable core identity even if that CPU is unavailable to the process.
+        siblings = (_LINUX_CPU_ROOT / f"cpu{cpu}/topology/thread_siblings_list").read_text().strip()
+        members: set[int] = set()
+        for entry in siblings.split(","):
+            first, _, last = entry.partition("-")
+            members.update(range(int(first), int(last or first) + 1))
+        if cpu not in members:
+            raise ValueError(f"invalid Linux thread sibling list for CPU {cpu}: {siblings}")
+        topology[cpu] = frozenset(members)
+    available = topology.keys()
+    for cpu, siblings in topology.items():
+        if any(topology[sibling] != siblings for sibling in available & siblings):
+            raise ValueError(f"inconsistent Linux thread sibling topology for CPU {cpu}")
+    return {cpu: (min(siblings), 0) for cpu, siblings in topology.items()}
+
+
+def _available_physical_cpus() -> dict[int, tuple[int, int]]:
+    try:
+        if sys.platform == "win32":
+            cpus = _windows_physical_cpus()
+        elif sys.platform == "linux":
+            cpus = _linux_physical_cpus()
+        else:
+            raise ValueError(f"platform {sys.platform!r} is unsupported")
+        if not cpus:
+            raise ValueError("no usable processor IDs reported")
+        return cpus
+    except (AttributeError, OSError, psutil.Error, ValueError) as exc:
+        raise ValueError(f"Disjoint CPU affinity unavailable: {exc}") from exc
+
+
+def disjoint_affinity_masks(workers: int, cores: int) -> tuple[tuple[int, ...], ...]:
+    """Allocate one available logical CPU per physical core, fastest classes first."""
+    if type(workers) is not int or type(cores) is not int or workers < 1 or cores < 1:
+        raise ValueError("workers and cores must both be positive integers")
+    topology = _available_physical_cpus()
+    ordered = sorted(topology, key=lambda cpu: (-topology[cpu][1], cpu))
+    representatives: dict[int, int] = {}
+    for cpu in ordered:
+        physical_core, _ = topology[cpu]
+        representatives.setdefault(physical_core, cpu)
+    available = list(representatives.values())
+    required = workers * cores
+    if required > len(available):
+        raise ValueError(
+            f"Disjoint CPU affinity requires {required} physical cores "
+            f"({workers} workers × {cores} cores), but only {len(available)} are available."
+        )
+    return tuple(tuple(available[start : start + cores]) for start in range(0, required, cores))
+
+
+def validate_disjoint_affinity_masks(masks: tuple[tuple[int, ...], ...], cores: int) -> None:
+    """Reject stale or overlapping preflight masks, including distinct SMT sibling IDs."""
+    topology = _available_physical_cpus()
+    assigned_cores: set[int] = set()
+    for mask in masks:
+        if len(mask) != cores:
+            raise ValueError(f"Each disjoint CPU affinity mask must contain {cores} processor IDs.")
+        for cpu in mask:
+            if type(cpu) is not int or cpu not in topology:
+                raise ValueError(f"Disjoint CPU affinity processor ID {cpu!r} is unavailable.")
+            physical_core, _ = topology[cpu]
+            if physical_core in assigned_cores:
+                raise ValueError(
+                    f"Disjoint CPU affinity masks overlap on a physical core (CPU {cpu})."
+                )
+            assigned_cores.add(physical_core)
 
 
 def detect_hardware() -> HardwareInfo:

@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
 
 import h5py
 import numpy as np
 import pytest
 
-from ras_parallel_runner.engine.hdf_qa import DEFAULT_TAIL_LINES, classify_qa, inspect_hdf
+from ras_parallel_runner.engine.hdf_qa import (
+    DEFAULT_TAIL_LINES,
+    _inspect_hdf,
+    classify_qa,
+    inspect_hdf,
+)
 from ras_parallel_runner.models import BatchConfig, PlanQaMetrics, PlanState
 
 
@@ -38,9 +44,11 @@ def _write_unsteady_hdf(
     plan_title: str = "100yr Existing",
     geom_ms: float | None = 1500.0,
     unsteady_ms: float | None = 6200.0,
+    postprocess_ms: float | None = None,
     complete_ms: float | None = None,
     volume_error_pct: float | None = 0.05,
     max_wsel_error: float | None = 0.02,
+    max_iterations: int | None = None,
     include_plan_info: bool = True,
     include_compute_processes: bool = True,
     include_unsteady_summary: bool = True,
@@ -62,6 +70,8 @@ def _write_unsteady_hdf(
                 rows.append((b"Preprocessing Geometry", b"Sample.g01.hdf", geom_ms))
             if unsteady_ms is not None:
                 rows.append((b"Unsteady Flow Computations", b"Sample.p01.hdf", unsteady_ms))
+            if postprocess_ms is not None:
+                rows.append((b"Post-Processing", b"Sample.p01.hdf", postprocess_ms))
             if complete_ms is not None:
                 rows.append((b"Complete Process", b"Sample.p01.hdf", complete_ms))
             if rows:
@@ -78,6 +88,8 @@ def _write_unsteady_hdf(
             unsteady = handle.create_group("Results/Unsteady/Summary")
             if max_wsel_error is not None:
                 unsteady.attrs["Maximum WSEL Error"] = float(max_wsel_error)
+            if max_iterations is not None:
+                unsteady.attrs["Maximum Iterations"] = max_iterations
             if include_volume_accounting:
                 vol = unsteady.create_group("Volume Accounting")
                 if volume_error_pct is not None:
@@ -141,10 +153,47 @@ def test_inspect_hdf_complete_unsteady_clean_and_readonly(tmp_path: Path) -> Non
     assert metrics.max_wsel_error == pytest.approx(0.015)
     assert metrics.geompre_seconds == pytest.approx(1.25)
     assert metrics.solver_seconds == pytest.approx(6.0)
+    assert metrics.unsteady_seconds == pytest.approx(4.75)
+    assert metrics.postprocess_seconds is None
+    assert metrics.max_iterations is None
     assert "Verified Complete Process" in metrics.summary_message
     assert metrics.compute_messages_tail[-1] == "Complete Process"
 
     assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED
+
+
+def test_inspect_hdf_exact_stage_durations_and_iterations(tmp_path: Path) -> None:
+    path = tmp_path / "Stages.p01.hdf"
+    _write_unsteady_hdf(
+        path, messages="Complete Process\n", geom_ms=1500, unsteady_ms=6100,
+        postprocess_ms=250, complete_ms=9000, max_iterations=12,
+    )
+    metrics = inspect_hdf(path)
+    assert metrics.solver_seconds == 9.0
+    assert metrics.geompre_seconds == 1.5
+    assert metrics.unsteady_seconds == 6.1
+    assert metrics.postprocess_seconds == 0.25
+    assert metrics.max_iterations == 12
+
+
+def test_inspect_hdf_reads_second_based_process_table_without_plan_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "Partial.p01.hdf"
+    with h5py.File(path, "w") as handle:
+        summary = handle.create_group("Results/Summary")
+        summary["Compute Messages (text)"] = [b"First record", b"Complete Process"]
+        summary["Compute Processes"] = np.array(
+            [(b"Unsteady Flow Computations", 2.5), (b"Post Processor", 0)],
+            dtype=[("Process", "S32"), ("Compute Time (s)", "f8")],
+        )
+        unsteady = handle.create_group("Results/Unsteady/Summary")
+        unsteady.attrs["Maximum Iterations"] = 4.5
+    metrics = inspect_hdf(path)
+    assert metrics.completion_verified
+    assert metrics.compute_messages_tail == ["First record", "Complete Process"]
+    assert metrics.geompre_seconds is None
+    assert metrics.solver_seconds == metrics.unsteady_seconds == 2.5
+    assert metrics.postprocess_seconds == 0.0
+    assert metrics.max_iterations is None
 
 
 @pytest.mark.parametrize(
@@ -294,6 +343,7 @@ def test_inspect_hdf_falls_back_to_compute_messages_runtime_and_vol_error(tmp_pa
     assert metrics.completion_verified is True
     assert metrics.geompre_seconds == pytest.approx(5.0)
     assert metrics.solver_seconds == pytest.approx(47.0)
+    assert metrics.unsteady_seconds == pytest.approx(42.0)
     assert metrics.volume_error_pct == pytest.approx(0.42)
     assert metrics.max_wsel_error is None
     assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED
@@ -312,6 +362,50 @@ def test_inspect_hdf_tail_truncation_and_trailing_blank_stripping(tmp_path: Path
     assert len(metrics.compute_messages_tail) == DEFAULT_TAIL_LINES
     assert metrics.compute_messages_tail[-1] == "Complete Process"
     assert metrics.compute_messages_tail[0] == f"Step line {80 - DEFAULT_TAIL_LINES + 1}"
+
+
+@pytest.mark.parametrize("field", ["volume_error_pct", "max_wsel_error"])
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf")])
+def test_explicit_nonfinite_hdf_metric_is_not_clean(
+    tmp_path: Path, field: str, invalid: float
+) -> None:
+    path = tmp_path / "Sample.p01.hdf"
+    _write_unsteady_hdf(path, messages="Complete Process\n", **{field: invalid})
+    metrics = inspect_hdf(path)
+    assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED_WITH_WARNINGS
+    assert "non-finite" in metrics.summary_message
+
+
+@pytest.mark.parametrize(("value", "warning"), [("NaN", True), ("-Inf", True), ("N/A", False)])
+def test_hdf_text_metric_distinguishes_nonfinite_from_unavailable(
+    tmp_path: Path, value: str, warning: bool
+) -> None:
+    path = tmp_path / "Sample.p01.hdf"
+    _write_unsteady_hdf(path, messages="Complete Process\n", volume_error_pct=None)
+    with h5py.File(path, "a") as handle:
+        handle["Results/Unsteady/Summary"].attrs["Maximum WSEL Error"] = np.bytes_(value)
+    metrics = inspect_hdf(path)
+    expected = PlanState.COMPLETED_WITH_WARNINGS if warning else PlanState.COMPLETED
+    assert classify_qa(metrics, _make_config(tmp_path)) is expected
+
+
+@pytest.mark.parametrize(
+    ("solution", "verified"),
+    [
+        ("Unsteady Not Successful", False),
+        ("Unsteady did not converge", False),
+        ("Unsteady Completed without Errors", True),
+        ("Unsteady Finished with 10 Errors", False),
+    ],
+)
+def test_solution_text_distinguishes_failure_from_no_errors(
+    tmp_path: Path, solution: str, verified: bool
+) -> None:
+    path = tmp_path / "Sample.p01.hdf"
+    _write_unsteady_hdf(path, messages="Complete Process\n")
+    with h5py.File(path, "a") as handle:
+        handle["Results/Unsteady/Summary"].attrs["Solution"] = solution
+    assert inspect_hdf(path).completion_verified is verified
 
 
 def test_classify_qa_thresholds_boundaries_and_non_finite(tmp_path: Path) -> None:
@@ -495,3 +589,118 @@ def test_inspect_hdf_negative_completion_flag_and_positive_flags_with_post_stead
     pos_metrics = inspect_hdf(pos_hdf)
     assert pos_metrics.completion_verified is True
     assert classify_qa(pos_metrics, _make_config(tmp_path)) is PlanState.COMPLETED
+
+
+_OMP_182 = "OMP: Warning #182: OMP_PLACES: ignored because KMP_AFFINITY has been defined"
+
+
+@pytest.mark.parametrize(
+    "omp_line",
+    [
+        _OMP_182,
+        f"  {_OMP_182}  \r",
+        "\tOMP:  Warning\t#182: OMP_PLACES:  ignored because KMP_AFFINITY has been defined\t",
+    ],
+)
+def test_omp_182_filtered_only_when_scoped_and_tail_preserved(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, omp_line: str
+) -> None:
+    hdf_path = tmp_path / "OmpNotice.p01.hdf"
+    _write_unsteady_hdf(hdf_path, messages=f"Unsteady\n{omp_line}\nComplete Process\n")
+    digest = hashlib.sha256(hdf_path.read_bytes()).hexdigest()
+
+    standalone = inspect_hdf(hdf_path)
+    assert standalone.warning_count == 1
+    assert classify_qa(standalone, _make_config(tmp_path)) is PlanState.COMPLETED_WITH_WARNINGS
+
+    with caplog.at_level(logging.INFO, logger="ras_parallel_runner.engine.hdf_qa"):
+        scoped = _inspect_hdf(hdf_path, ignore_expected_omp_affinity_warning=True)
+
+    assert hashlib.sha256(hdf_path.read_bytes()).hexdigest() == digest
+    assert (scoped.completion_verified, scoped.warning_count, scoped.error_count) == (True, 0, 0)
+    assert classify_qa(scoped, _make_config(tmp_path)) is PlanState.COMPLETED
+    assert omp_line.rstrip() in scoped.compute_messages_tail
+    assert any("OMP #182" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("messages", "vol_err", "expected_state", "expected_warns", "snippet", "check_mixed_omp"),
+    [
+        (
+            f"{_OMP_182}\nWARNING: Max iterations at cell 42\nComplete Process\n",
+            0.01, PlanState.COMPLETED_WITH_WARNINGS, 1, "WARNING: Max iterations at cell 42", True,
+        ),
+        (
+            f"{_OMP_182}\nERROR: Unsteady flow simulation failed to converge\nComplete Process\n",
+            0.01, PlanState.FAILED, 0, "error", False,
+        ),
+        (f"{_OMP_182}\n", 0.01, PlanState.FAILED, 0, "Complete Process", False),
+        (
+            f"{_OMP_182}\nComplete Process\n",
+            2.5, PlanState.COMPLETED_WITH_WARNINGS, 0, "volume error", False,
+        ),
+        (
+            f"{_OMP_182.replace('#182', '#181')}\nComplete Process\n",
+            0.01, PlanState.COMPLETED_WITH_WARNINGS, 1, "Warning #181", False,
+        ),
+        (
+            f"{_OMP_182.replace('OMP_PLACES', 'OMP_PROC_BIND')}\nComplete Process\n",
+            0.01, PlanState.COMPLETED_WITH_WARNINGS, 1, "OMP_PROC_BIND", False,
+        ),
+        (
+            f"Note: {_OMP_182}\nComplete Process\n",
+            0.01, PlanState.COMPLETED_WITH_WARNINGS, 1, f"Note: {_OMP_182}", False,
+        ),
+        (
+            f"{_OMP_182}.\nComplete Process\n",
+            0.01, PlanState.COMPLETED_WITH_WARNINGS, 1, f"{_OMP_182}.", False,
+        ),
+        (
+            f"{_OMP_182.replace('Warning', 'Error')}\nComplete Process\n",
+            0.01, PlanState.FAILED, 0, "OMP: Error #182", False,
+        ),
+    ],
+)
+def test_omp_182_filter_preserves_other_warnings_errors_completion_thresholds_and_near_misses(
+    tmp_path: Path,
+    messages: str,
+    vol_err: float,
+    expected_state: PlanState,
+    expected_warns: int,
+    snippet: str,
+    check_mixed_omp: bool,
+) -> None:
+    hdf_path = tmp_path / "Case.p01.hdf"
+    _write_unsteady_hdf(hdf_path, messages=messages, volume_error_pct=vol_err)
+    metrics = _inspect_hdf(
+        hdf_path, max_vol_error_pct_warn=1.0, ignore_expected_omp_affinity_warning=True
+    )
+    assert metrics.warning_count == expected_warns
+    assert classify_qa(metrics, _make_config(tmp_path)) is expected_state
+    assert snippet.lower() in metrics.summary_message.lower()
+    if check_mixed_omp:
+        assert _OMP_182 not in metrics.summary_message
+        assert _OMP_182 in metrics.compute_messages_tail
+
+
+def test_completing_geometry_does_not_populate_geompre_on_reused_geometry(tmp_path: Path) -> None:
+    reused_hdf, processed_hdf = tmp_path / "Muncie.p02.hdf", tmp_path / "Muncie.p01.hdf"
+    header = "Computations Summary\nComputation Task\tTime(hh:mm:ss)\n"
+    _write_unsteady_hdf(
+        reused_hdf,
+        messages=f"{header}Completing Geometry, Flow and Plan\t       1\nComplete Process\n",
+        geom_ms=None, unsteady_ms=12000.0, postprocess_ms=1062.0, complete_ms=15546.0,
+    )
+    reused = inspect_hdf(reused_hdf)
+    assert reused.completion_verified and reused.geompre_seconds is None
+    assert reused.solver_seconds == pytest.approx(15.546)
+
+    _write_unsteady_hdf(
+        processed_hdf,
+        messages=(
+            f"{header}Completing Geometry, Flow and Plan\t       1\n"
+            "Preprocessing Geometry\t<1\nComplete Process\n"
+        ),
+        geom_ms=859.0, unsteady_ms=11812.0, postprocess_ms=969.0, complete_ms=16078.0,
+    )
+    assert inspect_hdf(processed_hdf).geompre_seconds == pytest.approx(0.859)

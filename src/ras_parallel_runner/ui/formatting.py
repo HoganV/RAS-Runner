@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ras_parallel_runner.models import ExistingResultStatus, PlanDescriptor, PlanJob, PlanState
+from ras_parallel_runner.models.plan import format_wsel_number, metric_needs_review
 
 DEFAULT_VOL_ERROR_PCT_WARN = 1.0
 DEFAULT_WSEL_ERROR_WARN_US = 0.10
@@ -18,7 +19,7 @@ _FLOW_SUFFIX_RE = re.compile(r"^\.([fuq])(\d+)$", re.IGNORECASE)
 
 
 def default_wsel_threshold(is_metric: bool) -> float:
-    """Return the roadmap section 3.8 default WSEL warning threshold for project units."""
+    """Return the default WSEL warning threshold for project units."""
     return DEFAULT_WSEL_ERROR_WARN_METRIC if is_metric else DEFAULT_WSEL_ERROR_WARN_US
 
 
@@ -29,7 +30,7 @@ def wsel_unit_label(is_metric: bool) -> str:
 
 def format_duration(seconds: float | None) -> str:
     """Format elapsed seconds as MM:SS or H:MM:SS."""
-    if seconds is None or seconds < 0:
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
         return "--:--"
     total = int(round(seconds))
     hours, rem = divmod(total, 3600)
@@ -80,11 +81,11 @@ def flow_component_tag(desc: PlanDescriptor) -> str:
 
 
 def format_wsel(value: float | None, is_metric: bool) -> str:
-    """Format a WSEL error value with native units."""
-    if value is None:
+    """Format a WSEL error value with native units and at least 4 fractional places."""
+    text = format_wsel_number(value)
+    if text == "--":
         return "--"
-    unit = wsel_unit_label(is_metric)
-    return f"{value:.3f} {unit}" if is_metric else f"{value:.2f} {unit}"
+    return f"{text} {wsel_unit_label(is_metric)}"
 
 
 def format_volume_error(value: float | None) -> str:
@@ -265,10 +266,12 @@ def format_qa_cell(
         return "OK"
     if state is PlanState.COMPLETED_WITH_WARNINGS:
         reasons: list[str] = []
-        if qa.volume_error_pct is not None and abs(qa.volume_error_pct) > max_vol_warn:
-            reasons.append(f"Vol {format_volume_error(qa.volume_error_pct)}")
-        if qa.max_wsel_error is not None and qa.max_wsel_error > wsel_limit:
-            reasons.append(f"WSEL {format_wsel(qa.max_wsel_error, is_metric)}")
+        if metric_needs_review(qa.volume_error_pct, max_vol_warn):
+            vol = format_volume_error(qa.volume_error_pct)
+            reasons.append("Vol invalid" if vol == "--" else f"Vol {vol}")
+        if metric_needs_review(qa.max_wsel_error, wsel_limit):
+            wsel = format_wsel(qa.max_wsel_error, is_metric)
+            reasons.append("WSEL invalid" if wsel == "--" else f"WSEL {wsel}")
         if qa.warning_count > 0:
             reasons.append(f"{qa.warning_count} warn")
         return ", ".join(reasons) if reasons else "Warn"

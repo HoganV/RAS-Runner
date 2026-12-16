@@ -13,6 +13,10 @@ Required environment variables when ``RPR_RUN_INTEGRATION=1``:
 Optional environment variables:
     - ``RPR_MAX_RUNTIME_SECONDS``: Positive per-plan timeout in seconds
       (default: ``600``).
+    - ``RPR_REQUIRE_LIVE_PROGRESS``: Set to ``1`` on long unsteady samples to
+      require multiple distinct progressing ``0 < p < 99`` simulation updates
+      before verification, validate progress against available simulation clocks,
+      and check emitted startup and geometry progress.
 
 Results under ``RPR_TEST_ROOT`` are intentionally retained for post-run review.
 """
@@ -26,6 +30,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +43,7 @@ from ras_parallel_runner.models import (
     OutputMode,
     PlanFinishedEvent,
     PlanJob,
+    PlanProgressEvent,
     PlanQaMetrics,
     PlanState,
     PlanStateEvent,
@@ -47,6 +53,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 APPROVED_SCRATCH_ROOT = (REPO_ROOT / "_scratch").resolve()
 DEFAULT_MAX_RUNTIME_SECONDS = 600.0
 _HASH_CHUNK_BYTES = 1024 * 1024
+_GEOMETRY_STAGE = "Geometry Preprocessor"
+_LIVE_STARTUP_STAGES = {"Preparing", "Starting HEC-RAS", "Running HEC-RAS"}
 
 
 @dataclass(frozen=True)
@@ -100,14 +108,16 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
         return False
 
 
-def _load_integration_params() -> IntegrationParams:
+def _load_integration_params(
+    *, opt_in: str = "RPR_RUN_INTEGRATION", root_var: str = "RPR_TEST_ROOT"
+) -> IntegrationParams:
     """Validate all required integration environment variables or fail clearly."""
     errors: list[str] = []
 
     raw_project = os.environ.get("RPR_PROJECT", "").strip()
     raw_exe = os.environ.get("RPR_RAS_EXE", "").strip()
     raw_plans = os.environ.get("RPR_PLANS", "").strip()
-    raw_test_root = os.environ.get("RPR_TEST_ROOT", "").strip()
+    raw_test_root = os.environ.get(root_var, "").strip()
     raw_timeout = os.environ.get("RPR_MAX_RUNTIME_SECONDS", "").strip()
 
     project_prj: Path | None = None
@@ -140,7 +150,7 @@ def _load_integration_params() -> IntegrationParams:
     test_root: Path | None = None
     if not raw_test_root:
         errors.append(
-            "RPR_TEST_ROOT is required (fresh directory inside the repository's "
+            f"{root_var} is required (fresh directory inside the repository's "
             f"_scratch/ folder, e.g. {APPROVED_SCRATCH_ROOT / 'real_ras_run_01'})."
         )
     else:
@@ -153,15 +163,15 @@ def _load_integration_params() -> IntegrationParams:
             resolved_root, APPROVED_SCRATCH_ROOT
         ):
             errors.append(
-                "RPR_TEST_ROOT must be a subdirectory inside the approved ignored "
+                f"{root_var} must be a subdirectory inside the approved ignored "
                 f"_scratch/ root ({APPROVED_SCRATCH_ROOT}); got: {resolved_root}"
             )
         elif resolved_root.exists():
             if not resolved_root.is_dir():
-                errors.append(f"RPR_TEST_ROOT exists and is not a directory: {resolved_root}")
+                errors.append(f"{root_var} exists and is not a directory: {resolved_root}")
             elif any(resolved_root.iterdir()):
                 errors.append(
-                    "RPR_TEST_ROOT must be a fresh (non-existent or empty) directory; "
+                    f"{root_var} must be a fresh (non-existent or empty) directory; "
                     f"existing files found in: {resolved_root}"
                 )
             else:
@@ -173,7 +183,7 @@ def _load_integration_params() -> IntegrationParams:
         source_dir = project_prj.parent
         if _is_relative_to(test_root, source_dir) or _is_relative_to(source_dir, test_root):
             errors.append(
-                "RPR_TEST_ROOT and RPR_PROJECT directory must be disjoint: "
+                f"{root_var} and RPR_PROJECT directory must be disjoint: "
                 f"test_root={test_root}, source_dir={source_dir}"
             )
 
@@ -195,14 +205,14 @@ def _load_integration_params() -> IntegrationParams:
     if errors:
         bullet_list = "\n".join(f"  - {err}" for err in errors)
         pytest.fail(
-            "Invalid real HEC-RAS integration test configuration (RPR_RUN_INTEGRATION=1):\n"
+            f"Invalid real HEC-RAS integration test configuration ({opt_in}=1):\n"
             f"{bullet_list}\n\n"
             "Expected environment variables:\n"
-            "  RPR_RUN_INTEGRATION=1\n"
+            f"  {opt_in}=1\n"
             "  RPR_PROJECT=<full-path-to-project.prj>\n"
             "  RPR_RAS_EXE=<full-path-to-Ras.exe>\n"
             "  RPR_PLANS=01,02\n"
-            "  RPR_TEST_ROOT=_scratch/<fresh_run_folder>\n"
+            f"  {root_var}=_scratch/<fresh_run_folder>\n"
             "  RPR_MAX_RUNTIME_SECONDS=600  # optional positive timeout",
             pytrace=False,
         )
@@ -348,6 +358,100 @@ def _extract_manifest_records(manifest_data: dict[str, Any]) -> list[dict[str, A
     return [item for item in raw if isinstance(item, dict)]
 
 
+def _assert_scratch_empty(scratch_root: Path) -> None:
+    """Assert a dedicated scratch root contains no leftover run directories."""
+    leftovers = sorted(p.name for p in scratch_root.iterdir()) if scratch_root.exists() else []
+    assert not leftovers, f"Dedicated scratch root not empty ({scratch_root}): {leftovers}"
+
+
+def _collect_live_progress(
+    events: list[object], selected_plans: list[str]
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[PlanProgressEvent]]]:
+    """Summarize progress and retain every unsteady RUNNING update before VERIFYING."""
+    active: dict[str, PlanState | None] = dict.fromkeys(selected_plans)
+    verified: set[str] = set()
+    rows: dict[str, list[PlanProgressEvent]] = {p: [] for p in selected_plans}
+    running_unsteady: dict[str, list[PlanProgressEvent]] = {p: [] for p in selected_plans}
+    for ev in events:
+        if isinstance(ev, PlanStateEvent) and ev.plan_number in active:
+            active[ev.plan_number] = ev.state
+            if ev.state is PlanState.VERIFYING:
+                verified.add(ev.plan_number)
+        elif isinstance(ev, PlanProgressEvent) and ev.plan_number in rows:
+            rows[ev.plan_number].append(ev)
+            if (
+                active[ev.plan_number] is PlanState.RUNNING
+                and ev.plan_number not in verified
+                and ev.stage == "Unsteady Flow Simulation"
+            ):
+                running_unsteady[ev.plan_number].append(ev)
+    out: dict[str, dict[str, Any]] = {}
+    for p in selected_plans:
+        evs = rows[p]
+        pcts = [
+            round(ev.percent, 2)
+            for ev in running_unsteady[p]
+            if ev.percent is not None and 0.0 < ev.percent < 99.0
+        ]
+        head = evs[:: max(1, len(evs) // 10)][:10]
+        sampled = head + ([evs[-1]] if evs and evs[-1] not in head else [])
+        distinct = list(dict.fromkeys(pcts))
+        out[p] = {
+            "events": len(evs),
+            "stages": list(dict.fromkeys(e.stage for e in evs)),
+            "intermediate_sim_percents": distinct[:20],
+            "intermediate_sim_distinct": len(distinct),
+            "progressing": len(distinct) >= 2 and any(b > a for a, b in pairwise(pcts)),
+            "geometry_events": [
+                {
+                    "stage": e.stage,
+                    "percent": e.percent,
+                    "sim_time": e.sim_time,
+                    "eta_seconds": e.eta_seconds,
+                }
+                for e in evs
+                if e.stage == _GEOMETRY_STAGE or e.stage in _LIVE_STARTUP_STAGES
+            ],
+            "samples": [
+                {"stage": e.stage, "percent": e.percent, "sim_time": e.sim_time} for e in sampled
+            ],
+        }
+    return out, running_unsteady
+
+
+def _assert_live_clock_progress(events: list[PlanProgressEvent], plan_file: Path) -> None:
+    """Check each available in-window clock against the emitted simulation percent."""
+    from ras_parallel_runner.engine import progress_parser
+
+    window = progress_parser.parse_plan_simulation_window(plan_file)
+    if window is None:
+        return
+
+    previous_time = window.start
+    for ev in events:
+        parts = ev.sim_time.split()
+        if len(parts) != 2:
+            continue
+        sim_time = progress_parser.parse_hecras_datetime(*parts)
+        if sim_time is None or not window.start <= sim_time <= window.end:
+            continue
+        assert sim_time >= previous_time, (
+            f"Plan p{ev.plan_number} simulation clock went backwards: "
+            f"{previous_time} -> {ev.sim_time!r}"
+        )
+        previous_time = sim_time
+        if ev.percent is None:
+            continue
+        elapsed = (sim_time - window.start).total_seconds()
+        expected = min(99.0, 100.0 * elapsed / window.total_seconds)
+        # The emitted timestamp and percentage should agree to 0.01 percentage points.
+        assert math.isclose(ev.percent, expected, rel_tol=0.0, abs_tol=0.01), (
+            f"Plan p{ev.plan_number} simulation progress mismatch at {ev.sim_time!r}: "
+            f"displayed {ev.percent:.4f}%, expected {expected:.4f}% "
+            f"(plan window {window.start} to {window.end}, capped at 99%)"
+        )
+
+
 @pytest.mark.integration
 def test_parallel_real_ras_acceptance() -> None:
     """Execute an explicit opt-in parallel batch against real HEC-RAS and verify QA/immutability."""
@@ -420,6 +524,9 @@ def test_parallel_real_ras_acceptance() -> None:
 
     try:
         batch_event = batch_scheduler.run()
+        progress_summary, running_unsteady = _collect_live_progress(events, params.selected_plans)
+        progress_path = params.test_root / "live_progress.json"
+        progress_path.write_text(json.dumps(progress_summary, indent=2) + "\n", encoding="utf-8")
 
         # 1. Verify source project directory is strictly immutable.
         source_hashes_after = _hash_directory_tree(source_dir)
@@ -528,6 +635,40 @@ def test_parallel_real_ras_acceptance() -> None:
             )
             assert qa_metrics.error_count == 0, (
                 f"Fresh hdf_qa.inspect_hdf reported {qa_metrics.error_count} errors for p{plan_num}"
+            )
+
+        # 6. Verify dedicated scratch root was emptied on clean success.
+        _assert_scratch_empty(scratch_root)
+
+        # 7. Opt-in startup, geometry, and live simulation progress checks.
+        if os.environ.get("RPR_REQUIRE_LIVE_PROGRESS") == "1":
+            for plan_num, summary in progress_summary.items():
+                for event in summary["geometry_events"]:
+                    detail = f"Plan p{plan_num}: {event}; see {progress_path}"
+                    if event["stage"] == _GEOMETRY_STAGE:
+                        assert event["percent"] not in (0.0, 100.0), (
+                            f"Geometry reported 0% or 100%: {detail}"
+                        )
+                        assert not event["sim_time"] and event["eta_seconds"] is None, (
+                            f"Geometry reported a simulation clock or ETA: {detail}"
+                        )
+                    elif event["percent"] == 0.0:
+                        assert event["sim_time"].strip(), (
+                            f"Startup reported 0% without a simulation clock: {detail}"
+                        )
+
+            unsteady = [
+                p
+                for p in snapshot.plans
+                if p.plan_number in params.selected_plans and not p.is_steady
+            ]
+            assert unsteady, "RPR_REQUIRE_LIVE_PROGRESS=1 requires at least one unsteady plan."
+            for plan in unsteady:
+                if plan.plan_file is not None:
+                    _assert_live_clock_progress(running_unsteady[plan.plan_number], plan.plan_file)
+            assert any(progress_summary[p.plan_number]["progressing"] for p in unsteady), (
+                f"Expected >=2 distinct progressing 0<p<99 simulation updates before VERIFYING "
+                f"for at least one unsteady plan; see {progress_path}"
             )
     except AssertionError as exc:
         diagnostics = _format_failure_diagnostics(

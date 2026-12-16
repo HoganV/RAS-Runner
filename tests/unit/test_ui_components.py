@@ -189,7 +189,7 @@ def test_plan_table_model_event_to_grid_updates_and_qa_units(qapp, tmp_path: Pat
     assert model.data(model.index(1, PlanTableModel.COL_ELAPSED)) == "02:05"
     qa_cell = str(model.data(model.index(1, PlanTableModel.COL_QA)))
     assert "Vol 1.42%" in qa_cell
-    assert "0.055 m" in qa_cell
+    assert "0.0550 m" in qa_cell
     assert "3 warn" in qa_cell
 
     # Skipped and failed transitions
@@ -326,6 +326,19 @@ def test_worker_strip_events_and_card_selection_toggle(qapp) -> None:
         assert card1.progress_bar.maximum() == 100
         assert card1.progress_bar.value() == 46
         assert card1.status_label.text() == "Unsteady (46%)"
+
+        # Redundant plan tag prefix is stripped visually and elision keeps trailing "(N%)"
+        strip.apply_worker_event(
+            WorkerStatusEvent(
+                worker_id=1,
+                plan_number="02",
+                status_text="p02: Unsteady Flow Simulation (46%)",
+            )
+        )
+        assert card1.status_label.text() == "Unsteady Flow Simulation (46%)"
+        elided = card1.status_label.elided_text(100)
+        assert elided.endswith(" (46%)")
+        assert elided != card1.status_label.text()
 
         # Left-clicking a card selects and then deselects it
         QTest.mouseClick(card1, Qt.MouseButton.LeftButton)

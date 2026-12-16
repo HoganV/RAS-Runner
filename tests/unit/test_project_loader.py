@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
+import tempfile
 import types
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 from ras_commander import ras as global_ras
@@ -129,12 +131,12 @@ def _write_synthetic_project(
     )
 
     if create_dss and not dss_rel.startswith(("Z:", "\\\\")):
-        dss_path = (project_dir / dss_rel).resolve()
+        dss_path = project_dir.joinpath(*PureWindowsPath(dss_rel).parts)
         dss_path.parent.mkdir(parents=True, exist_ok=True)
         dss_path.write_bytes(b"DSS_SYNTHETIC")
 
     if restart_rel and create_restart and not restart_rel.startswith(("Z:", "\\\\")):
-        rst_path = (project_dir / restart_rel).resolve()
+        rst_path = project_dir.joinpath(*PureWindowsPath(restart_rel).parts)
         rst_path.parent.mkdir(parents=True, exist_ok=True)
         rst_path.write_bytes(b"RST_SYNTHETIC")
 
@@ -158,7 +160,7 @@ def _write_synthetic_project(
             encoding="utf-8",
         )
         if create_terrain and not terrain_rel.startswith(("Z:", "\\\\")):
-            t_path = (project_dir / terrain_rel).resolve()
+            t_path = project_dir.joinpath(*PureWindowsPath(terrain_rel).parts)
             t_path.parent.mkdir(parents=True, exist_ok=True)
             t_path.write_bytes(b"TERRAIN_HDF_SYNTHETIC")
 
@@ -338,9 +340,19 @@ def test_load_project_hdf_qa_exception_marks_incomplete_and_no_silent_import_fal
         "DemoModel.g01",
         "DemoModel.g01.hdf",
         "DemoModel.u01",
-        r"Boundary\inflow.dss",
-        r"Restart\init.rst",
-        r"Terrain\Terrain.hdf",
+        "DemoModel.u01.hdf",
+        "Boundary/inflow.dss",
+        "Restart/init.rst",
+        "DemoModel.rasmap",
+        "Terrain/Terrain.hdf",
+        "Terrain/Terrain.tile.tif",
+        "Terrain/Terrain.tile.TFW",
+        "Terrain/Terrain.vrt",
+        "Tiles/north.tif",
+        "Tiles/north.tif.aux.xml",
+        "Boundary/rain.dss",
+        "DemoModel.dss",
+        "Restart/prior.ws",
     ],
 )
 def test_load_project_stale_detection_covers_all_relevant_inputs(
@@ -355,6 +367,34 @@ def test_load_project_stale_detection_covers_all_relevant_inputs(
         create_restart=True,
     )
     (proj_dir / "DemoModel.g01.hdf").write_bytes(b"GEOM_HDF")
+    (proj_dir / "DemoModel.u01.hdf").write_bytes(b"FLOW_HDF")
+    (proj_dir / "DemoModel.dss").write_bytes(b"GATE SERIES")
+    (proj_dir / "Restart" / "prior.ws").write_bytes(b"WATER SURFACE")
+    (proj_dir / "Boundary" / "rain.dss").write_bytes(b"RAIN")
+    terrain = proj_dir / "Terrain"
+    (terrain / "Terrain.tile.tif").write_bytes(b"elevation")
+    (terrain / "Terrain.tile.TFW").write_bytes(b"world file")
+    (terrain / "Terrain.vrt").write_text(
+        '<VRTDataset><VRTRasterBand><ComplexSource>'
+        '<SourceFilename relativeToVRT="1">../Tiles/north.tif</SourceFilename>'
+        '</ComplexSource></VRTRasterBand></VRTDataset>'
+    )
+    (proj_dir / "Tiles").mkdir()
+    (proj_dir / "Tiles" / "north.tif").write_bytes(b"northern tile")
+    (proj_dir / "Tiles" / "north.tif.aux.xml").write_text("<PAMDataset/>")
+    with (proj_dir / "DemoModel.u01").open("a", encoding="utf-8") as flow:
+        flow.write(
+            "BEGIN DESCRIPTION:\nDSS File=old-study.dss\nEND DESCRIPTION:\n"
+            "Use Prior WS=-1\nPrior WS Filename=.\\Restart\\prior.ws\n"
+            "Boundary Location=River,Reach,800\n"
+            "Use DSS=False\nDSS File=unused.dss\n"
+            "Gate Use DSS=True\nGate DSS File=\n"
+            "Precipitation Mode=Enable\n"
+            "Met BC=Precipitation|Mode=Gridded\n"
+            "Met BC=Precipitation|Gridded Source=DSS\n"
+            "Met BC=Precipitation|Gridded DSS Filename=.\\Boundary\\rain.dss\n"
+            "Met BC=Precipitation|Gridded GDAL Filename=unused.nc\n"
+        )
 
     # All inputs at t=1000
     for f in proj_dir.rglob("*"):
@@ -382,6 +422,22 @@ def test_load_project_stale_detection_covers_all_relevant_inputs(
 
     snap_stale = load_project(prj)
     assert snap_stale.plans[0].existing_status is ExistingResultStatus.STALE
+
+
+@pytest.mark.parametrize("source", ["missing.tif", "Terrain.vrt", "../../escape.tif"])
+def test_unverifiable_terrain_never_marked_current(tmp_path, monkeypatch, source):
+    prj = _write_synthetic_project(tmp_path / "model")
+    (tmp_path / "escape.tif").write_bytes(b"outside model")
+    (prj.parent / "Terrain" / "Terrain.vrt").write_text(
+        f'<VRTDataset><SourceFilename relativeToVRT="1">{source}</SourceFilename></VRTDataset>'
+    )
+    prj.with_suffix(".p01.hdf").write_bytes(b"result")
+    _install_fake_hdf_qa(monkeypatch, lambda p: PlanQaMetrics(completion_verified=True))
+    snap = load_project(prj)
+    assert snap.plans[0].existing_status is ExistingResultStatus.STALE
+    assert any("Cannot verify terrain inputs" in warning for warning in snap.warnings)
+    if source == "missing.tif":
+        assert any("missing.tif" in file for file in snap.missing_files)
 
 
 def test_load_project_missing_files_external_paths_cloud_sync_and_locks(
@@ -542,7 +598,10 @@ def test_load_project_dormant_restart_and_dss_do_not_invalidate_complete_result(
 
 @pytest.mark.parametrize(
     "missing_kind",
-    ["geometry", "flow", "dss", "restart", "sediment"],
+    [
+        "geometry", "flow", "dss", "restart", "sediment", "terrain", "directory", "rain",
+        "raster_folder", "gate", "unset_restart",
+    ],
 )
 def test_load_project_missing_required_inputs_prevent_complete_smart_skip(
     tmp_path: Path,
@@ -555,12 +614,32 @@ def test_load_project_missing_required_inputs_prevent_complete_smart_skip(
         restart_rel=r".\Restart\init.rst" if missing_kind == "restart" else None,
         create_restart=False,
         create_dss=(missing_kind != "dss"),
+        create_terrain=(missing_kind != "terrain"),
     )
 
     if missing_kind == "geometry":
         (proj_dir / "DemoModel.g01").unlink()
     elif missing_kind == "flow":
         (proj_dir / "DemoModel.u01").unlink()
+    elif missing_kind == "directory":
+        boundary = proj_dir / "Boundary" / "inflow.dss"
+        boundary.unlink()
+        boundary.mkdir()
+    elif missing_kind in {"rain", "raster_folder", "gate", "unset_restart"}:
+        extra = {
+            "rain": "Met BC=Precipitation|Gridded GDAL Filename=.\\missing.nc\n",
+            "raster_folder": "Met BC=Precipitation|Gridded GDAL Folder=.\\missing\n",
+            "gate": "Gate Use DSS=True\nGate DSS File=missing.dss\n",
+            "unset_restart": "Use Restart=-1\nRestart Filename=\n",
+        }
+        with (proj_dir / "DemoModel.u01").open("a", encoding="utf-8") as flow:
+            if missing_kind in {"rain", "raster_folder"}:
+                flow.write(
+                    "Precipitation Mode=Enable\n"
+                    "Met BC=Precipitation|Mode=Gridded\n"
+                    "Met BC=Precipitation|Gridded Source=GDAL Raster File(s)\n"
+                )
+            flow.write(extra[missing_kind])
     elif missing_kind == "sediment":
         prj.write_text(prj.read_text(encoding="utf-8") + "Sediment File=s01\n", encoding="utf-8")
         p01_path = proj_dir / "DemoModel.p01"
@@ -755,3 +834,97 @@ def test_load_project_populates_audited_input_files_and_preserves_flow_declarati
     assert {"DemoModel.p03", "DemoModel.g01", "DemoModel.q01", "Terrain.hdf"}.issubset(p03_names)
     assert "DemoModel.u01" not in p03_names
     assert by_num["03"].existing_status is ExistingResultStatus.COMPLETE
+
+
+@pytest.mark.parametrize("init_fails", [False, True])
+def test_load_project_cleanup_oserror_preserves_outcome_and_warns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    init_fails: bool,
+) -> None:
+    prj = _write_synthetic_project(tmp_path / "CleanupStudy")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    def _failing_safe_rmtree(root: Path, **kwargs: object) -> None:
+        raise PermissionError(13, "Sharing violation", str(root / prj.name))
+
+    monkeypatch.setattr(project_loader, "safe_rmtree", _failing_safe_rmtree)
+    if init_fails:
+        monkeypatch.setattr(
+            project_loader,
+            "init_ras_project",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("original loader failure")),
+        )
+
+    with caplog.at_level(logging.WARNING, logger=project_loader.logger.name):
+        if init_fails:
+            with pytest.raises(RuntimeError, match="original loader failure"):
+                load_project(prj)
+        else:
+            snap = load_project(prj)
+
+    (stage_dir,) = tmp_path.glob("ras_pr_load_*")
+    assert any(str(stage_dir) in rec.getMessage() for rec in caplog.records)
+    if not init_fails:
+        assert len(snap.plans) == 2
+        assert any(str(stage_dir) in w for w in snap.warnings)
+
+
+@pytest.mark.parametrize(
+    "locked_names",
+    [
+        ("DemoModel.prj",),
+        ("DemoModel.p01",),
+        ("DemoModel.prj", "DemoModel.p01", "DemoModel.g01", "DemoModel.u01"),
+    ],
+)
+def test_load_project_checks_staged_files_with_shared_retry_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    locked_names: tuple[str, ...],
+) -> None:
+    prj = _write_synthetic_project(tmp_path / "LockedStage")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    sleeps: list[float] = []
+    monkeypatch.setattr(project_loader.time, "sleep", sleeps.append)
+
+    load_project(prj)
+    assert sleeps == []
+
+    real_open = Path.open
+    remaining = {name: 2 for name in locked_names}
+
+    def _locking_open(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if self.parent.name.startswith("ras_pr_load_") and remaining.get(self.name, 0) > 0:
+            remaining[self.name] -= 1
+            raise PermissionError(13, "Deny-read lock")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _locking_open)
+    snap = load_project(prj)
+    p01 = next(p for p in snap.plans if p.plan_number == "01")
+    assert (p01.plan_title, p01.geometry_number, p01.flow_number) == (
+        "100yr 2D Unsteady",
+        "01",
+        "01",
+    )
+    assert len(sleeps) == 2
+
+    sleeps.clear()
+    remaining = {name: 19 for name in locked_names}
+
+    def _unexpected_init(*args: object, **kwargs: object) -> None:
+        pytest.fail("init_ras_project called with locked staged files")
+
+    monkeypatch.setattr(
+        project_loader,
+        "init_ras_project",
+        _unexpected_init,
+    )
+    with pytest.raises(PermissionError, match="Deny-read lock") as exc_info:
+        load_project(prj)
+    locked_path = Path(exc_info.value.filename)
+    assert locked_path.name in locked_names
+    assert locked_path.parent.parent == tmp_path
+    assert sleeps == pytest.approx([0.05 * attempt for attempt in range(1, 19)])

@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import h5py
 import numpy as np
@@ -15,6 +16,7 @@ from ras_commander.hdf import HdfResultsPlan
 from ras_commander.results import ResultsParser
 
 from ras_parallel_runner.models import BatchConfig, PlanQaMetrics, PlanState
+from ras_parallel_runner.models.plan import format_wsel_number, metric_needs_review
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +26,9 @@ DEFAULT_TAIL_LINES = 40
 _COMPUTE_MESSAGES_PATH = "Results/Summary/Compute Messages (text)"
 _MAX_WARNING_SNIPPET_CHARS = 160
 _WARNING_LABEL_RE = re.compile(r"^warning\s*:", re.IGNORECASE)
+_EXPECTED_OMP_AFFINITY_NOTICE = (
+    "OMP: Warning #182: OMP_PLACES: ignored because KMP_AFFINITY has been defined"
+)
 
 _COMPLETION_FLAG_TARGETS: tuple[tuple[str, str], ...] = (
     ("Event Conditions", "Completed Successfully"),
@@ -42,6 +47,10 @@ _UNSUCCESSFUL_SOLUTION_TOKENS: tuple[str, ...] = (
     "did not",
     "not finish",
     "not complete",
+    "not successful",
+    "not converg",
+    "not solved",
+    "not stable",
     "terminat",
     "stopped",
     "crashed",
@@ -69,9 +78,41 @@ _MAX_WSEL_ERROR_COLUMNS = (
     "maximum wsel error (m)",
 )
 
+_MAX_ITERATIONS_COLUMNS = (
+    "maximum iterations",
+    "max iterations",
+    "maximum number of iterations",
+    "maximum iteration",
+    "maximum iteration count",
+    "max iteration count",
+    "maximum iterations used",
+    "max iterations used",
+)
 
-def _to_finite_float(value: Any) -> float | None:
-    """Convert scalar/numpy/string value to a finite float, or return ``None``."""
+_GEOMPRE_PROCESSES = ("preprocessing geometry",)
+_UNSTEADY_PROCESSES = ("unsteady flow computations", "unsteady flow")
+_POSTPROCESS_PROCESSES = (
+    "post processing",
+    "post process",
+    "post processor",
+    "postprocessing",
+    "postprocess",
+    "postprocessor",
+    "post processing computations",
+    "post processing time",
+    "post process computations",
+)
+
+
+class _Runtime(NamedTuple):
+    solver: float | None = None
+    geompre: float | None = None
+    unsteady: float | None = None
+    postprocess: float | None = None
+
+
+def _parse_float(value: Any, *, preserve_nonfinite: bool = False) -> float | None:
+    """Parse HDF scalars, retaining explicit NaN/Inf only for hydraulic QA."""
     if value is None:
         return None
     if isinstance(value, bool):
@@ -84,8 +125,6 @@ def _to_finite_float(value: Any) -> float | None:
         value = value.decode("utf-8", errors="ignore").strip()
     if isinstance(value, str):
         text = value.strip()
-        if not text or text.lower() in {"n/a", "na", "nan", "none", "<na>", "--"}:
-            return None
         if text.endswith("%"):
             text = text[:-1].strip()
         value = text
@@ -93,7 +132,7 @@ def _to_finite_float(value: Any) -> float | None:
         result = float(value)
     except (TypeError, ValueError):
         return None
-    return result if math.isfinite(result) else None
+    return result if preserve_nonfinite or math.isfinite(result) else None
 
 
 def _decode_text(value: Any) -> str:
@@ -104,11 +143,45 @@ def _decode_text(value: Any) -> str:
     return str(value)
 
 
+def _read_compute_messages(
+    handle: h5py.File, check_cancelled: Callable[[], None] | None = None
+) -> str:
+    """Read only the embedded HDF log, preserving every record of string arrays."""
+    dataset = handle.get(_COMPUTE_MESSAGES_PATH)
+    if dataset is None:
+        return ""
+    if not isinstance(dataset, h5py.Dataset):
+        raise TypeError(f"'{_COMPUTE_MESSAGES_PATH}' is not an HDF5 dataset.")
+    if dataset.shape is None or dataset.size == 0:
+        return ""
+    if h5py.check_string_dtype(dataset.dtype) is None:
+        raise ValueError("Compute messages dataset is not text.")
+
+    def decode(value: Any) -> str:
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace").rstrip("\0")
+        return str(value).rstrip("\0")
+
+    if dataset.ndim == 0:
+        return decode(dataset[()])
+
+    lines: list[str] = []
+    for start in range(0, dataset.shape[0], 1024):
+        if check_cancelled is not None:
+            check_cancelled()
+        for record in dataset[start : start + 1024].flat:
+            text = decode(record)
+            lines.append(text if text.endswith(("\r", "\n")) else text + "\n")
+    return "".join(lines)
+
+
 def _extract_column_float(
     df: pd.DataFrame | None,
     candidate_names: tuple[str, ...],
+    *,
+    preserve_nonfinite: bool = False,
 ) -> float | None:
-    """Extract the first finite float from ``df`` matching ``candidate_names``."""
+    """Keep explicit NaN/Inf in QA fields distinct from absent optional metrics."""
     if df is None or df.empty:
         return None
     normalized_cols = {str(col).strip().lower(): col for col in df.columns}
@@ -117,69 +190,56 @@ def _extract_column_float(
         if actual is None:
             continue
         for raw in df[actual]:
-            parsed = _to_finite_float(raw)
+            parsed = _parse_float(raw, preserve_nonfinite=preserve_nonfinite)
             if parsed is not None:
                 return parsed
     return None
 
 
-def _extract_runtime_from_df(
-    runtime_df: pd.DataFrame | None,
-) -> tuple[float | None, float | None]:
-    """Return ``(solver_seconds, geompre_seconds)`` from ``HdfResultsPlan.get_runtime_data``."""
-    if runtime_df is None or runtime_df.empty:
-        return None, None
+def _nonnegative_float(value: Any) -> float | None:
+    parsed = _parse_float(value)
+    return parsed if parsed is not None and parsed >= 0.0 else None
 
-    solver_seconds: float | None = None
-    geompre_seconds: float | None = None
 
-    hr_solver = _extract_column_float(
-        runtime_df,
-        ("complete process (hr)", "unsteady flow computations (hr)"),
+def _extract_max_iterations(summary: pd.DataFrame | None) -> int | None:
+    value = _extract_column_float(summary, _MAX_ITERATIONS_COLUMNS)
+    return int(value) if value is not None and value >= 0.0 and value.is_integer() else None
+
+
+def _extract_runtime_from_df(runtime_df: pd.DataFrame | None) -> _Runtime:
+    """Extract named stage durations from the ras-commander runtime summary."""
+
+    def seconds(process_names: tuple[str, ...]) -> float | None:
+        for unit, multiplier in (("s", 1.0), ("ms", 0.001), ("hr", 3600.0)):
+            cols = tuple(
+                f"{name} ({unit})"
+                for proc in process_names
+                for name in (proc, f"{proc} time")
+            )
+            value = _extract_column_float(runtime_df, cols)
+            if value is not None and value >= 0.0 and math.isfinite(value * multiplier):
+                return value * multiplier
+        return None
+
+    return _Runtime(
+        seconds(("complete process", "total runtime")),
+        seconds(_GEOMPRE_PROCESSES),
+        seconds(_UNSTEADY_PROCESSES),
+        seconds(_POSTPROCESS_PROCESSES + ("post-processing", "post-processor")),
     )
-    if hr_solver is not None and hr_solver >= 0.0:
-        solver_seconds = hr_solver * 3600.0
-    else:
-        sec_solver = _extract_column_float(
-            runtime_df,
-            (
-                "complete process time (s)",
-                "complete process (s)",
-                "total runtime (s)",
-                "unsteady flow time (s)",
-                "unsteady flow computations (s)",
-            ),
-        )
-        if sec_solver is not None and sec_solver >= 0.0:
-            solver_seconds = sec_solver
-
-    hr_geom = _extract_column_float(runtime_df, ("preprocessing geometry (hr)",))
-    if hr_geom is not None and hr_geom >= 0.0:
-        geompre_seconds = hr_geom * 3600.0
-    else:
-        sec_geom = _extract_column_float(
-            runtime_df,
-            ("preprocessing geometry time (s)", "preprocessing geometry (s)"),
-        )
-        if sec_geom is not None and sec_geom >= 0.0:
-            geompre_seconds = sec_geom
-
-    return solver_seconds, geompre_seconds
 
 
-def _extract_runtime_from_compute_processes(
-    hdf_path: Path,
-) -> tuple[float | None, float | None]:
-    """Read ``Results/Summary/Compute Processes`` directly via read-only ``h5py`` as fallback."""
+def _extract_runtime_from_compute_processes(hdf_path: Path) -> _Runtime:
+    """Read the process table, including stages absent from ras-commander's summary."""
     try:
         with h5py.File(hdf_path, "r") as handle:
             dataset_path = "Results/Summary/Compute Processes"
             if dataset_path not in handle:
-                return None, None
+                return _Runtime()
             dataset = handle[dataset_path]
             names = dataset.dtype.names
             if not names or "Process" not in names:
-                return None, None
+                return _Runtime()
 
             time_field = None
             divisor = 1000.0
@@ -190,67 +250,78 @@ def _extract_runtime_from_compute_processes(
                 time_field = "Compute Time (s)"
                 divisor = 1.0
             if time_field is None:
-                return None, None
+                return _Runtime()
 
-            rows = dataset[:]
+            rows = np.asarray(dataset[()]).reshape(-1)
     except Exception as exc:
         logger.debug("Direct Compute Processes fallback skipped for %s: %s", hdf_path.name, exc)
-        return None, None
+        return _Runtime()
 
-    total_seconds = 0.0
-    has_any_time = False
-    complete_row_seconds: float | None = None
-    geompre_seconds: float | None = None
-
+    durations: dict[str, float] = {}
+    total = 0.0
     for row in rows:
-        proc_name = _decode_text(row["Process"]).strip()
-        raw_val = _to_finite_float(row[time_field])
-        if raw_val is None or raw_val < 0.0:
+        proc_name = _decode_text(row["Process"]).strip("\0 ").casefold()
+        proc_name = " ".join(proc_name.replace("-", " ").split())
+        raw_val = _nonnegative_float(row[time_field])
+        if raw_val is None:
             continue
-        secs = raw_val / divisor
-        proc_lower = proc_name.lower()
-        if proc_lower == "complete process":
-            complete_row_seconds = secs
-        else:
-            total_seconds += secs
-            has_any_time = True
-        if proc_lower == "preprocessing geometry":
-            geompre_seconds = secs
+        duration = raw_val / divisor
+        durations[proc_name] = duration
+        total += duration
 
-    solver_seconds = (
-        complete_row_seconds
-        if complete_row_seconds is not None
-        else (total_seconds if has_any_time else None)
+    def stage(process_names: tuple[str, ...]) -> float | None:
+        return next((durations[name] for name in process_names if name in durations), None)
+
+    complete = durations.get("complete process")
+    if complete is None and durations:
+        complete = _nonnegative_float(total)
+    return _Runtime(
+        complete,
+        stage(_GEOMPRE_PROCESSES),
+        stage(_UNSTEADY_PROCESSES),
+        stage(_POSTPROCESS_PROCESSES),
     )
-    return solver_seconds, geompre_seconds
 
 
-def _extract_runtime_and_vol_from_messages(
-    messages: str,
-) -> tuple[float | None, float | None, float | None]:
+def _extract_runtime_and_vol_from_messages(messages: str) -> tuple[_Runtime, float | None]:
     """Fallback parser using ``ResultsParser.parse_compute_messages_runtime``."""
     if not messages:
-        return None, None, None
+        return _Runtime(), None
     try:
         parsed = ResultsParser.parse_compute_messages_runtime(messages)
     except Exception as exc:
         logger.debug("parse_compute_messages_runtime failed: %s", exc)
-        return None, None, None
+        return _Runtime(), None
 
-    solver_seconds = _to_finite_float(parsed.get("runtime_complete_process_seconds"))
+    unsteady_seconds = _nonnegative_float(parsed.get("runtime_unsteady_compute_seconds"))
+    solver_seconds = _nonnegative_float(parsed.get("runtime_complete_process_seconds"))
     if solver_seconds is None:
-        solver_seconds = _to_finite_float(parsed.get("runtime_unsteady_compute_seconds"))
-    if solver_seconds is not None and solver_seconds < 0.0:
-        solver_seconds = None
+        solver_seconds = unsteady_seconds
 
-    geompre_seconds = _to_finite_float(parsed.get("runtime_preprocessing_seconds"))
-    if geompre_seconds is None:
-        geompre_seconds = _to_finite_float(parsed.get("runtime_geometry_seconds"))
-    if geompre_seconds is not None and geompre_seconds < 0.0:
-        geompre_seconds = None
+    # Only actual 'Preprocessing Geometry' rows represent geometric preprocessing;
+    # 'Completing Geometry, Flow and Plan' (runtime_geometry_seconds) runs even when
+    # preprocessed geometry is reused.
+    geompre_seconds = _nonnegative_float(parsed.get("runtime_preprocessing_seconds"))
 
-    vol_error_pct = _to_finite_float(parsed.get("vol_error_percent"))
-    return solver_seconds, geompre_seconds, vol_error_pct
+    vol_error_pct = _parse_float(parsed.get("vol_error_percent"), preserve_nonfinite=True)
+    return _Runtime(solver_seconds, geompre_seconds, unsteady_seconds), vol_error_pct
+
+
+def _read_runtime(hdf_path: Path, messages: str) -> tuple[_Runtime, float | None]:
+    """Prefer the actual process table, then the library summary, then log timings."""
+    direct = _extract_runtime_from_compute_processes(hdf_path)
+    summary = _Runtime()
+    if None in direct:
+        try:
+            summary = _extract_runtime_from_df(HdfResultsPlan.get_runtime_data(hdf_path))
+        except Exception as exc:
+            logger.debug("HdfResultsPlan.get_runtime_data failed for %s: %s", hdf_path.name, exc)
+    text, volume_error_pct = _extract_runtime_and_vol_from_messages(messages)
+    merged = (
+        next((value for value in choices if value is not None), None)
+        for choices in zip(direct, summary, text, strict=True)
+    )
+    return _Runtime(*merged), volume_error_pct
 
 
 def _extract_tail(messages: str, limit: int = DEFAULT_TAIL_LINES) -> list[str]:
@@ -289,7 +360,7 @@ def _parse_optional_bool(value: Any) -> bool | None:
         value = value.item()
     if isinstance(value, (bool, np.bool_)):
         return bool(value)
-    if isinstance(value, (int, np.integer)) and int(value) in {0, 1}:
+    if isinstance(value, (int, float, np.integer, np.floating)) and value in {0, 1}:
         return bool(value)
     text = _decode_text(value).strip().casefold()
     if text in {"true", "1", "yes"}:
@@ -311,6 +382,7 @@ def _unsuccessful_unsteady_solution(value: Any) -> str | None:
     lowered = text.casefold()
     if not lowered or lowered in {"n/a", "na", "none", "not applicable", "--", "nan"}:
         return None
+    lowered = re.sub(r"\b(?:(?:without|no|0) errors?|error[- ]free)\b", "", lowered)
     if any(token in lowered for token in _UNSUCCESSFUL_SOLUTION_TOKENS):
         return text
     return None
@@ -422,15 +494,27 @@ def _build_summary_message(
         return f"Compute messages reported {error_count} error(s){detail}"
 
     warning_reasons: list[str] = []
-    if volume_error_pct is not None and abs(volume_error_pct) > max_vol_error_pct_warn:
+    if volume_error_pct is not None and not math.isfinite(volume_error_pct):
+        warning_reasons.append("non-finite volume error")
+    elif volume_error_pct is not None and abs(volume_error_pct) > max_vol_error_pct_warn:
         warning_reasons.append(
-            f"volume error {_format_pct(volume_error_pct)} > "
+            f"absolute volume error {_format_pct(abs(volume_error_pct))} > "
             f"{_format_pct(max_vol_error_pct_warn)}"
         )
-    if max_wsel_error is not None and abs(max_wsel_error) > max_wsel_error_warn:
-        warning_reasons.append(
-            f"max WSEL error {max_wsel_error:.4g} > {max_wsel_error_warn:.4g}"
-        )
+    if max_wsel_error is not None and not math.isfinite(max_wsel_error):
+        warning_reasons.append("non-finite max WSEL error")
+    elif max_wsel_error is not None and abs(max_wsel_error) > max_wsel_error_warn:
+        actual = abs(max_wsel_error)
+        limit = 0.0 if max_wsel_error_warn == 0.0 else max_wsel_error_warn
+        actual_text = f"{actual:.6g}"
+        limit_text = f"{limit:.6g}"
+        if actual_text == limit_text:
+            for digits in range(7, 18):
+                actual_text = f"{actual:.{digits}g}"
+                limit_text = f"{limit:.{digits}g}"
+                if actual_text != limit_text:
+                    break
+        warning_reasons.append(f"max WSEL error {actual_text} > {limit_text}")
     if warning_count > 0:
         if first_warning_line:
             warning_reasons.append(
@@ -446,22 +530,40 @@ def _build_summary_message(
     if volume_error_pct is not None:
         parts.append(f"Vol Err: {_format_pct(volume_error_pct)}")
     if max_wsel_error is not None:
-        parts.append(f"Max WSEL Err: {max_wsel_error:.4g}")
+        parts.append(f"Max WSEL Err: {format_wsel_number(max_wsel_error)}")
     return " | ".join(parts)
 
 
-def inspect_hdf(
+def _is_expected_omp_affinity_notice(line: str) -> bool:
+    """Return True only for the exact expected Intel OpenMP affinity override notice."""
+    return " ".join(line.split()) == _EXPECTED_OMP_AFFINITY_NOTICE
+
+
+def _filter_expected_omp_affinity_notices(messages: str) -> tuple[str, int]:
+    """Filter exact expected OMP #182 affinity notices before actionable warning parsing."""
+    if not messages:
+        return messages, 0
+    filtered_lines: list[str] = []
+    filtered_count = 0
+    for raw_line in messages.splitlines(keepends=True):
+        if _is_expected_omp_affinity_notice(raw_line):
+            filtered_count += 1
+            filtered_lines.append("\n" if raw_line.endswith(("\r", "\n")) else "")
+            continue
+        filtered_lines.append(raw_line)
+    if filtered_count == 0:
+        return messages, 0
+    return "".join(filtered_lines), filtered_count
+
+
+def _inspect_hdf(
     path: Path,
     *,
     max_vol_error_pct_warn: float = 1.0,
     max_wsel_error_warn: float = 0.1,
+    ignore_expected_omp_affinity_warning: bool = False,
 ) -> PlanQaMetrics:
-    """Inspect a HEC-RAS plan HDF file read-only and return hydraulic QA metrics.
-
-    Never raises for missing, unreadable, corrupt, or incomplete HDF files; instead
-    returns a ``PlanQaMetrics`` with ``completion_verified=False`` and an informative
-    ``summary_message``.
-    """
+    """Internal HDF QA inspector with scoped expected OMP affinity notice handling."""
     hdf_path = Path(path)
 
     if not hdf_path.exists():
@@ -477,36 +579,22 @@ def inspect_hdf(
             summary_message=f"HDF path is not a regular file: {hdf_path.name}",
         )
 
-    # Verify the file is a readable HDF5 container, guard Compute Messages (text)
-    # as a real readable HDF5 dataset (preventing sidecar .txt fallback spoofing),
-    # and read explicit HEC-RAS completion flags / unsteady Solution attributes.
-    has_readable_hdf_messages = False
+    # Read embedded messages (completion never depends on a sidecar text log)
+    # and explicit HEC-RAS completion flags / unsteady Solution attributes.
     completion_failure_reasons: list[str] = []
     raw_unsteady_solution: Any = None
     try:
         with h5py.File(hdf_path, "r") as handle:
-            msg_obj = handle.get(_COMPUTE_MESSAGES_PATH)
-            if msg_obj is not None:
-                if not isinstance(msg_obj, h5py.Dataset):
-                    return PlanQaMetrics(
-                        completion_verified=False,
-                        error_count=1,
-                        summary_message=(
-                            f"Compute messages path '{_COMPUTE_MESSAGES_PATH}' in "
-                            f"{hdf_path.name} is not an HDF5 dataset."
-                        ),
-                    )
-                try:
-                    raw_msg_data = msg_obj[()]
-                except Exception as exc:
-                    return PlanQaMetrics(
-                        completion_verified=False,
-                        error_count=1,
-                        summary_message=(
-                            f"Unreadable compute messages dataset in {hdf_path.name}: {exc}"
-                        ),
-                    )
-                has_readable_hdf_messages = not isinstance(raw_msg_data, h5py.Empty)
+            try:
+                messages = _read_compute_messages(handle)
+            except Exception as exc:
+                return PlanQaMetrics(
+                    completion_verified=False,
+                    error_count=1,
+                    summary_message=(
+                        f"Unreadable compute messages dataset in {hdf_path.name}: {exc}"
+                    ),
+                )
 
             for group_path, attr_name in _COMPLETION_FLAG_TARGETS:
                 target = handle.get(group_path)
@@ -526,21 +614,18 @@ def inspect_hdf(
             summary_message=f"Unreadable HDF file ({hdf_path.name}): {exc}",
         )
 
-    # 1. Read and parse compute messages from the HDF via ras-commander (no COM/txt spoof).
-    if has_readable_hdf_messages:
-        try:
-            messages = HdfResultsPlan.get_compute_messages_hdf_only(hdf_path) or ""
-        except Exception as exc:
-            logger.debug("Failed to read compute messages for %s: %s", hdf_path.name, exc)
-            return PlanQaMetrics(
-                completion_verified=False,
-                error_count=1,
-                summary_message=f"Failed to read compute messages from {hdf_path.name}: {exc}",
+    parse_messages = messages
+    if ignore_expected_omp_affinity_warning:
+        parse_messages, filtered_omp_count = _filter_expected_omp_affinity_notices(messages)
+        if filtered_omp_count:
+            logger.info(
+                "Ignored %d expected OpenMP affinity override notice(s) in %s (OMP #182).",
+                filtered_omp_count,
+                hdf_path.name,
             )
-    else:
-        messages = ""
 
-    parsed_msgs = ResultsParser.parse_compute_messages(messages)
+    # 1. Parse compute messages via ras-commander.
+    parsed_msgs = ResultsParser.parse_compute_messages(parse_messages)
     has_complete_process = bool(parsed_msgs.get("completed", False))
     error_count = int(parsed_msgs.get("error_count", 0))
     warning_count = int(parsed_msgs.get("warning_count", 0))
@@ -551,34 +636,14 @@ def inspect_hdf(
     first_warning_line: str | None = None
     if warning_count > 0:
         first_warning_line = _extract_first_warning_line(
-            messages,
+            parse_messages,
             diagnostics=parsed_msgs.get("diagnostics"),
         )
 
     tail = _extract_tail(messages, limit=DEFAULT_TAIL_LINES)
 
-    # 2. Extract solver and geometry preprocessor runtimes (HDF API -> direct h5py -> text).
-    solver_seconds: float | None = None
-    geompre_seconds: float | None = None
-    try:
-        runtime_df = HdfResultsPlan.get_runtime_data(hdf_path)
-    except Exception as exc:
-        logger.debug("HdfResultsPlan.get_runtime_data failed for %s: %s", hdf_path.name, exc)
-        runtime_df = None
-
-    solver_seconds, geompre_seconds = _extract_runtime_from_df(runtime_df)
-    if solver_seconds is None or geompre_seconds is None:
-        fb_solver, fb_geom = _extract_runtime_from_compute_processes(hdf_path)
-        if solver_seconds is None:
-            solver_seconds = fb_solver
-        if geompre_seconds is None:
-            geompre_seconds = fb_geom
-
-    msg_solver, msg_geom, msg_vol_pct = _extract_runtime_and_vol_from_messages(messages)
-    if solver_seconds is None:
-        solver_seconds = msg_solver
-    if geompre_seconds is None:
-        geompre_seconds = msg_geom
+    # 2. Extract solver and stage runtimes and the legacy volume-error fallback.
+    runtime, msg_vol_pct = _read_runtime(hdf_path, messages)
 
     # 3. Extract unsteady volume accounting error % and max WSEL error when available.
     is_steady = False
@@ -589,6 +654,7 @@ def inspect_hdf(
 
     volume_error_pct: float | None = None
     max_wsel_error: float | None = None
+    max_iterations: int | None = None
 
     if not is_steady:
         bad_solution = _unsuccessful_unsteady_solution(raw_unsteady_solution)
@@ -602,7 +668,9 @@ def inspect_hdf(
                 "HdfResultsPlan.get_volume_accounting failed for %s: %s", hdf_path.name, exc
             )
             vol_df = None
-        volume_error_pct = _extract_column_float(vol_df, _VOLUME_ERROR_PCT_COLUMNS)
+        volume_error_pct = _extract_column_float(
+            vol_df, _VOLUME_ERROR_PCT_COLUMNS, preserve_nonfinite=True
+        )
         if volume_error_pct is None:
             volume_error_pct = msg_vol_pct
 
@@ -613,7 +681,10 @@ def inspect_hdf(
                 "HdfResultsPlan.get_unsteady_summary unavailable for %s: %s", hdf_path.name, exc
             )
             unsteady_df = None
-        max_wsel_error = _extract_column_float(unsteady_df, _MAX_WSEL_ERROR_COLUMNS)
+        max_wsel_error = _extract_column_float(
+            unsteady_df, _MAX_WSEL_ERROR_COLUMNS, preserve_nonfinite=True
+        )
+        max_iterations = _extract_max_iterations(unsteady_df)
 
     completion_verified = bool(
         has_complete_process and error_count == 0 and not completion_failure_reasons
@@ -637,14 +708,37 @@ def inspect_hdf(
     return PlanQaMetrics(
         completion_verified=completion_verified,
         wall_seconds=0.0,
-        solver_seconds=solver_seconds,
-        geompre_seconds=geompre_seconds,
+        solver_seconds=runtime.solver,
+        geompre_seconds=runtime.geompre,
         volume_error_pct=volume_error_pct,
         max_wsel_error=max_wsel_error,
         warning_count=warning_count,
         error_count=error_count,
         summary_message=summary_message,
         compute_messages_tail=tail,
+        unsteady_seconds=runtime.unsteady,
+        postprocess_seconds=runtime.postprocess,
+        max_iterations=max_iterations,
+    )
+
+
+def inspect_hdf(
+    path: Path,
+    *,
+    max_vol_error_pct_warn: float = 1.0,
+    max_wsel_error_warn: float = 0.1,
+) -> PlanQaMetrics:
+    """Inspect a HEC-RAS plan HDF file read-only and return hydraulic QA metrics.
+
+    Never raises for missing, unreadable, corrupt, or incomplete HDF files; instead
+    returns a ``PlanQaMetrics`` with ``completion_verified=False`` and an informative
+    ``summary_message``.
+    """
+    return _inspect_hdf(
+        path,
+        max_vol_error_pct_warn=max_vol_error_pct_warn,
+        max_wsel_error_warn=max_wsel_error_warn,
+        ignore_expected_omp_affinity_warning=False,
     )
 
 
@@ -657,14 +751,8 @@ def classify_qa(metrics: PlanQaMetrics, config: BatchConfig) -> PlanState:
     if not metrics.completion_verified or metrics.error_count > 0:
         return PlanState.FAILED
 
-    vol_warn = metrics.volume_error_pct is not None and (
-        not math.isfinite(metrics.volume_error_pct)
-        or abs(metrics.volume_error_pct) > config.max_vol_error_pct_warn
-    )
-    wsel_warn = metrics.max_wsel_error is not None and (
-        not math.isfinite(metrics.max_wsel_error)
-        or abs(metrics.max_wsel_error) > config.max_wsel_error_warn
-    )
+    vol_warn = metric_needs_review(metrics.volume_error_pct, config.max_vol_error_pct_warn)
+    wsel_warn = metric_needs_review(metrics.max_wsel_error, config.max_wsel_error_warn)
     msg_warn = metrics.warning_count > 0
 
     if vol_warn or wsel_warn or msg_warn:

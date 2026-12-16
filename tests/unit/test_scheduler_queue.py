@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -501,7 +502,19 @@ def test_max_workers_concurrency_bound_and_serialized_manifest(tmp_path: Path) -
     assert result.manifest_path == mf_box[0].path
     assert not mf_box[0].overlap_detected
     assert mf_box[0].successful_writes >= len(plans) + 2
-    assert len(events.of_type(PlanProgressEvent)) == len(plans)
+    progress_events = events.of_type(PlanProgressEvent)
+    assert sum(1 for ev in progress_events if ev.stage == "Unsteady") == len(plans)
+    cleanup_progress = [ev for ev in progress_events if ev.stage == "Cleaning up"]
+    assert len(cleanup_progress) == len(plans)
+    assert all(ev.percent is None and ev.eta_seconds is None for ev in cleanup_progress)
+    assert (
+        sum(1 for ev in events.of_type(WorkerStatusEvent) if ev.status_text == "Cleaning up")
+        == len(plans)
+    )
+    assert any(
+        ev.level == "INFO" and "Cleaning up scratch workspace" in ev.text
+        for ev in events.of_type(LogEvent)
+    )
     assert ws_box[0].closed is True
     assert len(ws_box[0].consolidated) == len(plans)
 
@@ -799,6 +812,105 @@ def test_cancel_all_propagates_event_and_never_consolidates(tmp_path: Path) -> N
     assert ws_box[0].consolidated == []
 
 
+def test_cancel_while_another_worker_is_publishing(tmp_path: Path) -> None:
+    plans = ["01", "02"]
+    prj, exe, desc = make_project(tmp_path, plans)
+    cfg = make_config(prj, exe, plans)
+    copying = threading.Event()
+    waiting = threading.Event()
+    release = threading.Event()
+    events = EventCollector()
+
+    class SlowCopy(FakeWorkspace):
+        def consolidate(self, worker_id: int, plan: PlanDescriptor) -> Path:
+            if plan.plan_number == "01":
+                copying.set()
+                assert release.wait(timeout=10)
+            return super().consolidate(worker_id, plan)
+
+    def emit(event: object) -> None:
+        events(event)
+        if isinstance(event, PlanStateEvent) and event.plan_number == "02":
+            if event.state == PlanState.VERIFYING:
+                assert copying.wait(timeout=10)
+            if event.state == PlanState.CONSOLIDATING:
+                waiting.set()
+
+    workspace = SlowCopy(cfg)
+    sched, _ = make_scheduler(cfg, desc, emit=emit, workspace_factory=lambda _: workspace)
+    thread = threading.Thread(target=sched.run)
+    thread.start()
+    try:
+        assert waiting.wait(timeout=10)
+        assert not sched.cancel_plan("01")  # Already publishing.
+        sched.cancel_all()
+    finally:
+        release.set()
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert [num for _, num in workspace.consolidated] == ["01"]
+    assert {e.plan_number: e.state for e in events.of_type(PlanFinishedEvent)} == {
+        "01": PlanState.COMPLETED, "02": PlanState.CANCELLED
+    }
+
+
+def test_cancel_queued_plan_never_emits_queued_after_cancelled(tmp_path: Path) -> None:
+    plans = ["01", "02"]
+    prj, exe, desc = make_project(tmp_path, plans)
+    states = []
+
+    def emit(event: object) -> None:
+        if isinstance(event, PlanStateEvent):
+            if event.plan_number == "01" and event.state == PlanState.QUEUED:
+                sched.cancel_plan("02")
+            if event.plan_number == "02":
+                states.append(event.state)
+
+    sched, _ = make_scheduler(make_config(prj, exe, plans), desc, emit=emit)
+    sched.run()
+    assert states == [PlanState.CANCELLED]
+
+
+def test_manifest_io_does_not_block_next_worker_or_queued_cancel(tmp_path: Path) -> None:
+    plans = ["01", "02", "03"]
+    prj, exe, desc = make_project(tmp_path, plans)
+    writing, running, release = threading.Event(), threading.Event(), threading.Event()
+    snapshots = []
+
+    class SlowManifest(FakeManifestWriter):
+        def write(self) -> None:
+            if self.calls == 1:
+                writing.set()
+                assert release.wait(10)
+            snapshots.append(tuple(job.state for job in self._jobs))
+            super().write()
+
+    def run(_cfg, plan, *_args):
+        if plan.plan_number == "02":
+            running.set()
+            assert release.wait(10)
+
+    scheduler, events = make_scheduler(
+        make_config(prj, exe, plans, max_workers=1), desc,
+        runner=FakeRunner(on_run=run), manifest_factory=SlowManifest,
+    )
+    thread = threading.Thread(target=scheduler.run)
+    thread.start()
+    try:
+        assert writing.wait(5) and running.wait(5)
+        assert scheduler.cancel_plan("03")
+        assert not events.of_type(BatchFinishedEvent)
+        assert scheduler.jobs[2].state == PlanState.CANCELLED
+    finally:
+        release.set()
+        thread.join(10)
+    assert not thread.is_alive()
+    assert snapshots[1] == (PlanState.COMPLETED, PlanState.QUEUED, PlanState.QUEUED)
+    assert snapshots[2] == (PlanState.COMPLETED, PlanState.RUNNING, PlanState.CANCELLED)
+    assert snapshots[-1] == (PlanState.COMPLETED, PlanState.COMPLETED, PlanState.CANCELLED)
+    assert_all_finalized_once(events, events.events[-1], plans)
+
+
 def test_cancel_single_plan_and_cancel_before_start(tmp_path: Path) -> None:
     plans = ["01", "02", "03", "04"]
     prj, exe, desc = make_project(tmp_path, plans)
@@ -847,6 +959,33 @@ def test_cancel_single_plan_and_cancel_before_start(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 4. Retry Support & Fresh Retry Destination
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("trigger", "stop"),
+    [("failed for plan", False), ("Retrying plan", False), ("Retrying plan", True)],
+)
+def test_cancellation_at_retry_handoff_prevents_second_attempt(
+    tmp_path: Path, trigger: str, stop: bool
+) -> None:
+    prj, exe, desc = make_project(tmp_path, ["01"])
+    accepted = []
+
+    def emit(event: object) -> None:
+        if isinstance(event, LogEvent) and trigger in event.text:
+            if stop:
+                sched.stop_after_current()
+            else:
+                accepted.append(sched.cancel_plan("01"))
+
+    runner = FakeRunner(create_hdf=False)
+    sched, _ = make_scheduler(
+        make_config(prj, exe, ["01"]), desc, runner=runner, emit=emit, max_retries=1
+    )
+    result = sched.run()
+    assert accepted == ([] if stop else [True])
+    assert runner.attempts == {"01": 1}
+    assert result.summary["cancelled"] == 1
 
 
 def test_automatic_retry_and_retry_config_uses_fresh_destination(tmp_path: Path) -> None:
@@ -946,7 +1085,13 @@ def test_preflight_tcu_and_validation_failures_finalize_selected_jobs_as_failed(
     assert all("working_copy" in ev.metrics.summary_message for ev in finished_c)
 
 
-def test_preflight_warns_on_disabled_flags_and_deduplicates_selection(tmp_path: Path) -> None:
+def test_preflight_applies_disjoint_affinity_and_deduplicates_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ras_parallel_runner.engine import hardware
+
+    masks = ((3, 7), (10, 12))
+    monkeypatch.setattr(hardware, "disjoint_affinity_masks", lambda workers, cores: masks)
     prj, exe, desc = make_project(tmp_path, ["01"])
     cfg = make_config(
         prj,
@@ -960,9 +1105,148 @@ def test_preflight_warns_on_disabled_flags_and_deduplicates_selection(tmp_path: 
 
     assert_all_finalized_once(events, res, ["01"], PlanState.COMPLETED)
     warnings = [ev.text.lower() for ev in events.of_type(LogEvent) if ev.level == "WARNING"]
-    assert any("deduplication" in w for w in warnings)
-    assert any("affinity" in w for w in warnings)
+    assert sched.config.affinity_masks == masks
+    assert sched.config.disable_omp_affinity
+    assert not any("not enabled" in w for w in warnings)
     assert any("duplicate" in w for w in warnings)
+
+    def exhausted(*_args):
+        raise ValueError("oversubscribed")
+
+    monkeypatch.setattr(hardware, "disjoint_affinity_masks", exhausted)
+    denied, events = make_scheduler(cfg, desc)
+    result = denied.run()
+    assert result.manifest_path is None
+    failed = assert_all_finalized_once(events, result, ["01"], PlanState.FAILED)
+    assert "oversubscribed" in failed[0].metrics.summary_message
+
+
+def test_live_priority_and_reduction_retire_the_first_idle_worker(tmp_path: Path) -> None:
+    numbers = ["01", "02", "03", "04", "05"]
+    prj, exe, desc = make_project(tmp_path, numbers)
+    both_running = threading.Barrier(3, timeout=5)
+    release = {1: threading.Event(), 2: threading.Event()}
+    retired = threading.Event()
+    events = EventCollector()
+
+    def emit(event):
+        events(event)
+        if isinstance(event, WorkerStatusEvent) and event.status_text == "Retired":
+            retired.set()
+
+    def control(_cfg, plan, _path, worker_id, _emit, _cancel):
+        if plan.plan_number in {"01", "02"}:
+            both_running.wait()
+            assert release[worker_id].wait(5)
+
+    runner = FakeRunner(on_run=control)
+    scheduler, _ = make_scheduler(make_config(prj, exe, numbers), desc, runner=runner, emit=emit)
+    thread = threading.Thread(target=scheduler.run)
+    thread.start()
+    try:
+        both_running.wait()
+        assert not scheduler.move_to_top("01")
+        assert scheduler.move_to_top("05")
+        assert scheduler.lower_worker_limit(1)
+        assert not scheduler.lower_worker_limit(0)
+        assert not scheduler.lower_worker_limit(2)
+        assert scheduler.cancel_plan("04")
+        release[1].set()
+        assert retired.wait(5)
+        assert len(runner.started_order) == 2
+    finally:
+        for event in release.values():
+            event.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert runner.started_order[2:] == ["05", "03"]
+    assert runner.worker_assignments["05"] == 2
+    assert len(events.of_type(PlanFinishedEvent)) == 5
+    assert scheduler.retryable_plans() == ["04"]
+
+
+@pytest.mark.parametrize("failure", ["", "prepare", "overlay"])
+def test_phase_zero_cache_and_independent_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from ras_parallel_runner.engine import geom_dedup
+
+    numbers = ["01", "02", "03"]
+    prj, exe, desc = make_project(tmp_path, numbers)
+    desc[1].geometry_number = "01"
+    cfg = make_config(prj, exe, numbers, dedup_geompre=True, force_geompre=True)
+    prepared = []
+    applied = {}
+
+    def prepare(_cfg, plan, path, root, _emit, _cancel):
+        prepared.append(plan.plan_number)
+        assert path.parent != prj.parent
+        (root / "entry").write_bytes(b"fresh")
+        if failure == "prepare":
+            raise RuntimeError("could not verify")
+
+    def seed(config, plan, path, root):
+        assert (root / "entry").read_bytes() == b"fresh"
+        if failure == "overlay" and plan.plan_number == "02":
+            path.with_suffix(".partial").touch()
+            raise OSError("cache unavailable")
+        return replace(config, force_geompre=False)
+
+    def run(config, plan, path, *_args):
+        assert not path.with_suffix(".partial").exists()
+        applied[plan.plan_number] = config.force_geompre
+
+    monkeypatch.setattr(geom_dedup, "prepare_geometry", prepare)
+    monkeypatch.setattr(geom_dedup, "seed_geometry", seed)
+    scheduler, events = make_scheduler(cfg, desc, runner=FakeRunner(on_run=run))
+    result = scheduler.run()
+    assert_all_finalized_once(events, result, numbers, PlanState.COMPLETED)
+    assert prepared == ["01"]
+    assert applied == {"01": failure == "prepare", "02": bool(failure), "03": True}
+    assert cfg.force_geompre
+    assert not (cfg.scratch_root / "run_001" / "_geom_cache").exists()
+    assert [
+        ev.plan_number for ev in events.of_type(PlanStateEvent)
+        if ev.state is PlanState.PREPROCESSING
+    ] == ["01", "02"]
+
+
+def test_phase_zero_cancellation_is_shared_only_until_last_member_leaves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ras_parallel_runner.engine import geom_dedup
+
+    numbers = ["01", "02", "03"]
+    prj, exe, desc = make_project(tmp_path, numbers)
+    desc[1].geometry_number = "01"
+    runner = FakeRunner()
+    cfg = make_config(prj, exe, numbers, dedup_geompre=True)
+    scheduler, events = make_scheduler(cfg, desc, runner=runner)
+    observations = []
+
+    def prepare(_cfg, _plan, _path, _root, _emit, cancel):
+        for number in ("01", "02"):
+            observations.append((scheduler.cancel_plan(number), cancel.is_set()))
+
+    monkeypatch.setattr(geom_dedup, "prepare_geometry", prepare)
+    result = scheduler.run()
+    assert observations == [(True, False), (True, True)]
+    assert runner.started_order == ["03"]
+    assert result.summary["cancelled"] == 2
+    assert len(events.of_type(PlanFinishedEvent)) == 3
+
+
+def test_queue_duration_falls_back_to_simulation_windows(tmp_path: Path) -> None:
+    _, _, desc = make_project(tmp_path, ["01", "02", "03", "04"], runtimes={"04": 50})
+    for plan, days in zip(desc[:2], (2, 4), strict=True):
+        plan.plan_file.write_text(f"Simulation Date=01JAN2026,0000,0{days}JAN2026,0000\n")
+    jobs = [PlanJob(p) for p in desc]
+    assert [j.plan_number for j in order_jobs(jobs, QueueOrder.LONGEST_FIRST)] == [
+        "04", "02", "01", "03"
+    ]
+    assert [j.plan_number for j in order_jobs(jobs, QueueOrder.SHORTEST_FIRST)] == [
+        "04", "01", "02", "03"
+    ]
 
 
 def test_workspace_prepare_and_manifest_factory_failures_finalize_all_jobs(tmp_path: Path) -> None:
@@ -1039,8 +1323,21 @@ def test_final_manifest_write_failure_returns_none_not_partial_path(tmp_path: Pa
         mf_box.append(mw)
         return mw
 
-    sched, events = make_scheduler(cfg, desc, manifest_factory=_mf_factory)
-    res = sched.run()
+    events = EventCollector()
+    reported_paths = []
+
+    def emit(event: object) -> None:
+        events(event)
+        if isinstance(event, LogEvent) and "Failed to write run manifest" in event.text:
+            reported_paths.append(sched.manifest_path)
+
+    sched, _ = make_scheduler(cfg, desc, emit=emit, manifest_factory=_mf_factory)
+    thread = threading.Thread(target=sched.run, daemon=True)
+    thread.start()
+    thread.join(timeout=10)
+    assert not thread.is_alive(), "Manifest error callback deadlocked reading manifest_path"
+    assert reported_paths == [None]
+    res = events.of_type(BatchFinishedEvent)[0]
 
     assert_all_finalized_once(events, res, ["01"], PlanState.COMPLETED)
     # Even though a partial file exists on disk, final manifest_path MUST be None.
