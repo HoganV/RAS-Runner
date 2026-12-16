@@ -27,7 +27,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ras_parallel_runner.engine.qa_details import QaDetails, load_qa_details
+from ras_parallel_runner.engine.qa_details import (
+    _CELL_MAX_WSEL_ERROR_KEY,
+    _CELL_MAX_WSEL_ERROR_LOCATION_KEY,
+    QaDetails,
+    load_qa_details,
+)
 from ras_parallel_runner.models import PlanJob, PlanState
 from ras_parallel_runner.models.plan import metric_needs_review
 from ras_parallel_runner.ui.design import TOKENS, make_font
@@ -168,7 +173,7 @@ def _human_summary_text(
             wsel_str = format_wsel(qa.max_wsel_error, is_metric)
             reasons.append(
                 "non-finite max WSEL error" if wsel_str == "--"
-                else f"max WSEL error {wsel_str} exceeded {max_wsel_warn:.3g} {unit}"
+                else f"max WSEL error {wsel_str} exceeded {max_wsel_warn:.6g} {unit}"
             )
         if qa.warning_count > 0:
             warning_word = "warning" if qa.warning_count == 1 else "warnings"
@@ -258,6 +263,7 @@ class PlanQaDialog(QDialog):
         super().__init__(parent)
         self._job = job
         self._qa = job.qa
+        self._is_metric = is_metric
         self._details_cancel: Event | None = None
         self._full_log = ""
         self._log_page = 0
@@ -437,7 +443,7 @@ class PlanQaDialog(QDialog):
             (
                 "MAX WSEL ERROR",
                 format_wsel(qa.max_wsel_error, is_metric),
-                f"Limit ≤ {max_wsel_warn:.3g} {unit}",
+                f"Limit ≤ {max_wsel_warn:.6g} {unit}",
                 t.notice_fg if wsel_warn else t.ink,
             ),
             (
@@ -448,7 +454,21 @@ class PlanQaDialog(QDialog):
             ),
         ]
         for col, (label, value, hint, color) in enumerate(qa_items):
-            qa_grid.addWidget(self._build_metric_cell(label, value, hint, color), 0, col)
+            cell = self._build_metric_cell(label, value, hint, color)
+            if label == "MAX WSEL ERROR":
+                self._wsel_metric_cell = cell
+                self.cell_max_wsel_label = QLabel("", cell)
+                self.cell_max_wsel_label.setObjectName("cellMaxWsel")
+                self.cell_max_wsel_label.setTextFormat(Qt.TextFormat.PlainText)
+                self.cell_max_wsel_label.setWordWrap(True)
+                self.cell_max_wsel_label.setStyleSheet(
+                    f"color: {t.ink_secondary}; font-size: 11px; font-weight: 600;"
+                )
+                self.cell_max_wsel_label.setVisible(False)
+                cell_layout = cell.layout()
+                if cell_layout is not None:
+                    cell_layout.addWidget(self.cell_max_wsel_label)
+            qa_grid.addWidget(cell, 0, col, Qt.AlignmentFlag.AlignTop)
             qa_grid.setColumnStretch(col, 1)
         metrics_vbox.addLayout(qa_grid)
 
@@ -648,7 +668,7 @@ class PlanQaDialog(QDialog):
         table.setWordWrap(False)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.setAccessibleName(title)
-        tabs.addTab(table, title)
+        tabs.addTab(table, title.replace("&", "&&"))
         return table
 
     @staticmethod
@@ -656,7 +676,9 @@ class PlanQaDialog(QDialog):
         table.setRowCount(len(rows))
         for row, (label, value) in enumerate(rows):
             table.setItem(row, 0, QTableWidgetItem(label))
-            table.setItem(row, 1, QTableWidgetItem(value))
+            item = QTableWidgetItem(value)
+            item.setToolTip(value)
+            table.setItem(row, 1, item)
 
     def _show_runtime(self, details: QaDetails | None = None) -> None:
         qa = self._qa
@@ -742,6 +764,27 @@ class PlanQaDialog(QDialog):
             self.volume_table, details.volume or (("Volume accounting", "Unavailable"),)
         )
         self._show_runtime(details)
+        self._update_cell_max_wsel(details)
+
+    def _update_cell_max_wsel(self, details: QaDetails) -> None:
+        diag = dict(details.diagnostics)
+        value = diag.get(_CELL_MAX_WSEL_ERROR_KEY)
+        if not value:
+            self.cell_max_wsel_label.clear()
+            self.cell_max_wsel_label.setToolTip("")
+            self.cell_max_wsel_label.setVisible(False)
+            self._wsel_metric_cell.setToolTip("")
+            return
+        display_value = value if " " in value else f"{value} {wsel_unit_label(self._is_metric)}"
+        location = diag.get(_CELL_MAX_WSEL_ERROR_LOCATION_KEY)
+        tooltip_lines = [f"2D cell max WSEL error: {display_value}"]
+        if location:
+            tooltip_lines.append(f"Location: {location}")
+        tooltip = "\n".join(tooltip_lines)
+        self.cell_max_wsel_label.setText(f"2D cell max: {display_value}")
+        self.cell_max_wsel_label.setToolTip(tooltip)
+        self.cell_max_wsel_label.setVisible(True)
+        self._wsel_metric_cell.setToolTip(tooltip)
 
     def _set_details_status(self, text: str) -> None:
         self.details_status.setText(text)

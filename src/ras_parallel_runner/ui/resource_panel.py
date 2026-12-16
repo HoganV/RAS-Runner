@@ -1185,5 +1185,5 @@ class ResourcePanel(QFrame):
             else ""
         )
         self.thresholds_label.setText(
-            f"Warn when Vol > {vol:.1f}% or WSEL > {wsel:.3g} {unit}{timeout}"
+            f"Warn when Vol > {vol:.1f}% or WSEL > {wsel:.6g} {unit}{timeout}"
         )

@@ -71,7 +71,7 @@ def _wsel_thresholds(data: dict) -> dict[str, float]:
 
 
 def _valid_wsel_threshold(value: object, is_metric: bool) -> TypeGuard[int | float]:
-    # The dialog's two-decimal US spin box rounds its minimum down to 0.00 ft.
+    # Match the dialog's accepted WSEL range (0.0 ft for US, 0.001 m for metric).
     return _in_range(value, 0.001 if is_metric else 0.0, 50.0)
 
 
