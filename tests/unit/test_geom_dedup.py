@@ -268,3 +268,213 @@ def test_worker_calls_real_geometry_only_api_with_scoped_flags(model, monkeypatc
     assert calls == [staged.with_suffix(".p01")]
     assert msg_queue.get_nowait() == {"kind": "result", "ok": True, "verified": True}
     assert calls[0].read_bytes() == _PLAN
+
+
+def _write_compiled_7x_hdf(
+    path: Path,
+    *,
+    version: str = "HEC-RAS 7.0 April 2026",
+    include_xs_attrs: bool = True,
+    include_xsec_tables: bool = True,
+    include_stray_geompre: bool = False,
+    include_2d_area: bool = False,
+    include_2d_tables: bool = True,
+) -> None:
+    with h5py.File(path, "w") as hdf:
+        hdf.attrs["File Type"] = "HEC-RAS Results"
+        hdf.attrs["File Version"] = version
+        if include_xs_attrs:
+            hdf.create_dataset("Geometry/Cross Sections/Attributes", data=[1])
+        if include_stray_geompre:
+            hdf.create_dataset("Geometry/GeomPreprocess/Stray", data=[1])
+        if include_xsec_tables:
+            hdf.create_dataset("Geometry/Cross Sections/Property Tables/XSEC Info", data=[1])
+            hdf.create_dataset("Geometry/Cross Sections/Property Tables/XSEC Value", data=[1.0])
+        if include_2d_area:
+            area = hdf.create_group("Geometry/2D Flow Areas/Perimeter 1")
+            area.create_dataset("Cells Center Coordinate", data=[[0.0, 0.0]])
+            if include_2d_tables:
+                for ds in (
+                    "Cells Volume Elevation Info",
+                    "Cells Volume Elevation Values",
+                    "Faces Area Elevation Info",
+                    "Faces Area Elevation Values",
+                ):
+                    area.create_dataset(ds, data=[1])
+
+
+def test_embedded_7x_prepare_seed_groups_and_stale_c_cleanup(model, monkeypatch):
+    cfg, plans, staged, cache = model
+    staged.with_suffix(".x01").write_bytes(b"stale x")
+
+    class Runner:
+        def __init__(self, *, worker_target):
+            pass
+
+        def run(self, config, plan, staged_prj, worker_id, emit, cancel):
+            assert not staged_prj.with_suffix(".c01").exists()
+            assert not staged_prj.with_suffix(".x01").exists()
+            _write_compiled_7x_hdf(staged_prj.with_suffix(".g01.hdf"))
+            staged_prj.with_suffix(".x01").write_bytes(b"fresh 7.0 x01")
+
+    monkeypatch.setattr(geom_dedup, "PlanRunner", Runner)
+    geom_dedup.prepare_geometry(cfg, plans[0], staged, cache, lambda _: None, threading.Event())
+    assert not (cache / "g01/test.c01").exists()
+    assert (cache / "g01/test.x01").read_bytes() == b"fresh 7.0 x01"
+
+    prj = Path(shutil.copytree(cfg.project_prj.parent, cache.parent / "slot")) / staged.name
+    prj.with_suffix(".x01").write_bytes(b"old x")
+    seeded = geom_dedup.seed_geometry(cfg, plans[1], prj, cache)
+    assert not seeded.clear_geompre and not seeded.force_geompre
+    assert not prj.with_suffix(".c01").exists()
+    assert prj.with_suffix(".x01").read_bytes() == b"fresh 7.0 x01"
+    assert b"Run HTab= 0 \r\n" in prj.with_suffix(".p02").read_bytes()
+    assert b"UNET Use Existing IB Tables= -1" in prj.with_suffix(".p02").read_bytes()
+
+    # Source already has verified 7.0 embedded HDF + fresh .x01 (no .c01) -> no rebuild needed.
+    cfg.project_prj.with_suffix(".c01").unlink()
+    _write_compiled_7x_hdf(cfg.project_prj.with_suffix(".g01.hdf"))
+    cfg.project_prj.with_suffix(".x01").write_bytes(b"fresh source x01")
+    assert geom_dedup.geometry_groups(cfg, plans) == {}
+    cfg.project_prj.with_suffix(".x01").unlink()
+    assert geom_dedup.geometry_groups(cfg, plans) == {"g01": plans}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing x01",
+        "empty x01",
+        "legacy 6x hdf",
+        "stray geompre only",
+        "missing xsec",
+        "incomplete 2d",
+    ],
+)
+def test_embedded_7x_prepare_rejects_unqualified_products(model, monkeypatch, case):
+    cfg, plans, staged, cache = model
+
+    class Runner:
+        def __init__(self, *, worker_target):
+            pass
+
+        def run(self, config, plan, staged_prj, worker_id, emit, cancel):
+            hdf = staged_prj.with_suffix(".g01.hdf")
+            xfile = staged_prj.with_suffix(".x01")
+            if case == "missing x01":
+                _write_compiled_7x_hdf(hdf)
+            elif case == "empty x01":
+                _write_compiled_7x_hdf(hdf)
+                xfile.write_bytes(b"")
+            elif case == "legacy 6x hdf":
+                _write_compiled_7x_hdf(hdf, version="HEC-RAS 6.6 September 2024")
+                xfile.write_bytes(b"x")
+            elif case == "stray geompre only":
+                _write_compiled_7x_hdf(
+                    hdf,
+                    include_xs_attrs=False,
+                    include_xsec_tables=False,
+                    include_stray_geompre=True,
+                )
+                xfile.write_bytes(b"x")
+            elif case == "missing xsec":
+                _write_compiled_7x_hdf(hdf, include_xsec_tables=False)
+                xfile.write_bytes(b"x")
+            else:
+                _write_compiled_7x_hdf(hdf, include_2d_area=True, include_2d_tables=False)
+                xfile.write_bytes(b"x")
+
+    monkeypatch.setattr(geom_dedup, "PlanRunner", Runner)
+    with pytest.raises(RuntimeError):
+        geom_dedup.prepare_geometry(cfg, plans[0], staged, cache, lambda _: None, threading.Event())
+    assert not (cache / "g01").exists()
+
+
+def test_embedded_7x_seed_rolls_back_removed_stale_c_on_failure(model, monkeypatch):
+    cfg, plans, staged, cache = model
+
+    class Runner:
+        def __init__(self, *, worker_target):
+            pass
+
+        def run(self, config, plan, staged_prj, worker_id, emit, cancel):
+            _write_compiled_7x_hdf(staged_prj.with_suffix(".g01.hdf"))
+            staged_prj.with_suffix(".x01").write_bytes(b"fresh 7.0 x01")
+
+    monkeypatch.setattr(geom_dedup, "PlanRunner", Runner)
+    geom_dedup.prepare_geometry(cfg, plans[0], staged, cache, lambda _: None, threading.Event())
+
+    prj = Path(shutil.copytree(cfg.project_prj.parent, cache.parent / "slot")) / staged.name
+    prj.with_suffix(".x01").write_bytes(b"old x")
+    original_hdf = prj.with_suffix(".g01.hdf").read_bytes()
+    real_replace = Path.replace
+
+    def fail_on_plan(path, target):
+        if target.name == "test.p02":
+            raise OSError("cannot replace plan")
+        return real_replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_on_plan)
+    with pytest.raises(OSError, match="cannot replace plan"):
+        geom_dedup.seed_geometry(cfg, plans[1], prj, cache)
+
+    assert prj.with_suffix(".g01.hdf").read_bytes() == original_hdf
+    assert prj.with_suffix(".c01").read_bytes() == b"old tables"
+    assert prj.with_suffix(".x01").read_bytes() == b"old x"
+    assert prj.with_suffix(".p02").read_bytes() == _PLAN
+
+
+@pytest.mark.parametrize("tamper", ["missing x", "stale x", "unexpected c", "linked x"])
+def test_embedded_7x_seed_rejects_tampered_cache_and_linked_x(model, monkeypatch, tamper):
+    cfg, plans, staged, cache = model
+
+    class Runner:
+        def __init__(self, *, worker_target):
+            pass
+
+        def run(self, config, plan, staged_prj, worker_id, emit, cancel):
+            _write_compiled_7x_hdf(staged_prj.with_suffix(".g01.hdf"))
+            staged_prj.with_suffix(".x01").write_bytes(b"fresh 7.0 x01")
+
+    monkeypatch.setattr(geom_dedup, "PlanRunner", Runner)
+    geom_dedup.prepare_geometry(cfg, plans[0], staged, cache, lambda _: None, threading.Event())
+
+    prj = Path(shutil.copytree(cfg.project_prj.parent, cache.parent / "slot")) / staged.name
+    if tamper == "missing x":
+        (cache / "g01/test.x01").unlink()
+    elif tamper == "stale x":
+        os.utime(cache / "g01/test.x01", (1, 1))
+    elif tamper == "unexpected c":
+        (cache / "g01/test.c01").write_bytes(b"bogus")
+    else:
+        x_staged = prj.with_suffix(".x01")
+        x_staged.write_bytes(b"x")
+        real_link = geom_dedup.is_link_or_junction
+        monkeypatch.setattr(
+            geom_dedup, "is_link_or_junction", lambda p: True if p == x_staged else real_link(p)
+        )
+
+    with pytest.raises(RuntimeError):
+        geom_dedup.seed_geometry(cfg, plans[1], prj, cache)
+    assert prj.with_suffix(".p02").read_bytes() == _PLAN
+    assert prj.with_suffix(".c01").read_bytes() == b"old tables"
+
+
+def test_legacy_carries_fresh_x_file_when_produced(model, monkeypatch):
+    cfg, plans, staged, cache = model
+
+    class Runner:
+        def __init__(self, *, worker_target):
+            pass
+
+        def run(self, config, plan, staged_prj, worker_id, emit, cancel):
+            _write_hdf(staged_prj.with_suffix(".g01.hdf"))
+            staged_prj.with_suffix(".c01").write_bytes(b"legacy tables")
+            staged_prj.with_suffix(".x01").write_bytes(b"legacy x01")
+
+    monkeypatch.setattr(geom_dedup, "PlanRunner", Runner)
+    geom_dedup.prepare_geometry(cfg, plans[0], staged, cache, lambda _: None, threading.Event())
+    prj = Path(shutil.copytree(cfg.project_prj.parent, cache.parent / "slot")) / staged.name
+    geom_dedup.seed_geometry(cfg, plans[1], prj, cache)
+    assert prj.with_suffix(".c01").read_bytes() == b"legacy tables"
+    assert prj.with_suffix(".x01").read_bytes() == b"legacy x01"

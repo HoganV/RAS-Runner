@@ -27,6 +27,19 @@ from ras_parallel_runner.models.events import LogEvent, PlanProgressEvent, Worke
 from ras_parallel_runner.models.plan import PlanDescriptor
 
 _NUMBER = re.compile(r"[0-9]{2}")
+_HECRAS_VERSION = re.compile(
+    r"^HEC-RAS\s+(?P<major>\d+)\.(?P<minor>\d+)(?:\.\d+)?\b", re.IGNORECASE
+)
+_1D_PROPERTY_TABLES = (
+    "Geometry/Cross Sections/Property Tables/XSEC Info",
+    "Geometry/Cross Sections/Property Tables/XSEC Value",
+)
+_2D_COMPILED_DATASETS = (
+    "Cells Volume Elevation Info",
+    "Cells Volume Elevation Values",
+    "Faces Area Elevation Info",
+    "Faces Area Elevation Values",
+)
 _PHASE_WORKER_ID = 1  # The scheduler stages the representative in slot 1.
 _SEED_FLAGS = {"run htab": "0", "unet use existing ib tables": "-1"}
 _FLAG_LABELS = {
@@ -48,9 +61,15 @@ def _geometry_tag(plan: PlanDescriptor) -> str | None:
     return f"g{number}" if _NUMBER.fullmatch(number) else None
 
 
-def _geometry_files(prj: Path, tag: str) -> tuple[Path, Path, Path]:
+def _geometry_files(prj: Path, tag: str) -> tuple[Path, Path, Path, Path]:
     base = prj.with_suffix(f".{tag}")
-    return base, base.with_name(f"{base.name}.hdf"), prj.with_suffix(f".c{tag[1:]}")
+    number = tag[1:]
+    return (
+        base,
+        base.with_name(f"{base.name}.hdf"),
+        prj.with_suffix(f".c{number}"),
+        prj.with_suffix(f".x{number}"),
+    )
 
 
 def _stamp(path: Path) -> list[int] | None:
@@ -60,6 +79,69 @@ def _stamp(path: Path) -> list[int] | None:
     except FileNotFoundError:
         return None
     return [info.st_size, info.st_mtime_ns]
+
+
+def _decode_attr(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace").strip("\x00").strip()
+    if hasattr(value, "decode"):
+        return value.decode("utf-8", errors="replace").strip("\x00").strip()
+    return str(value).strip("\x00").strip()
+
+
+def _nonempty_dataset(root: Any, rel_path: str) -> bool:
+    import h5py
+
+    obj = root.get(rel_path)
+    return isinstance(obj, h5py.Dataset) and obj.size > 0
+
+
+def _embedded_compiled_tables_status(path: Path) -> tuple[bool, str]:
+    """Qualify a HEC-RAS 7.x geometry HDF with real nonempty compiled tables."""
+    import h5py
+
+    try:
+        with h5py.File(path, "r") as hdf:
+            version = _decode_attr(hdf.attrs.get("File Version"))
+            match = _HECRAS_VERSION.match(version)
+            if not match or int(match.group("major")) < 7:
+                return False, f"unsupported File Version for embedded tables: {version!r}"
+
+            verified_families = 0
+            if _nonempty_dataset(hdf, "Geometry/Cross Sections/Attributes"):
+                missing_xs = [p for p in _1D_PROPERTY_TABLES if not _nonempty_dataset(hdf, p)]
+                if missing_xs:
+                    return False, f"missing compiled 1D tables: {', '.join(missing_xs)}"
+                verified_families += 1
+
+            areas = hdf.get("Geometry/2D Flow Areas")
+            if isinstance(areas, h5py.Group):
+                populated_areas = [
+                    (name, item)
+                    for name, item in areas.items()
+                    if name != "Attributes"
+                    and isinstance(item, h5py.Group)
+                    and _nonempty_dataset(item, "Cells Center Coordinate")
+                ]
+                for name, area in populated_areas:
+                    missing_2d = [
+                        d for d in _2D_COMPILED_DATASETS if not _nonempty_dataset(area, d)
+                    ]
+                    if missing_2d:
+                        return (
+                            False,
+                            f"2D area {name!r} missing compiled tables: {', '.join(missing_2d)}",
+                        )
+                if populated_areas:
+                    verified_families += 1
+
+            if verified_families == 0:
+                return False, "no populated compiled geometry tables found"
+            return True, f"embedded compiled tables verified ({version})"
+    except (OSError, KeyError, ValueError) as exc:
+        return False, f"could not inspect embedded tables: {exc}"
 
 
 def geometry_groups(
@@ -79,14 +161,14 @@ def geometry_groups(
     for tag, members in candidates.items():
         if len({member.plan_number for member in members}) < 2:
             continue
-        geom, hdf, tables = _geometry_files(Path(config.project_prj), tag)
+        geom, hdf, tables, xfile = _geometry_files(Path(config.project_prj), tag)
         try:
             if not geom.is_file() or geom.stat().st_size == 0:
                 continue
             if (
                 config.force_geompre
                 or config.clear_geompre
-                or _needs_preprocessing(geom, hdf, tables)
+                or _needs_preprocessing(geom, hdf, tables, xfile)
             ):
                 groups[tag] = members
         except OSError:
@@ -95,13 +177,23 @@ def geometry_groups(
     return groups
 
 
-def _needs_preprocessing(geom: Path, *products: Path) -> bool:
+def _is_fresh_file(path: Path, *, oldest_ns: int) -> bool:
+    if is_link_or_junction(path) or not path.is_file():
+        return False
+    stamp = _stamp(path)
+    return stamp is not None and stamp[0] > 0 and stamp[1] >= oldest_ns
+
+
+def _needs_preprocessing(geom: Path, hdf: Path, tables: Path, xfile: Path) -> bool:
     geom_mtime = geom.stat().st_mtime_ns
-    for path in products:
-        stamp = _stamp(path) if path.is_file() else None
-        if stamp is None or stamp[0] == 0 or stamp[1] < geom_mtime:
-            return True
-    return False
+    if not _is_fresh_file(hdf, oldest_ns=geom_mtime):
+        return True
+    if _is_fresh_file(tables, oldest_ns=geom_mtime):
+        return False
+    if not _is_fresh_file(xfile, oldest_ns=geom_mtime):
+        return True
+    embedded_ok, _ = _embedded_compiled_tables_status(hdf)
+    return not embedded_ok
 
 
 def _check_private_file(path: Path, *, optional: bool = False) -> None:
@@ -145,7 +237,7 @@ def _updated_flags(text: bytes, flags: dict[str, str], *, add_missing: bool = Fa
 
 def _staged_inputs(
     config: BatchConfig, plan: PlanDescriptor, staged_prj: Path, cache_root: Path
-) -> tuple[str, Path, Path, Path, Path]:
+) -> tuple[str, Path, Path, Path, Path, Path]:
     _validate_staged_not_source(staged_prj, config, plan)
     if is_link_or_junction(staged_prj.parent) or is_link_or_junction(cache_root):
         raise RuntimeError("Geometry preprocessing requires a private staging slot and cache.")
@@ -156,12 +248,12 @@ def _staged_inputs(
     if tag is None or not _NUMBER.fullmatch(plan.plan_number) or plan.is_steady:
         raise RuntimeError(f"{plan.plan_tag} has no supported shared geometry for preprocessing.")
     plan_path = staged_prj.with_suffix(f".{plan.plan_tag}")
-    geom, hdf, tables = _geometry_files(staged_prj, tag)
+    geom, hdf, tables, xfile = _geometry_files(staged_prj, tag)
     for path in (staged_prj, plan_path, geom):
         _check_private_file(path)
-    for path in (hdf, tables):
+    for path in (hdf, tables, xfile):
         _check_private_file(path, optional=True)
-    return tag, plan_path, geom, hdf, tables
+    return tag, plan_path, geom, hdf, tables, xfile
 
 
 def _check_plan(plan_path: Path, tag: str) -> bytes:
@@ -179,22 +271,48 @@ def _check_plan(plan_path: Path, tag: str) -> bytes:
     return text
 
 
-def _verify_products(hdf: Path, tables: Path, *, oldest_ns: int) -> None:
+def _verify_fresh_file(path: Path, *, oldest_ns: int) -> None:
+    _check_private_file(path, optional=True)
+    stamp = _stamp(path)
+    if stamp is None or stamp[0] == 0 or stamp[1] < oldest_ns:
+        raise RuntimeError(f"Geometry preprocessor did not produce a fresh {path.name}.")
+    with path.open("rb") as stream:
+        if not stream.read(1):
+            raise RuntimeError(f"Geometry product is unreadable: {path.name}")
+
+
+def _verify_products(
+    hdf: Path, tables: Path, xfile: Path, *, oldest_ns: int
+) -> tuple[Path, ...]:
     from ras_commander.geom import GeomPreprocessor
 
-    for path in (hdf, tables):
-        _check_private_file(path, optional=True)
-        stamp = _stamp(path)
-        if stamp is None or stamp[0] == 0 or stamp[1] < oldest_ns:
-            raise RuntimeError(f"Geometry preprocessor did not produce a fresh {path.name}.")
+    _verify_fresh_file(hdf, oldest_ns=oldest_ns)
     ready, detail = GeomPreprocessor._geometry_hdf_readiness(hdf)
     if not ready:
         raise RuntimeError(f"Geometry HDF {hdf.name} is not usable: {detail}")
-    # This proprietary file has no supported reader. Native success, a fresh
-    # write, and readable nonempty bytes are required before it can be reused.
-    with tables.open("rb") as stream:
-        if not stream.read(1):
-            raise RuntimeError(f"Geometry tables are unreadable: {tables.name}")
+
+    _check_private_file(tables, optional=True)
+    _check_private_file(xfile, optional=True)
+
+    if tables.exists():
+        # Legacy .c## has no supported reader; native success, a fresh write,
+        # and readable nonempty bytes are required before it can be reused.
+        _verify_fresh_file(tables, oldest_ns=oldest_ns)
+        products: list[Path] = [hdf, tables]
+        if xfile.exists():
+            _verify_fresh_file(xfile, oldest_ns=oldest_ns)
+            products.append(xfile)
+        return tuple(products)
+
+    embedded_ok, embedded_detail = _embedded_compiled_tables_status(hdf)
+    if not embedded_ok:
+        raise RuntimeError(
+            f"Geometry preprocessor did not produce a fresh {tables.name} "
+            f"and {hdf.name} lacks verified embedded tables ({embedded_detail})."
+        )
+    # HEC-RAS 7.x requires the fresh .x## preprocessor output alongside .g##.hdf.
+    _verify_fresh_file(xfile, oldest_ns=oldest_ns)
+    return (hdf, xfile)
 
 
 def _geometry_worker(request: WorkerRequest, msg_queue: Any, start_gate: Any) -> None:
@@ -262,8 +380,10 @@ def prepare_geometry(
     emit: Callable[[object], None],
     cancel: threading.Event,
 ) -> None:
-    """Run one representative and atomically publish its verified geometry pair."""
-    tag, plan_path, geom, hdf, tables = _staged_inputs(config, plan, staged_prj, cache_root)
+    """Run one representative and atomically publish its verified geometry products."""
+    tag, plan_path, geom, hdf, tables, xfile = _staged_inputs(
+        config, plan, staged_prj, cache_root
+    )
     _check_plan(plan_path, tag)
     target = cache_root / tag
     if target.exists() or is_link_or_junction(target):
@@ -292,9 +412,10 @@ def prepare_geometry(
         if isinstance(event, LogEvent) and event.level in {"WARNING", "ERROR"}:
             emit(replace(event, text=f"{tag} geometry preprocessing: {event.text}"))
 
-    # Remove the disposable .c## beforehand; preserve the authored data in a
-    # copied HDF and let the native preprocessor invalidate compiled products.
+    # Remove disposable .c##/.x## beforehand to enforce fresh outputs; preserve
+    # authored data in a copied HDF and let the native preprocessor refresh it.
     tables.unlink(missing_ok=True)
+    xfile.unlink(missing_ok=True)
     started = time.time_ns()
     PlanRunner(worker_target=_geometry_worker).run(
         config, plan, staged_prj, _PHASE_WORKER_ID, forward_diagnostics, cancel
@@ -303,14 +424,19 @@ def prepare_geometry(
         raise RuntimeError(f"Native preprocessing changed the authored geometry text {geom.name}.")
     if _stamp(hdf) == input_hdf:
         raise RuntimeError(f"Native preprocessing did not refresh {hdf.name}.")
-    _verify_products(hdf, tables, oldest_ns=max(geom.stat().st_mtime_ns, started - 1_000_000_000))
+    verified_paths = _verify_products(
+        hdf,
+        tables,
+        xfile,
+        oldest_ns=max(geom.stat().st_mtime_ns, started - 1_000_000_000),
+    )
 
     cache_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache_root, prefix=f".{tag}-") as tmp:
         pending = Path(tmp) / tag
         pending.mkdir()
         products = {}
-        for path in (hdf, tables):
+        for path in verified_paths:
             copy = pending / path.name
             shutil.copy2(path, copy)
             products[path.name] = _stamp(copy)
@@ -333,7 +459,9 @@ def seed_geometry(
     config: BatchConfig, plan: PlanDescriptor, staged_prj: Path, cache_root: Path
 ) -> BatchConfig:
     """Seed a fresh slot from a verified cache entry or raise without changing its flags."""
-    tag, plan_path, geom, hdf, tables = _staged_inputs(config, plan, staged_prj, cache_root)
+    tag, plan_path, geom, hdf, tables, xfile = _staged_inputs(
+        config, plan, staged_prj, cache_root
+    )
     plan_text = _check_plan(plan_path, tag)
     entry = cache_root / tag
     if not entry.is_dir() or is_link_or_junction(entry):
@@ -347,28 +475,42 @@ def seed_geometry(
         or evidence.get("input_hdf") != _stamp(hdf)
     ):
         raise RuntimeError(f"Geometry inputs differ from the shared {tag} preprocessing inputs.")
-    cached_hdf, cached_tables = entry / hdf.name, entry / tables.name
-    _verify_products(cached_hdf, cached_tables, oldest_ns=geom.stat().st_mtime_ns)
-    product_stamps = {path.name: _stamp(path) for path in (cached_hdf, cached_tables)}
+
+    verified = _verify_products(
+        entry / hdf.name,
+        entry / tables.name,
+        entry / xfile.name,
+        oldest_ns=geom.stat().st_mtime_ns,
+    )
+    product_stamps = {path.name: _stamp(path) for path in verified}
     if evidence.get("products") != product_stamps:
         raise RuntimeError(f"Shared geometry cache products changed after verification: {tag}.")
 
     with tempfile.TemporaryDirectory(dir=staged_prj.parent, prefix=f".{tag}-seed-") as tmp:
         pending = Path(tmp)
-        for cached in (cached_hdf, cached_tables):
+        for cached in verified:
             shutil.copy2(cached, pending / cached.name)
         patched_plan = pending / plan_path.name
         patched_plan.write_bytes(_updated_flags(plan_text, _SEED_FLAGS, add_missing=True))
         shutil.copymode(plan_path, patched_plan)
 
-        # A slot is private until this function returns. Keep the original
-        # pair for rollback and publish the plan flags only after both copies.
+        dest_by_name = {dest.name: dest for dest in (hdf, tables, xfile)}
+        to_install = [dest_by_name[path.name] for path in verified]
+        to_remove = [dest for dest in (tables, xfile) if dest not in to_install]
+
+        # A slot is private until this function returns. Keep original files
+        # (including stale .c##/.x## removed by this mode) for rollback and
+        # publish the plan flags only after all geometry products are in place.
         backups: dict[Path, Path | None] = {}
         try:
-            for dest in (hdf, tables):
+            for dest in to_install:
                 backup = pending / f"{dest.name}.original"
                 backups[dest] = dest.replace(backup) if dest.exists() else None
                 (pending / dest.name).replace(dest)
+            for dest in to_remove:
+                if dest.exists():
+                    backup = pending / f"{dest.name}.original"
+                    backups[dest] = dest.replace(backup)
             patched_plan.replace(plan_path)
         except OSError:
             for dest, backup in backups.items():
