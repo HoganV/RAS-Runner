@@ -2,16 +2,48 @@
 
 ## Install and HEC-RAS setup
 
-Choose a [Windows x64 release](https://github.com/HoganV/RAS-Runner/releases).
-Extract the entire portable ZIP (`RAS-Parallel-Runner-v0.1.2-win64.zip`) to a short local folder outside
-OneDrive or SharePoint (keeping `RasParallelRunner.exe` beside its sibling DLLs
-and folders; do not launch from Windows Explorer's ZIP preview). To verify a
-download in PowerShell, compare `Get-FileHash .\RAS-Parallel-Runner-v0.1.2-win64.zip -Algorithm SHA256`
-against the accompanying `.sha256` file.
+Download `RasParallelRunner.exe` from a [Windows x64 release](https://github.com/HoganV/RAS-Runner/releases)
+and run it from any local folder. The app works offline and needs no installer
+or administrator rights. To verify the download, run
+`Get-FileHash .\RasParallelRunner.exe -Algorithm SHA256` in PowerShell from the
+download folder and compare the `Hash` to the SHA-256 in that release's notes.
 
 Before headless runs, open your target HEC-RAS installation once interactively
 under your Windows user account and accept its Terms & Conditions (TCU). The
 runner checks TCU status but cannot accept it on your behalf.
+
+### Runtime cache and application menu
+
+On the first launch of each build, a preparing splash appears while the launcher
+verifies and extracts its embedded PyInstaller one-folder runtime, including
+licenses, notices and offline guides. Each cached build uses about 200 MiB
+under `%LOCALAPPDATA%\RasParallelRunner\runtime\<version>-<hash>`. Allow extra
+space for temporary extraction and for your separate HEC-RAS scratch and outputs.
+Later launches reuse the cache even if you move or rename the downloaded EXE.
+Launching again repairs an incomplete cache. Keep projects, outputs and any
+other files you want to keep outside `runtime`.
+
+Open **⋯ → Application** for:
+
+- **Manage cached versions… → Remove unused builds** to clear unused runtime
+  caches. Automatic cleanup after launch keeps the current and previous builds;
+  runtimes in use are protected.
+- **About RAS Parallel Runner** to see the app version and runtime folder.
+- **Open application data folder**, **Open logs folder**, and **Open offline guides**.
+
+### Updates and rollback
+
+Close the app before replacing the downloaded EXE with a newer one. To roll
+back, close the app and run an older release EXE; it can recreate its runtime
+if that cache is gone. Point shortcuts at the downloaded EXE, never at the cache.
+
+If upgrading from before 0.1.3, just run the new download and replace shortcuts
+that point to the old extracted bundle. You can remove the old ZIP's extracted
+folder manually after checking it for projects, outputs or other user files.
+Leave user scratch and recovery files in place. Run preferences stay at their
+existing path; old unversioned `preferences.json` files are upgraded on the next
+normal save. The theme and recent projects stay in their existing Windows
+settings (Qt `QSettings`).
 
 ## Light and dark mode
 

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication
 
 from ras_parallel_runner import __version__
 from ras_parallel_runner.logging_config import configure_logging, ensure_standard_streams
+from ras_parallel_runner.runtime_cache import prune_runtime_cache
 
 logger = logging.getLogger(__name__)
 
@@ -203,6 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     log_file = Path(args.log_file) if args.log_file else None
     configure_logging(log_file=log_file)
+    prune_runtime_cache()
 
     if args.self_test:
         from ras_parallel_runner.self_test import run_self_test

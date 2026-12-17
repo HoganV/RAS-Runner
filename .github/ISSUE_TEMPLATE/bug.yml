@@ -11,7 +11,8 @@ body:
     id: runner
     attributes:
       label: Runner version or commit
-      placeholder: "0.1.2"
+      description: Find the version under ⋯ → Application → About RAS Parallel Runner. For startup failures, give the release or CI run you downloaded from.
+      placeholder: "0.1.3"
     validations:
       required: true
   - type: input
@@ -25,7 +26,7 @@ body:
     id: steps
     attributes:
       label: Steps to reproduce
-      description: Use a public example project if possible. Include the output mode, worker count and any remote backend.
+      description: For launch issues, say whether it was the first launch, an update, or a moved or renamed EXE. For solver issues, use a public example if possible and include the output mode, worker count and any remote backend.
     validations:
       required: true
   - type: textarea
@@ -38,6 +39,6 @@ body:
     id: actual
     attributes:
       label: What happened instead?
-      description: Include any error message or a short, sanitized excerpt from the run log or run_manifest.json.
+      description: Include any error message or a short, sanitized excerpt from the run log or run_manifest.json. Use ⋯ → Application → Open logs folder to find application logs.
     validations:
       required: true

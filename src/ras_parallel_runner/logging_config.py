@@ -9,6 +9,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import IO, Any
 
+from ras_parallel_runner.runtime_cache import app_data_dir
+
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
@@ -58,12 +60,7 @@ class _SafeStreamHandler(logging.StreamHandler):
 
 def default_log_file() -> Path:
     """Return the default per-user log file path for frozen GUI sessions."""
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        base = Path(local_app_data) / "RasParallelRunner" / "logs"
-    else:
-        base = Path.home() / ".ras_parallel_runner" / "logs"
-    return base / "ras_parallel_runner.log"
+    return app_data_dir() / "logs" / "ras_parallel_runner.log"
 
 
 def configure_logging(

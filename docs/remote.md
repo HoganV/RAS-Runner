@@ -11,7 +11,7 @@ For Docker and Slurm, **Force geometry preprocessing** enables the native
 geometry step in the private plan and removes the disposable `.c##` tables.
 It keeps the geometry HDF so the worker can use its authored layer associations.
 
-The portable Windows build bundles the required `ras-commander` remote adapters,
+The Windows EXE bundles the required `ras-commander` remote adapters,
 so you do not need to install Python on the controller (source installs include
 `ras-commander[compute]>=0.127.0` automatically, and no extra `remote-docker`
 package is needed because the Docker backend uses the Docker CLI). Use a

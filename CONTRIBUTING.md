@@ -8,9 +8,9 @@ For security concerns, follow [SECURITY.md](SECURITY.md).
 For bugs and feature requests, check existing issues for duplicates and use the
 [issue forms](https://github.com/HoganV/RAS-Runner/issues/new/choose). For bugs, include:
 
-- App version (or commit SHA), Windows version, and HEC-RAS version
+- App version from **⋯ → Application → About RAS Parallel Runner** (or commit SHA for source builds), Windows version, and HEC-RAS version
 - Clear steps to reproduce and expected vs. actual behavior
-- Relevant `run_manifest.json` or error-log excerpts
+- Relevant `run_manifest.json` or error-log excerpts (**⋯ → Application → Open logs folder**)
 - A minimal reproducer based on a small public sample project (such as a standard HEC-RAS example)
 
 **Do not attach proprietary, client, or sensitive models, credentials, or private local machine paths.**
@@ -103,7 +103,7 @@ run only in tests and add no hashing overhead to normal simulations.
 ### Continuous integration and solver validation
 
 **CI runs without a HEC-RAS installation.** Every PR, manual dispatch and push to
-`main`, a numeric version branch (e.g. `0.1.2`) or `release/**` gets all three
+`main`, a numeric version branch (e.g. `0.1.3`) or `release/**` gets all three
 Windows checks. Pushes to `feature/**`, `fix/**` and `bugfix/**` run the two
 Python jobs. Both run lint, offscreen `pytest -m "not integration"` and the source
 `--self-test`. CI fails if no simulator cases run or any of them skip.
@@ -127,20 +127,24 @@ select these checks from GitHub Actions:
 
 For opt-in local tests against a real HEC-RAS installation (`tests/integration/test_parallel_real_ras.py` and `tests/integration/test_real_ras_windows_scenarios.py`), see [Windows validation](docs/windows-validation.md). Keep all local validation outputs under git-ignored `_scratch/`.
 
-## Packaging (Windows Portable Build)
+## Packaging (Windows EXE)
 
-For a candidate build on GitHub, choose **Actions → CI → Run workflow** and select the candidate branch.
-After all three Windows jobs pass, download the portable ZIP and its `.sha256` file from the run's
-**Artifacts** section. Manual builds retain both files for 30 days without publishing a release.
+Pushes to numeric version branches and `release/**` produce a candidate build. For other
+branches, choose **Actions → CI → Run workflow** on GitHub and select the candidate branch.
+After all three Windows jobs pass, get `RasParallelRunner.exe` from the run's **Artifacts** section.
+The frozen Windows job runs the packaged self-test through the launcher itself and prints the
+EXE's SHA-256. Candidate builds retain the artifact for 30 days without publishing a release.
 
-`packaging/build_windows.ps1` resolves `uv` via `$env:UV_EXE`, `PATH`, or standard user install locations, runs lint, unit tests, and source `--self-test`, builds `dist\RasParallelRunner\RasParallelRunner.exe`, and verifies the packaged `--self-test`:
+`packaging/build_windows.ps1` resolves `uv` via `$env:UV_EXE`, `PATH`, or standard user
+install locations, then runs lint, unit tests and the source `--self-test`. It builds
+an internal PyInstaller one-folder bundle with licenses, notices and offline guides,
+and uses the built-in Windows .NET Framework C# compiler
+(`%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`) to wrap it in
+`dist\RasParallelRunner.exe`. The script verifies `--self-test` through that EXE:
 
 ```powershell
-# Full validation build (no ZIP)
-.\packaging\build_windows.ps1
-
-# Clean build + portable ZIP + SHA-256 checksum
-.\packaging\build_windows.ps1 -Python 3.14 -CreateZip -Clean
+# Clean build and validation
+.\packaging\build_windows.ps1 -Python 3.14 -Clean
 
 # Fast rebuild & packaged self-test reusing .venv
 .\packaging\build_windows.ps1 -SkipSync -SkipTests
@@ -173,7 +177,7 @@ git tag -a $tag -m "Release $tag"
 git push origin $tag
 ```
 
-Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml`, which verifies the tag format, `__version__`, package metadata, and `origin/main` ancestry, builds and checks `RAS-Parallel-Runner-v<version>-win64.zip` and its `.sha256` file, and publishes to GitHub Releases. Pre-release tags (`aN`, `bN`, `rcN`) publish with `--prerelease --latest=false` without replacing the latest stable release.
+Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml`, which verifies the tag format, `__version__`, package metadata, and `origin/main` ancestry. It builds and checks `RasParallelRunner.exe`, publishes it as the sole release asset, and includes its SHA-256 in the release notes. Pre-release tags (`aN`, `bN`, `rcN`) publish with `--prerelease --latest=false` without replacing the latest stable release.
 
-- **User rollback:** Download and extract a previous release ZIP from [GitHub Releases](https://github.com/HoganV/RAS-Runner/releases).
+- **User rollback:** Close the app and run an older `RasParallelRunner.exe` downloaded from [GitHub Releases](https://github.com/HoganV/RAS-Runner/releases). Releases before 0.1.3 use their original ZIP packaging.
 - **Maintainer rollback:** Merge a revert PR into `main`, bump the patch version, and push a new annotated tag. Do not force-push `main` or overwrite published release assets.

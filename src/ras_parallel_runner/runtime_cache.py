@@ -1,0 +1,135 @@
+"""Manage only complete, launcher-owned runtimes, never projects or scratch."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import stat
+import sys
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+_BUILD = re.compile(r"(\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?)-([0-9a-f]{16})")
+_MARKER = "ready.json"
+
+
+def app_data_dir() -> Path:
+    """Keep the pre-launcher per-user storage locations."""
+    local = os.environ.get("LOCALAPPDATA")
+    return Path(local) / "RasParallelRunner" if local else Path.home() / ".ras_parallel_runner"
+
+
+def _is_link(path: Path) -> bool:
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _inventory(folder: Path) -> dict[str, str] | None:
+    """Match the launcher manifest and its content-derived directory name."""
+    match = _BUILD.fullmatch(folder.name)
+    if not match:
+        return None
+    try:
+        marker = folder / _MARKER
+        if _is_link(folder) or _is_link(marker) or not marker.is_file():
+            return None
+        data = marker.read_bytes()
+        if hashlib.sha256(data).hexdigest()[:16] != match[2]:
+            return None
+        manifest = json.loads(data)
+        if manifest["schema"] != 1 or manifest["version"] != match[1]:
+            return None
+        files = manifest["files"]
+        if isinstance(files, dict) and "RasParallelRunner.exe" in files:
+            return files
+    except (OSError, KeyError, TypeError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _runtime_root() -> Path | None:
+    root = app_data_dir() / "runtime"
+    if not root.is_dir() or _is_link(root.parent) or _is_link(root):
+        return None
+    return root
+
+
+def current_runtime() -> Path | None:
+    """Source runs and old extracted ZIPs do not own a runtime cache."""
+    if not getattr(sys, "frozen", False):
+        return None
+    folder = Path(sys.executable).parent
+    root = _runtime_root()
+    if root is None or not folder.parent.samefile(root):
+        return None
+    # PyInstaller can expand a Windows 8.3 user path. Use the spelling from
+    # cached_versions() so cleanup always excludes our own directory.
+    current = root / folder.name
+    return current if _inventory(current) else None
+
+
+def cached_versions() -> list[Path]:
+    """Return known builds by last launch, including release candidates and rebuilds."""
+    root = _runtime_root()
+    if root is None:
+        return []
+    builds = [path for path in root.iterdir() if _inventory(path)]
+    return sorted(builds, key=lambda path: (path / _MARKER).stat().st_mtime_ns, reverse=True)
+
+
+def _only_bundle_files(folder: Path, files: dict[str, str]) -> bool:
+    # Walk the real tree, never paths supplied by a manifest. If someone has put
+    # their own data in a runtime, leave the whole directory alone.
+    pending = [folder]
+    while pending:
+        for path in pending.pop().iterdir():
+            if _is_link(path):
+                return False
+            if path.is_dir():
+                pending.append(path)
+            elif path.name != _MARKER or path.parent != folder:
+                if path.relative_to(folder).as_posix() not in files:
+                    return False
+    return True
+
+
+def remove_unused_versions(*, keep_previous: bool = False) -> int:
+    """Remove idle builds. The launcher holds each live ready.json against deletion."""
+    current = current_runtime()
+    if current is None:
+        return 0
+    removed = 0
+    # The C# launcher opens this file with FileShare.None while preparing a build.
+    # Closing our stream releases both the share and the inter-GUI byte lock.
+    with (current.parent / ".prepare.lock").open("r+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        others = [path for path in cached_versions() if path != current]
+        for folder in others[1:] if keep_previous else others:
+            try:
+                files = _inventory(folder)
+                if not files or not _only_bundle_files(folder, files):
+                    continue
+                # Windows rejects this *before* we touch any files of a running copy.
+                (folder / _MARKER).unlink()
+                shutil.rmtree(folder)
+                removed += 1
+            except OSError:
+                logger.info("Leaving busy cached runtime at %s", folder, exc_info=True)
+    return removed
+
+
+def prune_runtime_cache() -> None:
+    """Maintenance is best effort and never prevents a launch."""
+    try:
+        remove_unused_versions(keep_previous=True)
+    except OSError:
+        logger.info("Deferring runtime cache cleanup", exc_info=True)

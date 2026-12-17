@@ -4,6 +4,18 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+## [0.1.3]
+
+### Changed
+
+- Windows x64 downloads now consist of one `RasParallelRunner.exe` that runs offline without administrator rights. Release notes carry the download's SHA-256, and Windows CI prints it and smoke-tests the launcher.
+- A preparing splash appears during first launch of each build while the launcher verifies and extracts the embedded runtime. Later launches reuse the per-user cache, even if the EXE was moved or renamed, and repair incomplete caches. The app retains the current and previous builds and protects runtimes in use.
+- Existing run preferences, theme, recent projects, scratch and recovery data stay in place. Unversioned preferences are upgraded on the next normal save.
+
+### Added
+
+- **⋯ → Application** adds About, cache management, and shortcuts to app data, logs and bundled offline guides.
+
 ## [0.1.2] - 2026-12-17
 
 This stable release includes the light and dark themes, result verification, Smart Skip and batch fixes documented under 0.1.2rc1 below.

@@ -1,21 +1,15 @@
 <#
 .SYNOPSIS
-Reproducible Windows test, PyInstaller one-folder build, self-test, and portable ZIP workflow
-for RAS Parallel Runner.
+Build and verify the single Windows EXE for RAS Parallel Runner.
 
 .DESCRIPTION
 Locates `uv`, syncs the locked project environment, runs lint/unit tests and source self-test,
-builds the windowed one-folder PyInstaller bundle (`RasParallelRunner.exe`), executes the
-packaged `--self-test` verification offscreen, and optionally creates a portable tagged-name
-ZIP archive with a SHA256 checksum file.
+embeds the PyInstaller runtime in a .NET Framework launcher, and exercises the final
+EXE in an isolated user data directory. The SHA-256 is printed for verification.
 
 .EXAMPLE
-# Local validation build (no ZIP):
-.\packaging\build_windows.ps1
-
-.EXAMPLE
-# Full build + portable release ZIP + SHA256:
-.\packaging\build_windows.ps1 -CreateZip
+# Full release build:
+.\packaging\build_windows.ps1 -Clean
 
 .EXAMPLE
 # Fast rebuild & packaged self-test using existing .venv:
@@ -32,7 +26,6 @@ param(
     [switch]$SkipTests,
     [switch]$SkipBuild,
     [switch]$SkipSelfTest,
-    [switch]$CreateZip,
     [switch]$Clean
 )
 
@@ -192,8 +185,9 @@ try {
         Assert-SelfTestReport -ReportPath $sourceReport -ExpectedAppVersion $appVersion -ExpectFrozen $false
     }
 
-    $bundleDir = Join-Path $DistRoot "RasParallelRunner"
-    $exePath = Join-Path $bundleDir "RasParallelRunner.exe"
+    $bundleRoot = Join-Path $BuildDir "bundle"
+    $bundleDir = Join-Path $bundleRoot "RasParallelRunner"
+    $exePath = Join-Path $DistRoot "RasParallelRunner.exe"
     $noticesBuildPath = Join-Path $BuildDir "THIRD_PARTY_NOTICES.txt"
 
     if (-not $SkipBuild) {
@@ -203,11 +197,11 @@ try {
             throw "generate_notices.py failed with exit code $LASTEXITCODE"
         }
 
-        Write-Step "Building Windows one-folder bundle with PyInstaller"
+        Write-Step "Building the embedded runtime with PyInstaller"
         $pyinstallerArgs = @(
             "-m", "PyInstaller",
             "--noconfirm",
-            "--distpath", $DistRoot,
+            "--distpath", $bundleRoot,
             "--workpath", (Join-Path $BuildDir "pyinstaller")
         )
         if ($Clean) {
@@ -220,10 +214,6 @@ try {
             throw "PyInstaller build failed with exit code $LASTEXITCODE"
         }
 
-        if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-            throw "Expected executable not found after build: $exePath"
-        }
-
         Copy-Item -LiteralPath $noticesBuildPath -Destination (Join-Path $bundleDir "THIRD_PARTY_NOTICES.txt") -Force
         $guideDir = Join-Path $bundleDir "docs"
         New-Item -ItemType Directory -Path $guideDir -Force | Out-Null
@@ -231,95 +221,45 @@ try {
             Copy-Item -LiteralPath (Join-Path $RepoRoot "docs\$guide") -Destination $guideDir -Force
         }
         $repoLicense = Join-Path $RepoRoot "LICENSE"
-        if (Test-Path -LiteralPath $repoLicense -PathType Leaf) {
-            Copy-Item -LiteralPath $repoLicense -Destination (Join-Path $bundleDir "LICENSE") -Force
+        Copy-Item -LiteralPath $repoLicense -Destination (Join-Path $bundleDir "LICENSE") -Force
+
+        Write-Step "Embedding the runtime in RasParallelRunner.exe"
+        & $pythonExe (Join-Path $PSScriptRoot "build_launcher.py") $bundleDir $exePath $appVersion
+        if ($LASTEXITCODE -ne 0) {
+            throw "Windows launcher build failed with exit code $LASTEXITCODE"
         }
     }
 
+    $productVersion = (Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion
+    if ($productVersion -ne $appVersion) {
+        throw "Launcher version '$productVersion' does not match project version '$appVersion'."
+    }
     $frozenReport = Join-Path $BuildDir "self_test_frozen.json"
     if (-not $SkipSelfTest) {
-        Write-Step "Running packaged executable --self-test (offscreen)"
-        if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-            throw "Packaged executable not found for self-test: $exePath"
-        }
+        Write-Step "Testing standalone EXE, cache lifecycle and frozen worker spawn"
         if (Test-Path -LiteralPath $frozenReport) {
             Remove-Item -LiteralPath $frozenReport -Force
         }
 
-        # Windowed (GUI subsystem) executables return immediately when invoked directly
-        # in PowerShell; Start-Process + WaitForExit reliably awaits completion and captures ExitCode.
-        # Quote the report path explicitly because Start-Process joins ArgumentList elements with spaces.
-        $quotedFrozenReport = '"' + $frozenReport.Replace('"', '\"') + '"'
-        $proc = Start-Process -FilePath $exePath `
-            -ArgumentList @("--self-test", $quotedFrozenReport) `
-            -PassThru
-        $timeoutMs = $SelfTestTimeoutSeconds * 1000
-        if (-not $proc.WaitForExit($timeoutMs)) {
-            try {
-                $proc.Kill()
-            } catch {
-                # Best effort cleanup if already exiting.
-            }
-            throw "Packaged --self-test timed out after $SelfTestTimeoutSeconds seconds."
-        }
-        $proc.Refresh()
-        if ($proc.ExitCode -ne 0) {
+        & $pythonExe (Join-Path $PSScriptRoot "verify_launcher.py") `
+            $exePath $frozenReport --timeout $SelfTestTimeoutSeconds
+        if ($LASTEXITCODE -ne 0) {
             if (Test-Path -LiteralPath $frozenReport -PathType Leaf) {
                 Write-Host "Self-test failure report:" -ForegroundColor Yellow
                 Get-Content -LiteralPath $frozenReport -Raw | Write-Host
             }
-            throw "Packaged --self-test failed with exit code $($proc.ExitCode)."
+            throw "Windows launcher verification failed."
         }
         Assert-SelfTestReport -ReportPath $frozenReport -ExpectedAppVersion $appVersion -ExpectFrozen $true
     }
 
-    $zipPath = $null
-    $shaPath = $null
-    if ($CreateZip) {
-        Write-Step "Creating portable ZIP archive and SHA256 checksum"
-        if (-not (Test-Path -LiteralPath $bundleDir -PathType Container)) {
-            throw "Bundle directory not found for ZIP creation: $bundleDir"
-        }
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $zipName = "RAS-Parallel-Runner-v$appVersion-win64.zip"
-        $zipPath = Join-Path $DistRoot $zipName
-        $shaPath = "$zipPath.sha256"
-
-        if (Test-Path -LiteralPath $zipPath) {
-            Remove-Item -LiteralPath $zipPath -Force
-        }
-        if (Test-Path -LiteralPath $shaPath) {
-            Remove-Item -LiteralPath $shaPath -Force
-        }
-
-        [System.IO.Compression.ZipFile]::CreateFromDirectory(
-            $bundleDir,
-            $zipPath,
-            [System.IO.Compression.CompressionLevel]::Optimal,
-            $true
-        )
-
-        $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        $shaLine = "$hash  $zipName`n"
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($shaPath, $shaLine, $utf8NoBom)
-
-        $zipSizeMb = [math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 2)
-        Write-Host "Created ZIP:    $zipPath ($zipSizeMb MB)"
-        Write-Host "Created SHA256: $shaPath"
-        Write-Host "SHA256:         $hash"
-    }
-
     Write-Step "Build summary"
+    $hash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "Version:          $appVersion"
-    Write-Host "Bundle directory: $bundleDir"
     Write-Host "Executable:       $exePath"
-    if (Test-Path -LiteralPath $frozenReport -PathType Leaf) {
+    Write-Host "SHA256:           $hash"
+    if (-not $SkipSelfTest) {
         Write-Host "Frozen self-test: $frozenReport"
-    }
-    if ($null -ne $zipPath) {
-        Write-Host "Release ZIP:      $zipPath"
-        Write-Host "Checksum file:    $shaPath"
     }
 }
 finally {

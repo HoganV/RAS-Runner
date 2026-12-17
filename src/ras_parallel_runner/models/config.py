@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+
+from ras_parallel_runner.runtime_cache import app_data_dir
 
 
 class OutputMode(StrEnum):
@@ -27,10 +28,7 @@ class QueueOrder(StrEnum):
 
 def default_scratch_root() -> Path:
     """Return a short local non-synced scratch path on Windows."""
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        return Path(local_app_data) / "RasParallelRunner" / "scratch"
-    return Path.home() / ".ras_parallel_runner" / "scratch"
+    return app_data_dir() / "scratch"
 
 
 @dataclass

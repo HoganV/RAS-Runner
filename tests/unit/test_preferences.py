@@ -65,10 +65,13 @@ def test_restore_run_defaults_without_project_options(qapp, tmp_path, monkeypatc
         "num_cores",
         "preferred_ras_exe",
         "ram_per_worker_gb",
+        "schema_version",
         "scratch_root",
         "smart_skip",
         "wsel_thresholds",
     }
+    assert saved["schema_version"] == 1
+    original = saved.copy()
     # Disallowed keys are ignored even if another writer adds them.
     saved.update(
         output_mode="in_place",
@@ -98,8 +101,60 @@ def test_restore_run_defaults_without_project_options(qapp, tmp_path, monkeypatc
     assert not restored.clear_geompre_check.isChecked()
     assert not restored.external_check.isChecked()
 
+    save_preferences(restored, ras_exe)
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+
     ras_exe.unlink()
     assert restore_preferences(restored) is None
+
+
+def test_unversioned_preferences_are_adopted_on_save(qapp, tmp_path) -> None:
+    path = tmp_path / "preferences.json"
+    project = tmp_path / "project.prj"
+    ras_exe = tmp_path / "Ras.exe"
+    ras_exe.touch()
+    legacy = {
+        "preferred_ras_exe": str(ras_exe),
+        "max_workers": 5,
+        "keep_failed": False,
+        "wsel_thresholds": {"ft": 0.75, "m": 0.125},
+    }
+    original = json.dumps(legacy).encode("utf-8")
+    path.write_bytes(original)
+    panel = ResourcePanel()
+
+    preferred = restore_preferences(panel, path)
+    assert preferred == ras_exe
+    assert panel.max_workers == 5
+    assert not panel.keep_failed_check.isChecked()
+    panel.set_project_context(project, is_metric=False)
+    restore_unit_threshold(panel, False, path)
+    assert panel.advanced_settings.max_wsel_error_warn == 0.75
+    assert path.read_bytes() == original
+
+    save_preferences(panel, preferred, path)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["schema_version"] == 1
+    assert {key: saved[key] for key in legacy} == legacy
+
+
+def test_future_preferences_schema_is_ignored_and_never_overwritten(qapp, tmp_path, caplog) -> None:
+    path = tmp_path / "preferences.json"
+    original = b'{"schema_version": 2, "max_workers": 5, "wsel_thresholds": {"ft": 0.75}}\n'
+    path.write_bytes(original)
+    panel = ResourcePanel()
+
+    assert restore_preferences(panel, path) is None
+    assert panel.max_workers == 2
+    restore_unit_threshold(panel, False, path)
+    assert not panel.advanced_settings.wsel_customized
+    assert panel.advanced_settings.max_wsel_error_warn == default_wsel_threshold(False)
+
+    panel.workers_spin.setValue(7)
+    save_preferences(panel, None, path)
+    assert path.read_bytes() == original
+    assert "Could not save desktop preferences" in caplog.text
+    assert "Unsupported desktop preferences schema version" in caplog.text
 
 
 def test_wsel_customizations_are_saved_and_restored_by_unit(qapp, tmp_path) -> None:
