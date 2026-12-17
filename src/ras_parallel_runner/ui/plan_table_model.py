@@ -15,7 +15,7 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter
+from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QStyle,
@@ -33,10 +33,12 @@ from ras_parallel_runner.models import (
     PlanState,
     PlanStateEvent,
 )
+from ras_parallel_runner.ui.design import tokens
 from ras_parallel_runner.ui.engine_adapter import PAUSE_STAGES, PAUSED_STAGE, RESUMING_STAGE
 from ras_parallel_runner.ui.formatting import (
     DEFAULT_VOL_ERROR_PCT_WARN,
     default_wsel_threshold,
+    existing_result_color,
     existing_status_label,
     flow_component_tag,
     format_component_tag,
@@ -49,7 +51,6 @@ from ras_parallel_runner.ui.formatting import (
     state_display_label,
     state_palette,
 )
-from ras_parallel_runner.ui.theme import current_theme
 
 SORT_ROLE = Qt.ItemDataRole.UserRole + 1
 PROGRESS_DATA_ROLE = Qt.ItemDataRole.UserRole + 2
@@ -184,21 +185,21 @@ class PlanTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ForegroundRole:
             if col in {self.COL_STATUS, self.COL_QA}:
-                fg, _ = state_palette(job.state)
+                fg, _ = self._state_colors(job, col)
                 return QBrush(QColor(fg))
             if col == self.COL_EXISTING:
-                return self._existing_fg_brush(desc.existing_status)
+                return QBrush(QColor(existing_result_color(desc.existing_status, tokens())))
 
         if role == Qt.ItemDataRole.BackgroundRole:
             if col == self.COL_STATUS and job.state is not PlanState.PENDING:
-                _, bg = state_palette(job.state)
+                _, bg = self._state_colors(job, col)
                 return QBrush(QColor(bg))
             if col == self.COL_QA and job.state in {
                 PlanState.COMPLETED,
                 PlanState.COMPLETED_WITH_WARNINGS,
                 PlanState.FAILED,
             }:
-                _, bg = state_palette(job.state)
+                _, bg = self._state_colors(job, col)
                 return QBrush(QColor(bg))
 
         if role == Qt.ItemDataRole.FontRole:
@@ -694,15 +695,13 @@ class PlanTableModel(QAbstractTableModel):
         return "\n".join(lines)
 
     @staticmethod
-    def _existing_fg_brush(status: ExistingResultStatus) -> QBrush:
-        theme = current_theme()
-        colors = {
-            ExistingResultStatus.COMPLETE: theme.hdf_complete,
-            ExistingResultStatus.STALE: theme.hdf_stale,
-            ExistingResultStatus.MISSING: theme.hdf_missing,
-            ExistingResultStatus.INCOMPLETE: theme.hdf_incomplete,
-        }
-        return QBrush(QColor(colors.get(status, theme.hdf_missing)))
+    def _state_colors(job: PlanJob, column: int) -> tuple[str, str]:
+        if column == PlanTableModel.COL_STATUS and (
+            job.state is PlanState.RUNNING and job.stage == PAUSED_STAGE
+        ):
+            t = tokens()
+            return (t.notice_fg, t.notice_bg)
+        return state_palette(job.state)
 
     def _emit_row_changed(
         self, row: int, first_col: int = 0, last_col: int | None = None
@@ -871,6 +870,12 @@ class ProgressBarDelegate(QStyledItemDelegate):
 
         bar_rect = QRect(option.rect).adjusted(4, 4, -4, -4)
         bar_option = QStyleOptionProgressBar()
+        bar_option.palette = option.palette
+        t = tokens()
+        bar_option.palette.setColor(QPalette.ColorRole.Base, QColor(t.track))
+        bar_option.palette.setColor(QPalette.ColorRole.Text, QColor(t.ink))
+        bar_option.palette.setColor(QPalette.ColorRole.Highlight, QColor(t.accent_hover))
+        bar_option.palette.setColor(QPalette.ColorRole.HighlightedText, QColor(t.on_accent))
         bar_option.rect = bar_rect
         bar_option.textVisible = True
         bar_option.textAlignment = Qt.AlignmentFlag.AlignCenter
@@ -895,6 +900,8 @@ class ProgressBarDelegate(QStyledItemDelegate):
         bar_option.text = bar_text
 
         if is_active_state(state) and percent is None and stage not in PAUSE_STAGES:
+            # Fusion draws Text, not HighlightedText, over the full busy stripe.
+            bar_option.palette.setColor(QPalette.ColorRole.Text, QColor(t.on_accent))
             bar_option.minimum = 0
             bar_option.maximum = 0
             bar_option.progress = 0

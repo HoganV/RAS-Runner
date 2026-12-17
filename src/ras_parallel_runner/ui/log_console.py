@@ -25,21 +25,10 @@ from PySide6.QtWidgets import (
 )
 
 from ras_parallel_runner.models import LogEvent
-from ras_parallel_runner.ui.design import TOKENS, make_font
-from ras_parallel_runner.ui.icons import icon
+from ras_parallel_runner.ui.design import make_font, tokens
+from ras_parallel_runner.ui.icons import add_clear_action, icon
 
 DEFAULT_MAX_LOG_ENTRIES = 5000
-
-# Muted light-theme log typography colors aligned with ui.design.
-_LOG_TS_COLOR = "#7A91A0"
-_LOG_INFO_TAG_COLOR = "#526B7B"
-_LOG_CONTEXT_TAG_COLOR = "#00635D"
-_LOG_BODY_COLOR = "#2A455B"
-_LOG_WARN_TAG_COLOR = "#9A5B00"
-_LOG_WARN_BODY_COLOR = "#7C4D00"
-_LOG_ERR_TAG_COLOR = "#B42318"
-_LOG_ERR_BODY_COLOR = "#912018"
-_LOG_DEBUG_COLOR = "#7A91A0"
 
 
 def _natural_sort_key(label: str) -> tuple[tuple[str | int, ...], str]:
@@ -105,11 +94,11 @@ class LogConsole(QWidget):
         self.search_edit = QLineEdit(self)
         self.search_edit.setObjectName("search")
         self.search_edit.setPlaceholderText("Filter log messages… (Ctrl+L)")
-        self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setAccessibleName("Search log messages")
-        search_icon = icon("search", color=TOKENS.muted, size=15)
-        if not search_icon.isNull():
-            self.search_edit.addAction(search_icon, QLineEdit.ActionPosition.LeadingPosition)
+        self._search_action = self.search_edit.addAction(
+            icon("search", color=tokens().muted, size=15), QLineEdit.ActionPosition.LeadingPosition
+        )
+        self._clear_search_action = add_clear_action(self.search_edit, "Clear log search")
         self.search_edit.textChanged.connect(self._rebuild_view)
         filter_bar.addWidget(self.search_edit, 1)
 
@@ -123,19 +112,6 @@ class LogConsole(QWidget):
         self.text_edit.setMaximumBlockCount(self._max_entries)
         self.text_edit.setAccessibleName("Log output console")
         self.text_edit.setFont(make_font(pixel_size=12, monospace=True))
-        self.text_edit.setStyleSheet(
-            f"QPlainTextEdit#logViewport {{"
-            f" background-color: {TOKENS.surface};"
-            f" color: {_LOG_BODY_COLOR};"
-            f" border: 1px solid {TOKENS.border};"
-            f" border-radius: 8px;"
-            f" padding: 8px 10px;"
-            f" font-family: '{TOKENS.mono_family}', 'Consolas', monospace;"
-            f" font-size: 12px;"
-            f" selection-background-color: {TOKENS.accent_selection};"
-            f" selection-color: {TOKENS.ink};"
-            f"}}"
-        )
         self.text_edit.setPlaceholderText(
             "Execution messages, stage updates, and hydraulic QA diagnostics will appear here."
         )
@@ -148,7 +124,6 @@ class LogConsole(QWidget):
 
         self.count_label = QLabel("0 / 0", self)
         self.count_label.setObjectName("small")
-        self.count_label.setStyleSheet(f"color: {TOKENS.muted}; font-size: 12px;")
         footer_bar.addWidget(self.count_label)
         footer_bar.addStretch(1)
 
@@ -166,24 +141,74 @@ class LogConsole(QWidget):
         self.save_btn = QPushButton("Save…", self)
         self.save_btn.setObjectName("secondary")
         self.save_btn.setAccessibleName("Save log to file")
-        save_icon = icon("download", color=TOKENS.muted, size=15)
-        if not save_icon.isNull():
-            self.save_btn.setIcon(save_icon)
-            self.save_btn.setIconSize(QSize(15, 15))
+        self.save_btn.setIconSize(QSize(15, 15))
         self.save_btn.clicked.connect(self._prompt_save_log)
         footer_bar.addWidget(self.save_btn)
 
         layout.addLayout(footer_bar)
 
-        self._fmt_ts = self._make_format(_LOG_TS_COLOR)
-        self._fmt_ctx = self._make_format(_LOG_CONTEXT_TAG_COLOR)
-        self._fmt_info_tag = self._make_format(_LOG_INFO_TAG_COLOR)
-        self._fmt_info_body = self._make_format(_LOG_BODY_COLOR)
-        self._fmt_warn_tag = self._make_format(_LOG_WARN_TAG_COLOR, bold=True)
-        self._fmt_warn_body = self._make_format(_LOG_WARN_BODY_COLOR)
-        self._fmt_err_tag = self._make_format(_LOG_ERR_TAG_COLOR, bold=True)
-        self._fmt_err_body = self._make_format(_LOG_ERR_BODY_COLOR)
-        self._fmt_debug = self._make_format(_LOG_DEBUG_COLOR)
+        self._log_colors: dict[str, str] = {}
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        """Update existing log formatting without rebuilding the filtered document."""
+        t = tokens()
+        vertical = self.text_edit.verticalScrollBar()
+        horizontal = self.text_edit.horizontalScrollBar()
+        top, left = vertical.value(), horizontal.value()
+
+        self._search_action.setIcon(icon("search", color=t.muted, size=15))
+        self._clear_search_action.setIcon(icon("close", color=t.muted, size=15))
+        self.save_btn.setIcon(icon("download", color=t.muted, size=15))
+        self.count_label.setStyleSheet(f"color: {t.muted}; font-size: 12px;")
+        self.text_edit.setStyleSheet(
+            f"""
+            QPlainTextEdit#logViewport {{
+                background-color: {t.surface};
+                color: {t.ink_secondary};
+                border: 1px solid {t.control_border};
+                border-radius: 8px;
+                padding: 8px 10px;
+                font-family: '{t.mono_family}', 'Consolas', monospace;
+                font-size: 12px;
+                selection-background-color: {t.accent};
+                selection-color: {t.on_accent};
+            }}
+            QPlainTextEdit#logViewport:focus {{
+                border-color: {t.accent};
+            }}
+            QPlainTextEdit#logViewport:disabled {{
+                background-color: {t.disabled_bg};
+                color: {t.disabled_fg};
+            }}
+            """
+        )
+
+        colors = {
+            "muted": t.muted,
+            "context": t.accent_ink,
+            "body": t.ink_secondary,
+            "warning": t.notice_fg,
+            "error": t.danger_fg,
+        }
+        self._fmt_muted = self._make_format(colors["muted"])
+        self._fmt_ctx = self._make_format(colors["context"])
+        self._fmt_info_body = self._make_format(colors["body"])
+        self._fmt_warn_tag = self._make_format(colors["warning"], bold=True)
+        self._fmt_warn_body = self._make_format(colors["warning"])
+        self._fmt_err_tag = self._make_format(colors["error"], bold=True)
+        self._fmt_err_body = self._make_format(colors["error"])
+        changed = {
+            QColor(old).rgba(): QColor(colors[role])
+            for role, old in self._log_colors.items()
+            if old != colors[role]
+        }
+        self._log_colors = colors
+        if changed and not self.text_edit.document().isEmpty():
+            self._recolor_document(changed)
+
+        vertical.setValue(top)
+        horizontal.setValue(left)
 
     @property
     def max_entries(self) -> int:
@@ -292,6 +317,33 @@ class LogConsole(QWidget):
             fmt.setFontWeight(QFont.Weight.DemiBold)
         return fmt
 
+    def _recolor_document(self, colors: dict[int, QColor]) -> None:
+        document = self.text_edit.document()
+        runs = []
+        block = document.begin()
+        while block.isValid():
+            fragments = block.begin()
+            while not fragments.atEnd():
+                fragment = fragments.fragment()
+                color = colors.get(fragment.charFormat().foreground().color().rgba())
+                if color is not None:
+                    runs.append((fragment.position(), fragment.length(), color))
+                fragments += 1
+            block = block.next()
+
+        # Collect fragment positions before editing, which can invalidate their iterators.
+        cursor = QTextCursor(document)
+        foreground = QTextCharFormat()
+        cursor.beginEditBlock()
+        try:
+            for position, length, color in runs:
+                cursor.setPosition(position)
+                cursor.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
+                foreground.setForeground(color)
+                cursor.mergeCharFormat(foreground)
+        finally:
+            cursor.endEditBlock()
+
     def _register_worker(self, worker_id: int) -> None:
         if worker_id in self._known_workers:
             return
@@ -363,15 +415,14 @@ class LogConsole(QWidget):
         elif record.level in {"WARNING", "WARN"}:
             tag_fmt, body_fmt = self._fmt_warn_tag, self._fmt_warn_body
         elif record.level == "DEBUG":
-            tag_fmt, body_fmt = self._fmt_debug, self._fmt_debug
+            tag_fmt, body_fmt = self._fmt_muted, self._fmt_muted
         else:
-            tag_fmt, body_fmt = self._fmt_info_tag, self._fmt_info_body
+            tag_fmt, body_fmt = self._fmt_muted, self._fmt_info_body
 
         if self.text_edit.document().characterCount() > 1:
             cursor.insertText("\n")
 
-        cursor.insertText(record.timestamp, self._fmt_ts)
-        cursor.insertText(" ", self._fmt_ts)
+        cursor.insertText(f"{record.timestamp} ", self._fmt_muted)
         cursor.insertText(f"[{record.level}]", tag_fmt)
 
         if record.worker_id is not None:

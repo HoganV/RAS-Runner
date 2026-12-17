@@ -38,7 +38,7 @@ from ras_parallel_runner.engine.qa_details import (
 )
 from ras_parallel_runner.models import PlanJob, PlanState
 from ras_parallel_runner.models.plan import metric_needs_review
-from ras_parallel_runner.ui.design import TOKENS, make_font
+from ras_parallel_runner.ui.design import make_font, tokens
 from ras_parallel_runner.ui.formatting import (
     existing_status_label,
     flow_component_tag,
@@ -121,7 +121,7 @@ class _MiddleElidingLabel(QLabel):
 
 def _status_visuals(state: PlanState) -> tuple[str, str, str, str, str]:
     """Return ``(human_label, icon_name, fg, bg, border)`` for a plan state."""
-    t = TOKENS
+    t = tokens()
     if state is PlanState.COMPLETED:
         return ("Completed cleanly", "circle-check", t.success_fg, t.success_bg, t.success_border)
     if state is PlanState.COMPLETED_WITH_WARNINGS:
@@ -355,7 +355,7 @@ class PlanQaDialog(QDialog):
         desc = job.descriptor
         qa = self._qa
         is_metric = self._is_metric
-        t = TOKENS
+        t = tokens()
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
@@ -657,10 +657,6 @@ class PlanQaDialog(QDialog):
         self.messages_edit.setMinimumHeight(110)
         self.messages_edit.setStyleSheet(
             f"QPlainTextEdit#qaMessages {{"
-            f" background-color: {t.surface};"
-            f" color: {t.ink_secondary};"
-            f" border: 1px solid {t.border};"
-            f" border-radius: 8px;"
             f" padding: 8px 10px;"
             f" font-family: '{t.mono_family}', 'Consolas', monospace;"
             f" font-size: 12px;"
@@ -713,7 +709,8 @@ class PlanQaDialog(QDialog):
             | Qt.TextInteractionFlag.TextSelectableByKeyboard
         )
         # Notes have their own viewport so longer diagnostics cannot squeeze the results.
-        status_scroll.setFixedHeight(2 * self.details_status.fontMetrics().lineSpacing())
+        # Reserve two lines plus the scroll area's keyboard focus border.
+        status_scroll.setFixedHeight(2 * self.details_status.fontMetrics().lineSpacing() + 2)
         status_scroll.setWidget(self.details_status)
         layout.addWidget(status_scroll)
 
@@ -915,6 +912,7 @@ class PlanQaDialog(QDialog):
         hint: str,
         value_color: str,
     ) -> QWidget:
+        t = tokens()
         cell = QWidget(parent)
         vbox = QVBoxLayout(cell)
         vbox.setContentsMargins(0, 0, 0, 0)
@@ -923,7 +921,7 @@ class PlanQaDialog(QDialog):
         top = QLabel(eyebrow, cell)
         top.setObjectName("eyebrow")
         top.setTextFormat(Qt.TextFormat.PlainText)
-        top.setStyleSheet(f"color: {TOKENS.muted}; font-size: 11px; font-weight: 600;")
+        top.setStyleSheet(f"color: {t.muted}; font-size: 11px; font-weight: 600;")
         vbox.addWidget(top)
 
         val = QLabel(value, cell)
@@ -934,7 +932,7 @@ class PlanQaDialog(QDialog):
         sub = QLabel(hint, cell)
         sub.setObjectName("small")
         sub.setTextFormat(Qt.TextFormat.PlainText)
-        sub.setStyleSheet(f"color: {TOKENS.subtle}; font-size: 11px;")
+        sub.setStyleSheet(f"color: {t.subtle}; font-size: 11px;")
         vbox.addWidget(sub)
         return cell
 
@@ -947,7 +945,7 @@ class PlanQaDialog(QDialog):
         *,
         is_file_hint: bool,
     ) -> QWidget:
-        t = TOKENS
+        t = tokens()
         row_widget = QWidget(parent)
         row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 0, 0, 0)

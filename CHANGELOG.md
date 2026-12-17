@@ -4,6 +4,14 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+### Added
+
+- Switch between light and dark mode from the header or application menu. The runner remembers your choice across launches.
+
+### Fixed
+
+- The results banner now distinguishes skipped plans from completed plans, including when every plan was skipped.
+
 ## [0.1.1] - 2026-12-16
 
 This stable release includes the features and fixes documented under 1.0.0rc1 and 1.0.0rc2 below.

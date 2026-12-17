@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSize, Qt, Signal
-from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent, QPixmap
+from PySide6.QtGui import QColor, QDragEnterEvent, QDragLeaveEvent, QDropEvent, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -20,11 +20,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ras_parallel_runner.ui.icons import icon
-from ras_parallel_runner.ui.workflow_layout import (
-    RECENT_PROJECTS_STYLESHEET,
-    RecentProjectRow,
-)
+from ras_parallel_runner.ui.design import tokens
+from ras_parallel_runner.ui.icons import icon, pixmap
+from ras_parallel_runner.ui.workflow_layout import RecentProjectRow, recent_projects_stylesheet
 
 _SETTINGS_ORG = "RASParallelRunner"
 _SETTINGS_APP = "RAS Parallel Runner"
@@ -32,59 +30,70 @@ _RECENT_PROJECTS_KEY = "welcome/recent_projects"
 _MAX_RECENT_PROJECTS = 4
 _DROP_HINT = "or drop a .prj file here"
 
-# Palette tokens aligned with ui.design (intentional light theme)
-_MUTED = "#526B7B"
 
-_WELCOME_STYLESHEET = """
-QWidget#welcomeRoot,
-QScrollArea#welcomeScroll,
-QWidget#welcomeViewport {
-    background-color: #F4F7FA;
-}
+def _welcome_stylesheet() -> str:
+    t = tokens()
+    return f"""
+        QWidget#welcomeRoot,
+        QScrollArea#welcomeScroll,
+        QWidget#welcomeViewport {{
+            background-color: {t.canvas};
+        }}
 
-QFrame#surface[dragState="valid"] {
-    border: 2px solid #00766F;
-    background-color: #FAFDFD;
-}
+        QFrame#surface[dragState="valid"] {{
+            border: 2px solid {t.accent};
+            background-color: {t.accent_soft};
+        }}
 
-QFrame#surface[dragState="invalid"] {
-    border: 2px solid #C98A2E;
-    background-color: #FFFDF8;
-}
+        QFrame#surface[dragState="invalid"] {{
+            border: 2px solid {t.notice_fg};
+            background-color: {t.notice_bg};
+        }}
 
-QLabel#openProjectDescription {
-    font-size: 14px;
-    color: #526B7B;
-}
+        QLabel#dropHint {{
+            font-size: 13px;
+            color: {t.muted};
+        }}
 
-QPushButton#primary:focus {
-    outline: none;
-}
+        QFrame#surface[dragState="valid"] QLabel#dropHint {{
+            color: {t.accent_ink};
+        }}
 
-QFrame#welcomeNotice {
-    border-radius: 8px;
-}
+        QFrame#surface[dragState="invalid"] QLabel#dropHint {{
+            color: {t.notice_fg};
+        }}
 
-QFrame#welcomeNotice[tone="error"] {
-    background-color: #FDF3F2;
-    border: 1px solid #ECC4C0;
-}
+        QLabel#openProjectDescription {{
+            font-size: 14px;
+            color: {t.muted};
+        }}
 
-QFrame#welcomeNotice[tone="guidance"] {
-    background-color: #FEF9EE;
-    border: 1px solid #EBD5A3;
-}
+        QFrame#welcomeNotice {{
+            border-radius: 8px;
+        }}
 
-QLabel#welcomeNoticeLabel[tone="error"] {
-    color: #8A2C27;
-    font-size: 13px;
-}
+        QFrame#welcomeNotice[tone="error"] {{
+            background-color: {t.danger_bg};
+            border: 1px solid {t.danger_border};
+        }}
 
-QLabel#welcomeNoticeLabel[tone="guidance"] {
-    color: #7A5210;
-    font-size: 13px;
-}
-""" + RECENT_PROJECTS_STYLESHEET
+        QFrame#welcomeNotice[tone="guidance"] {{
+            background-color: {t.notice_bg};
+            border: 1px solid {t.notice_border};
+        }}
+
+        QLabel#welcomeNoticeLabel {{
+            font-size: 13px;
+        }}
+
+        QLabel#welcomeNoticeLabel[tone="error"] {{
+            color: {t.danger_fg};
+        }}
+
+        QLabel#welcomeNoticeLabel[tone="guidance"] {{
+            color: {t.notice_fg};
+        }}
+    """ + recent_projects_stylesheet()
 
 
 def _is_test_runtime() -> bool:
@@ -143,14 +152,13 @@ class WelcomePage(QWidget):
         super().__init__(parent)
         self.setObjectName("welcomeRoot")
         self.setAcceptDrops(True)
-        self.setStyleSheet(_WELCOME_STYLESHEET)
-
         self._loading: bool = False
         self._recent_projects: list[Path] = []
         self._persistable_keys: set[str] = set()
         self._recent_rows: list[_RecentProjectRow] = []
 
         self._build_ui()
+        self.refresh_theme()
         self.setFocusProxy(self._open_button)
         self._load_recent_projects()
         self._refresh_recent_section()
@@ -158,6 +166,17 @@ class WelcomePage(QWidget):
     # ------------------------------------------------------------------
     # Public contract
     # ------------------------------------------------------------------
+
+    def refresh_theme(self) -> None:
+        """Refresh welcome chrome and illustration in their current state."""
+        t = tokens()
+        self.setStyleSheet(_welcome_stylesheet())
+        self._open_button.setIcon(icon("folder-open", color=t.on_accent, size=18))
+        self._hardware_icon.setPixmap(pixmap("cpu", color=t.muted, size=16))
+        self._notice_dismiss_btn.setIcon(icon("close", color=t.muted, size=14))
+        self._refresh_example_map()
+        for row in self._recent_rows:
+            row.refresh_theme()
 
     def set_hardware(self, physical_cores: int, total_ram_gb: float) -> None:
         cores = "core" if physical_cores == 1 else "cores"
@@ -236,6 +255,7 @@ class WelcomePage(QWidget):
 
         self._scroll = QScrollArea(self)
         self._scroll.setObjectName("welcomeScroll")
+        self._scroll.setAccessibleName("Open a project")
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -310,7 +330,6 @@ class WelcomePage(QWidget):
         self._open_button.setObjectName("primary")
         self._open_button.setAccessibleName("Open HEC-RAS project")
         self._open_button.setToolTip("Open a HEC-RAS project (.prj)  Ctrl+O")
-        self._open_button.setIcon(icon("folder-open", color="#FFFFFF", size=18))
         self._open_button.setIconSize(QSize(18, 18))
         self._open_button.setFixedHeight(40)
         self._open_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -318,7 +337,7 @@ class WelcomePage(QWidget):
         cta_row.addWidget(self._open_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._drop_hint = QLabel(_DROP_HINT, card)
-        self._drop_hint.setObjectName("muted")
+        self._drop_hint.setObjectName("dropHint")
         self._drop_hint.setWordWrap(True)
         cta_row.addWidget(self._drop_hint, 1)
         left_layout.addLayout(cta_row)
@@ -332,9 +351,8 @@ class WelcomePage(QWidget):
         hardware.addWidget(rule)
         specs = QHBoxLayout()
         specs.setSpacing(8)
-        cpu = QLabel(self._hardware_row)
-        cpu.setPixmap(icon("cpu", color=_MUTED, size=16).pixmap(QSize(16, 16)))
-        specs.addWidget(cpu)
+        self._hardware_icon = QLabel(self._hardware_row)
+        specs.addWidget(self._hardware_icon)
         self._hardware_label = QLabel(self._hardware_row)
         self._hardware_label.setObjectName("muted")
         self._hardware_label.setWordWrap(True)
@@ -347,10 +365,9 @@ class WelcomePage(QWidget):
         # USACE Baxter.g02.hdf, Upper Reach, RS 75654–68774. Keep the terrain,
         # centerline, cut lines, bank stations and scale together at all DPIs.
         self.example_map = QLabel(card)
-        image = QPixmap(str(Path(__file__).with_name("baxter_upper.png")))
-        image.setDevicePixelRatio(3)
-        self.example_map.setPixmap(image)
-        self.example_map.setVisible(not image.isNull())
+        self._map_image = QPixmap(str(Path(__file__).with_name("baxter_upper.png")))
+        self._map_image.setDevicePixelRatio(3)
+        self.example_map.setVisible(not self._map_image.isNull())
         self.example_map.setAccessibleName("Baxter River, Upper Reach — HEC-RAS example geometry")
         self.example_map.setToolTip(
             "USACE Baxter RAS Mapper example · Upper Reach\n"
@@ -360,6 +377,20 @@ class WelcomePage(QWidget):
         )
         card_layout.addWidget(self.example_map, 0, Qt.AlignmentFlag.AlignVCenter)
         return card
+
+    def _refresh_example_map(self) -> None:
+        t = tokens()
+        image = self._map_image
+        if t.dark and not image.isNull():
+            # Keep the cartographic colors and text; tone down the light map plate.
+            image = QPixmap(image)
+            painter = QPainter(image)
+            tint = QColor(t.canvas)
+            tint.setAlpha(38)
+            size = image.deviceIndependentSize()
+            painter.fillRect(0, 0, int(size.width()), int(size.height()), tint)
+            painter.end()
+        self.example_map.setPixmap(image)
 
     def _build_notice(self, parent: QWidget) -> QFrame:
         frame = QFrame(parent)
@@ -377,16 +408,15 @@ class WelcomePage(QWidget):
         self._notice_label.setWordWrap(True)
         notice_layout.addWidget(self._notice_label, 1)
 
-        dismiss_btn = QPushButton(frame)
-        dismiss_btn.setObjectName("iconButton")
-        dismiss_btn.setIcon(icon("close", color=_MUTED, size=14))
-        dismiss_btn.setIconSize(QSize(14, 14))
-        dismiss_btn.setFixedSize(28, 28)
-        dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        dismiss_btn.setAccessibleName("Dismiss message")
-        dismiss_btn.setToolTip("Dismiss")
-        dismiss_btn.clicked.connect(lambda: self.show_error(""))
-        notice_layout.addWidget(dismiss_btn, 0, Qt.AlignmentFlag.AlignTop)
+        self._notice_dismiss_btn = QPushButton(frame)
+        self._notice_dismiss_btn.setObjectName("iconButton")
+        self._notice_dismiss_btn.setIconSize(QSize(14, 14))
+        self._notice_dismiss_btn.setFixedSize(28, 28)
+        self._notice_dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._notice_dismiss_btn.setAccessibleName("Dismiss message")
+        self._notice_dismiss_btn.setToolTip("Dismiss")
+        self._notice_dismiss_btn.clicked.connect(lambda: self.show_error(""))
+        notice_layout.addWidget(self._notice_dismiss_btn, 0, Qt.AlignmentFlag.AlignTop)
 
         return frame
 
@@ -537,6 +567,7 @@ class WelcomePage(QWidget):
         if self._picker.property("dragState") != state:
             self._picker.setProperty("dragState", state)
             self._repolish(self._picker)
+            self._repolish(self._drop_hint)
             hints = {
                 "valid": "Release to open project",
                 "invalid": "Drop one .prj file",

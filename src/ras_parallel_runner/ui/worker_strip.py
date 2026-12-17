@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from ras_parallel_runner.models import PlanProgressEvent, WorkerStatusEvent
-from ras_parallel_runner.ui.design import TOKENS
+from ras_parallel_runner.ui.design import tokens
 from ras_parallel_runner.ui.engine_adapter import PAUSE_STAGES, PAUSED_STAGE
 from ras_parallel_runner.ui.formatting import format_duration
 
@@ -120,7 +120,7 @@ class WorkerCard(QFrame):
         layout.addWidget(self.status_label)
 
         self.progress_bar = QProgressBar(self)
-        self.progress_bar.setFixedHeight(4)
+        self.progress_bar.setFixedHeight(6)
         self.progress_bar.setTextVisible(False)
         self.progress_bar.setAccessibleName(f"Worker {worker_id} progress")
         self.progress_bar.setRange(0, 100)
@@ -128,7 +128,7 @@ class WorkerCard(QFrame):
         layout.addWidget(self.progress_bar)
 
         self._update_tooltips()
-        self._apply_style(active=False)
+        self.refresh_theme()
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
@@ -147,7 +147,7 @@ class WorkerCard(QFrame):
             return
         self._selected = selected
         self._update_tooltips()
-        self._apply_style(active=self._plan_number is not None)
+        self.refresh_theme()
 
     def set_status(self, plan_number: str | None, status_text: str) -> None:
         plan_changed = plan_number != self._plan_number
@@ -159,7 +159,7 @@ class WorkerCard(QFrame):
             self._started_at = datetime.now() if active else None
             self.elapsed_label.setText(format_duration(0.0) if active else "--:--")
         if active_changed:
-            self._apply_style(active=active)
+            self.refresh_theme()
 
         if plan_number is None:
             self.title_label.setText(f"W{self.worker_id}")
@@ -192,7 +192,7 @@ class WorkerCard(QFrame):
         self.status_label.setText(f"{self._stage}{suffix}")
         self._set_bar_value((self._percent or 0) if pause_status else self._percent)
         if was_paused != self.paused:
-            self._apply_style(active=self._plan_number is not None)
+            self.refresh_theme()
         self._update_tooltips()
 
     def _set_bar_value(self, value: int | None) -> None:
@@ -235,11 +235,11 @@ class WorkerCard(QFrame):
         state_desc = "filtered" if self._selected else ("assigned" if self._plan_number else "idle")
         self.setAccessibleDescription(f"{header}, {stage_text}, {state_desc}")
 
-    def _apply_style(self, *, active: bool) -> None:
-        t = TOKENS
+    def refresh_theme(self) -> None:
+        t = tokens()
         if self._selected:
             bg = t.accent_soft
-            hover_bg = "#DAF0EC"
+            hover_bg = t.accent_selection
             border = t.accent
             hover_border = t.accent_hover
             border_width = 2
@@ -247,36 +247,31 @@ class WorkerCard(QFrame):
             title_fg = t.accent_ink
             status_fg = t.ink_secondary
             elapsed_fg = t.accent_ink
-            track_bg = "#CBE6E1"
-            chunk_bg = t.accent
-        elif active:
+        elif self._plan_number is not None:
             bg = t.surface
             hover_bg = t.surface_hover
-            border = "#C5D7E0"
+            border = t.control_border
             hover_border = t.accent
             border_width = 1
             pad = 1
             title_fg = t.ink
             status_fg = t.muted
             elapsed_fg = t.muted
-            track_bg = "#E4ECF1"
-            chunk_bg = t.accent
         else:
             bg = t.surface_subtle
             hover_bg = t.surface
-            border = t.border
-            hover_border = t.border_strong
+            border = t.control_border
+            hover_border = t.accent
             border_width = 1
             pad = 1
             title_fg = t.muted
-            status_fg = t.subtle
-            elapsed_fg = t.subtle
-            track_bg = "#E8EEF3"
-            chunk_bg = "#9FB4C4"
+            status_fg = t.muted
+            elapsed_fg = t.muted
 
+        chunk_bg = t.accent
         if self.paused:
             status_fg = t.notice_fg
-            chunk_bg = "#D9820B"
+            chunk_bg = t.notice_fg
 
         self.setStyleSheet(
             f"QFrame#workerCard {{"
@@ -290,7 +285,7 @@ class WorkerCard(QFrame):
             f" border-color: {hover_border};"
             f"}}"
             f"QFrame#workerCard:focus {{"
-            f" border: 2px solid {t.accent};"
+            f" border: 2px solid {t.ink if self._selected else t.accent};"
             f" padding: 0px;"
             f"}}"
         )
@@ -305,11 +300,11 @@ class WorkerCard(QFrame):
         )
         self.progress_bar.setStyleSheet(
             f"QProgressBar {{"
-            f" background-color: {track_bg};"
-            f" border: none;"
-            f" border-radius: 2px;"
-            f" min-height: 4px;"
-            f" max-height: 4px;"
+            f" background-color: {t.track};"
+            f" border: 1px solid {t.control_border};"
+            f" border-radius: 3px;"
+            f" min-height: 6px;"
+            f" max-height: 6px;"
             f"}}"
             f"QProgressBar::chunk {{"
             f" background-color: {chunk_bg};"
@@ -340,20 +335,17 @@ class WorkerStrip(QWidget):
 
         self.heading_label = QLabel("Workers", self)
         self.heading_label.setObjectName("fieldLabel")
-        self.heading_label.setStyleSheet(
-            f"color: {TOKENS.ink}; font-size: 12px; font-weight: 600;"
-        )
         header.addWidget(self.heading_label)
 
         self.summary_label = QLabel("2 slots ready", self)
         self.summary_label.setObjectName("small")
-        self.summary_label.setStyleSheet(f"color: {TOKENS.muted}; font-size: 12px;")
         self.summary_label.setToolTip("Click any worker tile to filter plans and the run log.")
         header.addWidget(self.summary_label)
         header.addStretch(1)
         outer.addLayout(header)
 
         self._scroll = QScrollArea(self)
+        self._scroll.setAccessibleName("Worker status tiles")
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -364,14 +356,25 @@ class WorkerStrip(QWidget):
         self._container = QWidget(self._scroll)
         self._container.setStyleSheet("background: transparent;")
         self._cards_layout = QHBoxLayout(self._container)
-        self._cards_layout.setContentsMargins(0, 2, 0, 2)
+        self._cards_layout.setContentsMargins(0, 1, 0, 1)
         self._cards_layout.setSpacing(8)
         self._cards_layout.addStretch(0)
 
         self._scroll.setWidget(self._container)
         outer.addWidget(self._scroll)
 
+        self.refresh_theme()
         self.set_worker_count(2)
+
+    def refresh_theme(self) -> None:
+        """Restyle the strip and existing cards without changing worker state."""
+        t = tokens()
+        self.heading_label.setStyleSheet(
+            f"color: {t.ink}; font-size: 12px; font-weight: 600;"
+        )
+        self.summary_label.setStyleSheet(f"color: {t.muted}; font-size: 12px;")
+        for card in self._cards.values():
+            card.refresh_theme()
 
     def set_worker_count(self, count: int) -> None:
         """Ensure exactly 1..count worker cards exist and are reset to idle."""

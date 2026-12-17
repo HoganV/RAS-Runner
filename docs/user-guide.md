@@ -13,6 +13,12 @@ Before headless runs, open your target HEC-RAS installation once interactively
 under your Windows user account and accept its Terms & Conditions (TCU). The
 runner checks TCU status but cannot accept it on your behalf.
 
+## Light and dark mode
+
+Click the **moon** in the upper-right corner to turn on dark mode or the **sun**
+to return to light mode. You can also use **⋯ → Dark mode**. The change takes
+effect immediately, including during a run, and the app remembers your choice.
+
 ## First batch
 
 1. Open or drop a `.prj` file, or pick from persisted **Recent projects** (paths

@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ras_parallel_runner.ui.design import tokens
 from ras_parallel_runner.ui.icons import icon
 
 _VALID_STAGES: Final[tuple[str, ...]] = ("welcome", "plans", "setup", "monitor", "results")
@@ -55,24 +56,6 @@ _NAVIGABLE_TARGETS: Final[dict[str, frozenset[str]]] = {
     "monitor": frozenset(),
     "results": frozenset({"plans", "setup"}),
 }
-
-# Shared design palette tokens for custom-painted shell controls
-_COLOR_INK: Final[str] = "#142D43"
-_COLOR_MUTED: Final[str] = "#526B7B"
-_COLOR_DISABLED: Final[str] = "#8BA0AE"
-_COLOR_OUTLINE: Final[str] = "#DCE5EB"
-_COLOR_STEPPER_BG: Final[str] = "#F8FAFC"
-_COLOR_TEAL: Final[str] = "#00766F"
-_COLOR_TEAL_SOFT: Final[str] = "#E5F5F2"
-_COLOR_TEAL_HOVER: Final[str] = "#D4EFEA"
-_COLOR_TEAL_LINE: Final[str] = "#7AB8B4"
-_COLOR_STEP_HOVER_BG: Final[str] = "#E8F0F5"
-_COLOR_STEP_PRESS_BG: Final[str] = "#DCE6EE"
-_COLOR_LOCKED_BG: Final[str] = "#EDF2F6"
-_COLOR_LOCKED_BORDER: Final[str] = "#A8BCC7"
-_COLOR_FUTURE_BORDER: Final[str] = "#C5D4DE"
-_COLOR_OK_GREEN: Final[str] = "#0A6B49"
-_COLOR_WARN_AMBER: Final[str] = "#B45309"
 
 
 class _PickerButton(QPushButton):
@@ -92,7 +75,6 @@ class _PickerButton(QPushButton):
 
     def __init__(self, parent: QWidget | None = None, *, accessible_name: str = "") -> None:
         super().__init__(parent)
-        self._disabled_icon: QIcon | None = None
         self.setObjectName("quiet")
         if accessible_name:
             self.setAccessibleName(accessible_name)
@@ -105,10 +87,9 @@ class _PickerButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setIconSize(QSize(self._ICON_SIZE, self._ICON_SIZE))
 
-        self._chevron_icon = icon("chevron-down", color=_COLOR_MUTED, size=self._CHEVRON_SIZE)
-        self._chevron_icon_disabled = icon(
-            "chevron-down", color=_COLOR_DISABLED, size=self._CHEVRON_SIZE
-        )
+    def refresh_theme(self) -> None:
+        self._chevron_icon = icon("chevron-down", color=tokens().muted, size=self._CHEVRON_SIZE)
+        self.update()
 
     def _label_font(self) -> QFont:
         font = QFont(self.font())
@@ -146,6 +127,8 @@ class _PickerButton(QPushButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         enabled = self.isEnabled()
+        mode = QIcon.Mode.Normal if enabled else QIcon.Mode.Disabled
+        t = tokens()
 
         h = self.height()
         w = self.width()
@@ -154,11 +137,7 @@ class _PickerButton(QPushButton):
         lead_icon = self.icon()
         if not lead_icon.isNull():
             icon_rect = QRect(x, (h - self._ICON_SIZE) // 2, self._ICON_SIZE, self._ICON_SIZE)
-            if not enabled and self._disabled_icon is not None:
-                self._disabled_icon.paint(painter, icon_rect)
-            else:
-                mode = QIcon.Mode.Normal if enabled else QIcon.Mode.Disabled
-                lead_icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter, mode)
+            lead_icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter, mode)
             x += self._ICON_SIZE + self._GAP_LEFT
 
         avail_w = max(0, w - x - self._GAP_RIGHT - self._CHEVRON_SIZE - self._PAD_X)
@@ -172,9 +151,9 @@ class _PickerButton(QPushButton):
         if enabled:
             text_color = opt.palette.color(QPalette.ColorRole.ButtonText)
             if not text_color.isValid():
-                text_color = QColor(_COLOR_INK)
+                text_color = QColor(t.ink)
         else:
-            text_color = QColor(_COLOR_DISABLED)
+            text_color = QColor(t.disabled_fg)
         painter.setPen(text_color)
         painter.drawText(
             QRect(x, 0, avail_w, h),
@@ -183,10 +162,14 @@ class _PickerButton(QPushButton):
         )
 
         drawn_w = min(avail_w, fm.horizontalAdvance(text)) if text else 0
-        chevron = self._chevron_icon if enabled else self._chevron_icon_disabled
         chevron_x = min(w - self._PAD_X - self._CHEVRON_SIZE, x + drawn_w + self._GAP_RIGHT)
         chevron_y = (h - self._CHEVRON_SIZE) // 2
-        chevron.paint(painter, QRect(chevron_x, chevron_y, self._CHEVRON_SIZE, self._CHEVRON_SIZE))
+        self._chevron_icon.paint(
+            painter,
+            QRect(chevron_x, chevron_y, self._CHEVRON_SIZE, self._CHEVRON_SIZE),
+            Qt.AlignmentFlag.AlignCenter,
+            mode,
+        )
         painter.end()
 
 
@@ -200,8 +183,10 @@ class _ProjectPickerButton(_PickerButton):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent, accessible_name="Project options")
-        self.setIcon(icon("folder", color=_COLOR_MUTED, size=self._ICON_SIZE))
-        self._disabled_icon = icon("folder", color=_COLOR_DISABLED, size=self._ICON_SIZE)
+
+    def refresh_theme(self) -> None:
+        super().refresh_theme()
+        self.setIcon(icon("folder", color=tokens().muted, size=self._ICON_SIZE))
 
     def set_project_file(self, project_prj: Path | None) -> None:
         if project_prj is None:
@@ -240,10 +225,13 @@ class _StepButton(QPushButton):
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setAccessibleName(label)
 
-        self._check_teal = icon("check", color=_COLOR_TEAL, size=13)
-        self._check_muted = icon("check", color=_COLOR_MUTED, size=13)
-
         self.set_step_state("future", locked_by_monitor=False)
+
+    def refresh_theme(self) -> None:
+        t = tokens()
+        self._check_accent = icon("check", color=t.accent_ink, size=13)
+        self._check_muted = icon("check", color=t.muted, size=13)
+        self.update()
 
     def set_step_state(self, state: str, *, locked_by_monitor: bool) -> None:
         self._state = state
@@ -329,6 +317,7 @@ class _StepButton(QPushButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
+        t = tokens()
         rect = QRectF(self.rect())
         hovered = self._state == "completed_nav" and self.underMouse()
         pressed = self._state == "completed_nav" and self.isDown()
@@ -336,16 +325,16 @@ class _StepButton(QPushButton):
         # Subtle interactive pill on hover/press for navigable steps
         if pressed:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(_COLOR_STEP_PRESS_BG))
+            painter.setBrush(QColor(t.quiet_pressed))
             painter.drawRoundedRect(rect.adjusted(1.0, 2.0, -1.0, -2.0), 16.0, 16.0)
         elif hovered:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(_COLOR_STEP_HOVER_BG))
+            painter.setBrush(QColor(t.quiet_hover))
             painter.drawRoundedRect(rect.adjusted(1.0, 2.0, -1.0, -2.0), 16.0, 16.0)
 
         # Clear keyboard focus ring for navigable steps
         if self.hasFocus() and self.isEnabled():
-            focus_pen = QPen(QColor(_COLOR_TEAL), 2.0)
+            focus_pen = QPen(QColor(t.accent), 2.0)
             painter.setPen(focus_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(rect.adjusted(1.5, 2.5, -1.5, -2.5), 16.0, 16.0)
@@ -360,32 +349,32 @@ class _StepButton(QPushButton):
         )
 
         if self._state == "active":
-            painter.setPen(QPen(QColor(_COLOR_TEAL), 1.25))
-            painter.setBrush(QColor(_COLOR_TEAL))
+            painter.setPen(QPen(QColor(t.accent), 1.25))
+            painter.setBrush(QColor(t.accent))
             painter.drawEllipse(badge_rect)
 
             painter.setFont(self._badge_font(QFont.Weight.DemiBold))
-            painter.setPen(QColor("#FFFFFF"))
+            painter.setPen(QColor(t.on_accent))
             painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, str(self._number))
 
             label_font = self._label_font(QFont.Weight.DemiBold)
-            label_color = QColor(_COLOR_INK)
+            label_color = QColor(t.ink)
         elif self._state == "completed_nav":
-            fill = QColor(_COLOR_TEAL_HOVER if hovered or pressed else _COLOR_TEAL_SOFT)
-            painter.setPen(QPen(QColor(_COLOR_TEAL), 1.5))
+            fill = QColor(t.accent_selection if hovered or pressed else t.accent_soft)
+            painter.setPen(QPen(QColor(t.accent), 1.5))
             painter.setBrush(fill)
             painter.drawEllipse(badge_rect)
 
             icon_size = 13
             ix = round(badge_rect.center().x() - icon_size / 2.0)
             iy = round(badge_rect.center().y() - icon_size / 2.0)
-            self._check_teal.paint(painter, QRect(ix, iy, icon_size, icon_size))
+            self._check_accent.paint(painter, QRect(ix, iy, icon_size, icon_size))
 
             label_font = self._label_font(QFont.Weight.Medium)
-            label_color = QColor(_COLOR_TEAL if hovered or pressed else _COLOR_INK)
+            label_color = QColor(t.accent_ink if hovered or pressed else t.ink)
         elif self._state == "completed_locked":
-            painter.setPen(QPen(QColor(_COLOR_LOCKED_BORDER), 1.25))
-            painter.setBrush(QColor(_COLOR_LOCKED_BG))
+            painter.setPen(QPen(QColor(t.control_border), 1.25))
+            painter.setBrush(QColor(t.disabled_bg))
             painter.drawEllipse(badge_rect)
 
             icon_size = 13
@@ -394,18 +383,18 @@ class _StepButton(QPushButton):
             self._check_muted.paint(painter, QRect(ix, iy, icon_size, icon_size))
 
             label_font = self._label_font(QFont.Weight.Medium)
-            label_color = QColor(_COLOR_MUTED)
+            label_color = QColor(t.muted)
         else:
-            painter.setPen(QPen(QColor(_COLOR_FUTURE_BORDER), 1.25))
-            painter.setBrush(QColor("#FFFFFF"))
+            painter.setPen(QPen(QColor(t.control_border), 1.25))
+            painter.setBrush(QColor(t.surface))
             painter.drawEllipse(badge_rect)
 
             painter.setFont(self._badge_font(QFont.Weight.Medium))
-            painter.setPen(QColor(_COLOR_MUTED))
+            painter.setPen(QColor(t.muted))
             painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, str(self._number))
 
             label_font = self._label_font(QFont.Weight.Normal)
-            label_color = QColor(_COLOR_MUTED)
+            label_color = QColor(t.muted)
 
         # Step label
         text_x = self._PAD_LEFT + self._BADGE_DIAMETER + self._GAP
@@ -438,17 +427,9 @@ class _StepConnector(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        if self._state == "completed":
-            color = QColor(_COLOR_TEAL_LINE)
-            width = 1.5
-        elif self._state == "locked":
-            color = QColor("#BCCCD6")
-            width = 1.25
-        else:
-            color = QColor(_COLOR_OUTLINE)
-            width = 1.25
-
-        pen = QPen(color, width)
+        t = tokens()
+        colors = {"completed": t.accent, "locked": t.control_border, "future": t.border}
+        pen = QPen(QColor(colors[self._state]), 2.0 if self._state != "future" else 1.25)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
         mid_y = self.height() / 2.0
@@ -475,7 +456,7 @@ class WorkflowShell(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # 1. Compact white masthead (~62px)
+        # 1. Compact masthead (~62px)
         self._masthead = QFrame(self)
         self._masthead.setObjectName("masthead")
         self._masthead.setFixedHeight(62)
@@ -499,25 +480,31 @@ class WorkflowShell(QWidget):
         divider_layout = QHBoxLayout(self._masthead_divider_wrap)
         divider_layout.setContentsMargins(16, 0, 12, 0)
         divider_layout.setSpacing(0)
-        divider = QFrame(self._masthead_divider_wrap)
-        divider.setObjectName("mastheadDivider")
-        divider.setFixedSize(1, 22)
-        divider.setStyleSheet(
-            f"QFrame#mastheadDivider {{ background-color: {_COLOR_OUTLINE}; border: none; }}"
-        )
-        divider_layout.addWidget(divider, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._masthead_divider = QFrame(self._masthead_divider_wrap)
+        self._masthead_divider.setFixedSize(1, 22)
+        divider_layout.addWidget(self._masthead_divider, 0, Qt.AlignmentFlag.AlignVCenter)
         masthead_layout.addWidget(self._masthead_divider_wrap)
 
-        self.project_btn: QPushButton = _ProjectPickerButton(self._masthead)
+        self.project_btn = _ProjectPickerButton(self._masthead)
         masthead_layout.addWidget(self.project_btn)
 
         masthead_layout.addStretch(1)
 
-        self.engine_btn: QPushButton = _PickerButton(
+        self.engine_btn = _PickerButton(
             self._masthead,
             accessible_name="HEC-RAS installation settings",
         )
         masthead_layout.addWidget(self.engine_btn)
+
+        masthead_layout.addSpacing(6)
+
+        self.theme_btn = QToolButton(self._masthead)
+        self.theme_btn.setObjectName("iconButton")
+        self.theme_btn.setAutoRaise(True)
+        self.theme_btn.setFixedSize(32, 32)
+        self.theme_btn.setIconSize(QSize(18, 18))
+        self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        masthead_layout.addWidget(self.theme_btn)
 
         masthead_layout.addSpacing(6)
 
@@ -528,7 +515,6 @@ class WorkflowShell(QWidget):
         self.menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.menu_btn.setAutoRaise(True)
         self.menu_btn.setFixedSize(32, 32)
-        self.menu_btn.setIcon(icon("more", color=_COLOR_MUTED, size=18))
         self.menu_btn.setIconSize(QSize(18, 18))
         self.menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         masthead_layout.addWidget(self.menu_btn)
@@ -539,13 +525,6 @@ class WorkflowShell(QWidget):
         self._stepper_bar = QFrame(self)
         self._stepper_bar.setObjectName("workflowStepper")
         self._stepper_bar.setFixedHeight(48)
-        self._stepper_bar.setStyleSheet(
-            f"QFrame#workflowStepper {{"
-            f" background-color: {_COLOR_STEPPER_BG};"
-            f" border: none;"
-            f" border-bottom: 1px solid {_COLOR_OUTLINE};"
-            f"}}"
-        )
         stepper_outer = QHBoxLayout(self._stepper_bar)
         stepper_outer.setContentsMargins(24, 0, 24, 0)
         stepper_outer.setSpacing(0)
@@ -580,7 +559,7 @@ class WorkflowShell(QWidget):
         self.body.setObjectName("canvas")
         root.addWidget(self.body, 1)
 
-        # 4. Crisp white footer bar (~72px) with top hairline
+        # 4. Footer bar (~72px) with top hairline
         self.footer: QFrame = QFrame(self)
         self.footer.setObjectName("footer")
         self.footer.setMinimumHeight(72)
@@ -593,6 +572,33 @@ class WorkflowShell(QWidget):
         # Initial clean state
         self.set_engine("", False, "No HEC-RAS installation selected.")
         self.set_stage("welcome")
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        """Refresh the current chrome and stepper without changing their state."""
+        t = tokens()
+        self._masthead_divider.setStyleSheet(
+            f"QFrame {{ background-color: {t.border}; border: none; }}"
+        )
+        self._stepper_bar.setStyleSheet(
+            f"QFrame#workflowStepper {{ background-color: {t.surface_subtle}; "
+            f"border: none; border-bottom: 1px solid {t.border}; }}"
+        )
+        self.footer.setStyleSheet(
+            f"QFrame#footerDivider {{ background-color: {t.border}; border: none; }}"
+        )
+        self.project_btn.refresh_theme()
+        self.engine_btn.refresh_theme()
+        self._refresh_engine_icon()
+        self.theme_btn.setIcon(icon("sun" if t.dark else "moon", color=t.ink_secondary))
+        label = "Switch to light mode" if t.dark else "Switch to dark mode"
+        self.theme_btn.setToolTip(label)
+        self.theme_btn.setAccessibleName(label)
+        self.menu_btn.setIcon(icon("more", color=t.muted, size=18))
+        for button in self._step_buttons.values():
+            button.refresh_theme()
+        for connector in self._step_connectors:
+            connector.update()
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
@@ -667,7 +673,6 @@ class WorkflowShell(QWidget):
     def set_project(self, project_prj: Path | None) -> None:
         """Display the active project filename in the masthead with full-path tooltip."""
         self._project_path = project_prj
-        assert isinstance(self.project_btn, _ProjectPickerButton)
         self.project_btn.set_project_file(project_prj)
         self._sync_project_visibility()
 
@@ -675,10 +680,11 @@ class WorkflowShell(QWidget):
         """Update the compact HEC-RAS installation status button and tooltip."""
         ver = version.strip()
         tip = message.strip()
+        self._engine_ready = bool(ver) and accepted
+        self._refresh_engine_icon()
 
         if not ver:
             self.engine_btn.setText("No HEC-RAS")
-            self.engine_btn.setIcon(icon("warning", color=_COLOR_WARN_AMBER, size=16))
             self.engine_btn.setToolTip(
                 tip or "No HEC-RAS installation detected. Click to configure."
             )
@@ -687,9 +693,14 @@ class WorkflowShell(QWidget):
         display_ver = ver if ver.lower().startswith("hec-ras") else f"HEC-RAS {ver}"
         if accepted:
             self.engine_btn.setText(display_ver)
-            self.engine_btn.setIcon(icon("circle-check", color=_COLOR_OK_GREEN, size=16))
             self.engine_btn.setToolTip(tip or f"{display_ver} ready.")
         else:
             self.engine_btn.setText(f"{display_ver} · Setup needed")
-            self.engine_btn.setIcon(icon("warning", color=_COLOR_WARN_AMBER, size=16))
             self.engine_btn.setToolTip(tip or f"{display_ver} setup needed. Click to configure.")
+
+    def _refresh_engine_icon(self) -> None:
+        t = tokens()
+        name, color = (
+            ("circle-check", t.success_fg) if self._engine_ready else ("warning", t.notice_fg)
+        )
+        self.engine_btn.setIcon(icon(name, color=color, size=16))

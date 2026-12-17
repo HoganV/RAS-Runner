@@ -20,6 +20,8 @@ from PySide6.QtCore import (
     QObject,
     QPersistentModelIndex,
     QPoint,
+    QSettings,
+    QSignalBlocker,
     QSize,
     Qt,
     QTimer,
@@ -66,7 +68,7 @@ from ras_parallel_runner.models import (
     QueueOrder,
     WorkerStatusEvent,
 )
-from ras_parallel_runner.ui.design import TOKENS, apply_design
+from ras_parallel_runner.ui.design import apply_design, tokens
 from ras_parallel_runner.ui.engine_adapter import (
     PAUSED_STAGE,
     EngineServices,
@@ -89,7 +91,7 @@ from ras_parallel_runner.ui.plan_table_model import (
     PlanFilterProxyModel,
     PlanTableModel,
 )
-from ras_parallel_runner.ui.plan_view import configure_plan_table
+from ras_parallel_runner.ui.plan_view import configure_plan_table, refresh_plan_table_theme
 from ras_parallel_runner.ui.qa_dialog import PlanQaDialog, _resolve_hdf_display
 from ras_parallel_runner.ui.resource_panel import ResourcePanel
 from ras_parallel_runner.ui.tcu_dialog import TcuStatusDialog
@@ -107,6 +109,8 @@ from ras_parallel_runner.ui.workflow_layout import (
 from ras_parallel_runner.ui.workflow_shell import WorkflowShell
 
 logger = logging.getLogger(__name__)
+
+_THEME_KEY = "appearance/theme"
 
 _GEOMETRY_STAGE = "Geometry Preprocessor"
 _PAUSE_TOOLTIP = (
@@ -311,7 +315,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__(parent)
         self._services: EngineServices = services if services is not None else EngineServices()
-        self._remember_recent_projects: bool = services is None
+        self._persist_settings = services is None
 
         self._stage: str = "welcome"
         self._hardware_info: HardwareInfoLike | None = None
@@ -356,7 +360,8 @@ class MainWindow(QMainWindow):
         self.resize(1220, 820)
 
         # Apply the desktop design system before creating child widgets.
-        apply_design(self)
+        dark = self._persist_settings and QSettings().value(_THEME_KEY) == "dark"
+        apply_design(self, dark=dark)
 
         self._bridge = _EngineEventBridge(self)
         self._bridge.project_loaded.connect(
@@ -392,7 +397,7 @@ class MainWindow(QMainWindow):
         self.setStatusBar(status_bar)
 
         self._init_hardware_and_installations()
-        if self._remember_recent_projects:
+        if self._persist_settings:
             from ras_parallel_runner.ui.preferences import restore_preferences
 
             preferred = restore_preferences(self.resource_panel)
@@ -470,7 +475,6 @@ class MainWindow(QMainWindow):
         self.open_dest_btn = self.table_page.open_dest_btn
         self.open_in_ras_btn = QPushButton("Open in HEC-RAS", self.table_page.run_header_controls)
         self.open_in_ras_btn.setObjectName("secondary")
-        self.open_in_ras_btn.setIcon(icon("external", color=TOKENS.ink_secondary, size=15))
         self.open_in_ras_btn.setIconSize(QSize(15, 15))
         self.open_in_ras_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open_in_ras_btn.setAccessibleName("Open finished project in HEC-RAS")
@@ -539,6 +543,7 @@ class MainWindow(QMainWindow):
 
         # 4. Stage-managed footer bar
         self._build_footer()
+        self._refresh_action_icons()
 
         # 5. Secondary modal & nonmodal dialogs (HEC-RAS settings, project switcher, run log)
         self.engine_dialog = EngineSettingsDialog(self)
@@ -592,7 +597,6 @@ class MainWindow(QMainWindow):
         self.setup_btn = QPushButton("Continue to run setup", plans_footer)
         self.setup_btn.setObjectName("primary")
         self.setup_btn.setAccessibleName("Continue to run setup")
-        self.setup_btn.setIcon(icon("arrow-right", color="#ffffff", size=15))
         self.setup_btn.setIconSize(QSize(15, 15))
         self.setup_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.setup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -609,7 +613,6 @@ class MainWindow(QMainWindow):
         self.back_btn = QPushButton("Back to plans", setup_footer)
         self.back_btn.setObjectName("secondary")
         self.back_btn.setAccessibleName("Back to plan selection")
-        self.back_btn.setIcon(icon("arrow-left", color=TOKENS.muted, size=15))
         self.back_btn.setIconSize(QSize(15, 15))
         self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.back_btn.clicked.connect(self._back_to_plans)
@@ -620,7 +623,6 @@ class MainWindow(QMainWindow):
         self.run_btn = QPushButton("Run selected (0)", setup_footer)
         self.run_btn.setObjectName("primary")
         self.run_btn.setAccessibleName("Run selected HEC-RAS plans")
-        self.run_btn.setIcon(icon("play", color="#ffffff", size=15))
         self.run_btn.setIconSize(QSize(15, 15))
         self.run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.run_btn.clicked.connect(self.start_run)
@@ -661,7 +663,6 @@ class MainWindow(QMainWindow):
             "Release active pauses and let workers finish their current plans without "
             "starting more."
         )
-        self.stop_btn.setIcon(icon("stop", color=TOKENS.muted, size=15))
         self.stop_btn.setIconSize(QSize(15, 15))
         self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_btn.clicked.connect(self.stop_after_current)
@@ -673,7 +674,6 @@ class MainWindow(QMainWindow):
         self.cancel_btn.setObjectName("danger")
         self.cancel_btn.setAccessibleName("Cancel all active HEC-RAS runs immediately")
         self.cancel_btn.setToolTip("Terminate all active HEC-RAS processes immediately.")
-        self.cancel_btn.setIcon(icon("close", color="#ffffff", size=15))
         self.cancel_btn.setIconSize(QSize(15, 15))
         self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_btn.clicked.connect(self.cancel_all)
@@ -695,7 +695,6 @@ class MainWindow(QMainWindow):
         self.next_batch_btn = QPushButton("Select plans for next batch", results_footer)
         self.next_batch_btn.setObjectName("primary")
         self.next_batch_btn.setAccessibleName("Return to plan selection for next batch")
-        self.next_batch_btn.setIcon(icon("arrow-left", color="#ffffff", size=15))
         self.next_batch_btn.setIconSize(QSize(15, 15))
         self.next_batch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.next_batch_btn.clicked.connect(self._return_to_plans_from_results)
@@ -762,6 +761,11 @@ class MainWindow(QMainWindow):
         self.act_settings = QAction("QA Thresholds && Advanced Settings...", self)
         self.act_settings.triggered.connect(self._open_advanced_settings)
         menu.addAction(self.act_settings)
+        self.act_dark_mode = menu.addAction("Dark mode")
+        self.act_dark_mode.setCheckable(True)
+        self.act_dark_mode.setChecked(tokens().dark)
+        self.act_dark_mode.triggered.connect(self.set_dark_mode)
+        self.shell.theme_btn.clicked.connect(self.act_dark_mode.trigger)
         tools = menu.addMenu("Batch tools")
         self.experiment_actions = {}
         for key, label in (
@@ -807,6 +811,38 @@ class MainWindow(QMainWindow):
             self.act_exit,
         ):
             self.addAction(action)
+
+    def _refresh_action_icons(self) -> None:
+        t = tokens()
+        self.open_in_ras_btn.setIcon(icon("external", color=t.ink_secondary, size=15))
+        self.setup_btn.setIcon(icon("arrow-right", color=t.on_accent, size=15))
+        self.back_btn.setIcon(icon("arrow-left", size=15))
+        self.run_btn.setIcon(icon("play", color=t.on_accent, size=15))
+        self.pause_btn.setIcon(icon("play" if self._queue_held else "pause", size=15))
+        self.stop_btn.setIcon(icon("stop", size=15))
+        self.cancel_btn.setIcon(icon("close", color=t.danger_fg, size=15))
+        self.next_batch_btn.setIcon(icon("arrow-left", color=t.on_accent, size=15))
+
+    def set_dark_mode(self, dark: bool) -> None:
+        """Change appearance in place, including the modeless log and live run."""
+        self.act_dark_mode.setChecked(dark)
+        if dark == tokens().dark:
+            return
+        apply_design(self, dark=dark)
+        self._refresh_action_icons()
+        self._style_tcu_badge()
+        self.shell.refresh_theme()
+        self.welcome_page.refresh_theme()
+        self.table_page.refresh_theme()
+        self.setup_page.refresh_theme()
+        self.project_dialog.refresh_theme()
+        self.engine_dialog.refresh_theme()
+        self.resource_panel.refresh_theme()
+        self.worker_strip.refresh_theme()
+        self.log_console.refresh_theme()
+        refresh_plan_table_theme(self.plan_table)
+        if self._persist_settings:
+            QSettings().setValue(_THEME_KEY, "dark" if dark else "light")
 
     # ------------------------------------------------------------------
     # Stage Transitions & Navigation
@@ -1088,21 +1124,8 @@ class MainWindow(QMainWindow):
 
         self._tcu_accepted = bool(accepted)
         self._tcu_message = msg or ("Accepted" if accepted else "Not accepted")
-        if self._tcu_accepted:
-            self.tcu_badge.setText("● TCU OK")
-            self.tcu_badge.setStyleSheet(
-                f"QPushButton {{ background-color: {TOKENS.success_bg}; "
-                f"color: {TOKENS.success_fg}; "
-                f"border: 1px solid {TOKENS.success_border}; border-radius: 6px; "
-                f"padding: 4px 10px; font-weight: 600; }}"
-            )
-        else:
-            self.tcu_badge.setText("▲ TCU Required")
-            self.tcu_badge.setStyleSheet(
-                f"QPushButton {{ background-color: {TOKENS.danger_bg}; color: {TOKENS.danger_fg}; "
-                f"border: 1px solid {TOKENS.danger_border}; border-radius: 6px; "
-                f"padding: 4px 10px; font-weight: 600; }}"
-            )
+        self.tcu_badge.setText("● TCU OK" if self._tcu_accepted else "▲ TCU Required")
+        self._style_tcu_badge()
         tcu_detail = (
             f"{self._tcu_message}\n{self._engine_choice_reason}"
             if self._engine_choice_reason
@@ -1117,6 +1140,22 @@ class MainWindow(QMainWindow):
             inst.version,
             self._tcu_accepted,
             engine_tooltip,
+        )
+
+    def _style_tcu_badge(self) -> None:
+        if self.selected_installation() is None:
+            self.tcu_badge.setStyleSheet("")
+            return
+        t = tokens()
+        if self._tcu_accepted:
+            bg, fg, border = t.success_bg, t.success_fg, t.control_border
+        else:
+            bg, fg, border = t.danger_bg, t.danger_fg, t.danger_border
+        self.tcu_badge.setStyleSheet(
+            f"QPushButton {{ background-color: {bg}; color: {fg}; "
+            f"border: 1px solid {border}; border-radius: 6px; "
+            f"padding: 4px 10px; font-weight: 600; }}"
+            f"QPushButton:hover, QPushButton:focus {{ border-color: {fg}; }}"
         )
 
     def _open_engine_dialog(self) -> None:
@@ -1415,7 +1454,7 @@ class MainWindow(QMainWindow):
             return
         prev_prj = self._loaded_prj_path
         previous_units = self._snapshot.is_metric if self._snapshot else None
-        if self._remember_recent_projects and previous_units is not None:
+        if self._persist_settings and previous_units is not None:
             from ras_parallel_runner.ui.preferences import save_preferences
 
             save_preferences(self.resource_panel, self._user_preferred_exe)
@@ -1431,7 +1470,7 @@ class MainWindow(QMainWindow):
             self._apply_project_version_choice(choice)
 
         self.welcome_page.set_loading(False)
-        if self._remember_recent_projects:
+        if self._persist_settings:
             self.welcome_page.remember_project(snapshot.project_prj)
 
         self._batch_started_at = None
@@ -1457,7 +1496,7 @@ class MainWindow(QMainWindow):
         self.resource_panel.set_project_context(
             snapshot.project_prj, is_metric=snapshot.is_metric
         )
-        if self._remember_recent_projects and previous_units != snapshot.is_metric:
+        if self._persist_settings and previous_units != snapshot.is_metric:
             from ras_parallel_runner.ui.preferences import restore_unit_threshold
 
             restore_unit_threshold(self.resource_panel, snapshot.is_metric)
@@ -1632,13 +1671,11 @@ class MainWindow(QMainWindow):
         self.empty_filter_bar.setVisible(no_matches)
 
     def _clear_plan_filters(self) -> None:
-        self.plan_filter_edit.blockSignals(True)
-        self.status_filter_combo.blockSignals(True)
-        self.plan_filter_edit.clear()
-        self.status_filter_combo.setCurrentIndex(0)
-        self.plan_filter_edit.blockSignals(False)
-        self.status_filter_combo.blockSignals(False)
-        if self._stage not in {"monitor", "results"}:
+        with QSignalBlocker(self.status_filter_combo):
+            self.status_filter_combo.setCurrentIndex(0)
+        if self.plan_filter_edit.text():
+            self.plan_filter_edit.clear()
+        else:
             self._on_plan_filter_changed()
 
     def _focus_plan_filter(self) -> None:
@@ -2919,7 +2956,7 @@ class MainWindow(QMainWindow):
         self._load_generation += 1
         self._elapsed_timer.stop()
         self._budget_timer.stop()
-        if self._remember_recent_projects:
+        if self._persist_settings:
             from ras_parallel_runner.ui.preferences import save_preferences
 
             save_preferences(self.resource_panel, self._user_preferred_exe)

@@ -32,7 +32,7 @@ from ras_parallel_runner.models import (
     QueueOrder,
     default_scratch_root,
 )
-from ras_parallel_runner.ui.design import TOKENS, build_palette, make_font
+from ras_parallel_runner.ui.design import build_palette, make_font, tokens
 from ras_parallel_runner.ui.engine_adapter import HardwareInfoLike
 from ras_parallel_runner.ui.formatting import (
     default_wsel_threshold,
@@ -41,24 +41,27 @@ from ras_parallel_runner.ui.formatting import (
     suggest_sibling_dest,
     wsel_unit_label,
 )
-from ras_parallel_runner.ui.icons import icon
+from ras_parallel_runner.ui.icons import add_clear_action, icon
 from ras_parallel_runner.ui.settings_dialog import AdvancedRunSettings, AdvancedSettingsDialog
 
-_LOCAL_QSS = f"""
+
+def _local_qss() -> str:
+    t = tokens()
+    return f"""
 ResourcePanel {{
     background: transparent;
     border: none;
 }}
 
 QFrame#setupBudgetInset {{
-    background-color: {TOKENS.surface_subtle};
-    border: 1px solid {TOKENS.divider};
+    background-color: {t.surface_subtle};
+    border: 1px solid {t.divider};
     border-radius: 8px;
 }}
 
 QFrame#setupMoreBox {{
-    background-color: {TOKENS.surface_subtle};
-    border: 1px solid {TOKENS.divider};
+    background-color: {t.surface_subtle};
+    border: 1px solid {t.divider};
     border-radius: 8px;
 }}
 
@@ -67,37 +70,37 @@ QFrame#setupBudgetNotice {{
 }}
 
 QFrame#setupBudgetNotice[tone="amber"] {{
-    background-color: {TOKENS.notice_bg};
-    border: 1px solid {TOKENS.notice_border};
+    background-color: {t.notice_bg};
+    border: 1px solid {t.notice_border};
 }}
 
 QFrame#setupBudgetNotice[tone="red"] {{
-    background-color: {TOKENS.danger_bg};
-    border: 1px solid {TOKENS.danger_border};
+    background-color: {t.danger_bg};
+    border: 1px solid {t.danger_border};
 }}
 
 QLabel#setupBudgetNoticeText[tone="amber"] {{
-    color: {TOKENS.notice_fg};
+    color: {t.notice_fg};
     font-size: 12px;
     font-weight: 500;
 }}
 
 QLabel#setupBudgetNoticeText[tone="red"] {{
-    color: {TOKENS.danger_fg};
+    color: {t.danger_fg};
     font-size: 12px;
     font-weight: 500;
 }}
 
 QLabel#setupMeterValue {{
-    color: {TOKENS.ink};
+    color: {t.ink};
     font-size: 12px;
     font-weight: 600;
 }}
 
 QLabel#setupPlanId {{
-    background-color: {TOKENS.surface};
-    color: {TOKENS.accent_ink};
-    border: 1px solid {TOKENS.border};
+    background-color: {t.surface};
+    color: {t.accent_ink};
+    border: 1px solid {t.border};
     border-radius: 5px;
     padding: 1px 6px;
     font-size: 11px;
@@ -105,7 +108,7 @@ QLabel#setupPlanId {{
 }}
 
 QLabel#setupPlanTitle {{
-    color: {TOKENS.ink};
+    color: {t.ink};
     font-size: 13px;
     font-weight: 400;
 }}
@@ -113,22 +116,67 @@ QLabel#setupPlanTitle {{
 QWidget#setupPlanListContainer {{
     background: transparent;
 }}
+
+QLabel#setupDestinationNote {{
+    color: {t.muted};
+    font-size: 12px;
+    font-weight: 400;
+}}
+
+QLabel#setupDestinationNote[inPlace="true"] {{
+    color: {t.notice_fg};
+    font-weight: 600;
+}}
+
+QLabel#setupBudgetBadge {{
+    background-color: {t.soft_surface};
+    color: {t.muted};
+    border: 1px solid {t.border};
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QLabel#setupBudgetBadge[tone="green"] {{
+    background-color: {t.success_bg};
+    color: {t.success_fg};
+    border-color: {t.success_border};
+}}
+
+QLabel#setupBudgetBadge[tone="amber"] {{
+    background-color: {t.notice_bg};
+    color: {t.notice_fg};
+    border-color: {t.notice_border};
+}}
+
+QLabel#setupBudgetBadge[tone="red"] {{
+    background-color: {t.danger_bg};
+    color: {t.danger_fg};
+    border-color: {t.danger_border};
+}}
+
+QProgressBar#setupBudgetMeter {{
+    background-color: {t.track};
+    border: 1px solid {t.control_border};
+    border-radius: 3px;
+    min-height: 7px;
+    max-height: 7px;
+}}
+
+QProgressBar#setupBudgetMeter::chunk {{
+    background-color: {t.accent};
+    border-radius: 2px;
+}}
+
+QProgressBar#setupBudgetMeter[tone="amber"]::chunk {{
+    background-color: {t.notice_fg};
+}}
+
+QProgressBar#setupBudgetMeter[tone="red"]::chunk {{
+    background-color: {t.danger_fg};
+}}
 """
-
-
-def _pill_qss(*, fg: str, bg: str, border: str) -> str:
-    return (
-        f"background-color: {bg}; color: {fg}; border: 1px solid {border}; "
-        "border-radius: 10px; padding: 2px 9px; font-size: 12px; font-weight: 600;"
-    )
-
-
-def _bar_qss(chunk_color: str) -> str:
-    return (
-        "QProgressBar { background-color: #E4ECF1; border: none; border-radius: 4px; "
-        "min-height: 7px; max-height: 7px; } "
-        f"QProgressBar::chunk {{ background-color: {chunk_color}; border-radius: 4px; }}"
-    )
 
 
 def _repolish(widget: QWidget) -> None:
@@ -186,8 +234,6 @@ class ResourcePanel(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setPalette(build_palette())
-        self.setStyleSheet(_LOCAL_QSS)
 
         self._hardware_info: HardwareInfoLike | None = None
         self._project_prj: Path | None = None
@@ -202,6 +248,7 @@ class ResourcePanel(QFrame):
         outer.setSpacing(0)
 
         self._scroll = QScrollArea(self)
+        self._scroll.setAccessibleName("Run setup")
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -217,7 +264,7 @@ class ResourcePanel(QFrame):
         columns.setSpacing(16)
 
         # --------------------------------------------------------------
-        # Left column: Primary configuration card (white surface)
+        # Left column: Primary configuration card
         # --------------------------------------------------------------
         left_card = QFrame(content)
         left_card.setObjectName("surface")
@@ -312,14 +359,8 @@ class ResourcePanel(QFrame):
         budget_top.addStretch(1)
 
         self.budget_badge = QLabel("Budget: --", budget_inset)
+        self.budget_badge.setObjectName("setupBudgetBadge")
         self.budget_badge.setAccessibleName("Hardware resource budget status")
-        self.budget_badge.setStyleSheet(
-            _pill_qss(
-                fg=TOKENS.muted,
-                bg=TOKENS.soft_surface,
-                border=TOKENS.border,
-            )
-        )
         budget_top.addWidget(self.budget_badge)
         budget_layout.addLayout(budget_top)
 
@@ -344,11 +385,11 @@ class ResourcePanel(QFrame):
         cpu_col.addLayout(cpu_lbl_row)
 
         self.budget_bar = QProgressBar(budget_inset)
+        self.budget_bar.setObjectName("setupBudgetMeter")
         self.budget_bar.setRange(0, 100)
         self.budget_bar.setValue(0)
         self.budget_bar.setTextVisible(False)
         self.budget_bar.setFixedHeight(7)
-        self.budget_bar.setStyleSheet(_bar_qss(TOKENS.accent))
         self.budget_bar.setAccessibleName("CPU core budget utilization")
         cpu_col.addWidget(self.budget_bar)
         meters_row.addLayout(cpu_col, 1)
@@ -371,11 +412,11 @@ class ResourcePanel(QFrame):
         ram_col.addLayout(ram_lbl_row)
 
         self._ram_bar = QProgressBar(budget_inset)
+        self._ram_bar.setObjectName("setupBudgetMeter")
         self._ram_bar.setRange(0, 100)
         self._ram_bar.setValue(0)
         self._ram_bar.setTextVisible(False)
         self._ram_bar.setFixedHeight(7)
-        self._ram_bar.setStyleSheet(_bar_qss(TOKENS.accent))
         self._ram_bar.setAccessibleName("Estimated RAM budget utilization")
         ram_col.addWidget(self._ram_bar)
         meters_row.addLayout(ram_col, 1)
@@ -434,7 +475,6 @@ class ResourcePanel(QFrame):
 
         self.dest_browse_btn = QPushButton("Browse...", left_card)
         self.dest_browse_btn.setObjectName("secondary")
-        self.dest_browse_btn.setIcon(icon("folder-open", color=TOKENS.muted, size=16))
         self.dest_browse_btn.setIconSize(QSize(16, 16))
         self.dest_browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.dest_browse_btn.setAccessibleName("Browse working copy destination folder")
@@ -442,7 +482,6 @@ class ResourcePanel(QFrame):
 
         self.dest_new_btn = QPushButton(left_card)
         self.dest_new_btn.setObjectName("iconButton")
-        self.dest_new_btn.setIcon(icon("refresh", color=TOKENS.muted, size=16))
         self.dest_new_btn.setIconSize(QSize(16, 16))
         self.dest_new_btn.setFixedSize(34, 34)
         self.dest_new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -456,7 +495,7 @@ class ResourcePanel(QFrame):
         dest_meta = QHBoxLayout()
         dest_meta.setSpacing(8)
         self.dest_safe_note = QLabel("Your original project stays untouched.", left_card)
-        self.dest_safe_note.setObjectName("small")
+        self.dest_safe_note.setObjectName("setupDestinationNote")
         self.dest_safe_note.setWordWrap(True)
         dest_meta.addWidget(self.dest_safe_note, 1)
 
@@ -488,7 +527,6 @@ class ResourcePanel(QFrame):
         self.more_options_btn.setObjectName("quiet")
         self.more_options_btn.setCheckable(True)
         self.more_options_btn.setChecked(False)
-        self.more_options_btn.setIcon(icon("chevron-right", color=TOKENS.muted, size=15))
         self.more_options_btn.setIconSize(QSize(15, 15))
         self.more_options_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.more_options_btn.setAccessibleName("Show workspace options")
@@ -518,7 +556,6 @@ class ResourcePanel(QFrame):
 
         self.scratch_browse_btn = QPushButton("Browse...", self._more_options_box)
         self.scratch_browse_btn.setObjectName("secondary")
-        self.scratch_browse_btn.setIcon(icon("folder-open", color=TOKENS.muted, size=16))
         self.scratch_browse_btn.setIconSize(QSize(16, 16))
         self.scratch_browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.scratch_browse_btn.setAccessibleName("Browse worker scratch folder")
@@ -613,7 +650,7 @@ class ResourcePanel(QFrame):
         self.remote_edit = QLineEdit(self._more_options_box)
         self.remote_edit.setPlaceholderText("Local execution (no remote profile)")
         self.remote_edit.setAccessibleName("Remote HEC-RAS worker profile")
-        self.remote_edit.setClearButtonEnabled(True)
+        self._clear_remote_action = add_clear_action(self.remote_edit, "Clear remote profile")
         remote_row.addWidget(self.remote_edit, 1)
         self.remote_btn = QPushButton("Remote profile…", self._more_options_box)
         self.remote_btn.setObjectName("secondary")
@@ -666,6 +703,7 @@ class ResourcePanel(QFrame):
 
         # Mini scrollable list of selected plans
         self._plan_list_scroll = QScrollArea(right_card)
+        self._plan_list_scroll.setAccessibleName("Selected plans")
         self._plan_list_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._plan_list_scroll.setWidgetResizable(True)
         self._plan_list_scroll.setHorizontalScrollBarPolicy(
@@ -726,7 +764,6 @@ class ResourcePanel(QFrame):
 
         self.advanced_btn = QPushButton("Advanced settings", right_card)
         self.advanced_btn.setObjectName("secondary")
-        self.advanced_btn.setIcon(icon("settings", color=TOKENS.muted, size=16))
         self.advanced_btn.setIconSize(QSize(16, 16))
         self.advanced_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.advanced_btn.setAccessibleName("Open QA thresholds and advanced run settings")
@@ -760,6 +797,7 @@ class ResourcePanel(QFrame):
         self._refresh_thresholds_label()
         self._refresh_disk_labels()
         self._refresh_resource_bars()
+        self.refresh_theme()
 
     @staticmethod
     def _make_divider(parent: QWidget) -> QFrame:
@@ -771,6 +809,20 @@ class ResourcePanel(QFrame):
     # ------------------------------------------------------------------
     # Public accessors & state mutators
     # ------------------------------------------------------------------
+    def refresh_theme(self) -> None:
+        """Restyle the current setup, leaving all controls and selections in place."""
+        t = tokens()
+        self.setPalette(build_palette(t))
+        self.setStyleSheet(_local_qss())
+        folder_icon = icon("folder-open", color=t.muted, size=16)
+        self.dest_browse_btn.setIcon(folder_icon)
+        self.scratch_browse_btn.setIcon(folder_icon)
+        self.dest_new_btn.setIcon(icon("refresh", color=t.muted, size=16))
+        self.advanced_btn.setIcon(icon("settings", color=t.muted, size=16))
+        self._clear_remote_action.setIcon(icon("close", color=t.muted, size=15))
+        self._refresh_more_options_icon()
+        self._refresh_budget_icon()
+
     @property
     def max_workers(self) -> int:
         return self.workers_spin.value()
@@ -914,24 +966,17 @@ class ResourcePanel(QFrame):
         self._budget_level = norm
         self._budget_message = message
 
-        palette = {
-            "green": (TOKENS.success_fg, TOKENS.success_bg, TOKENS.success_border, "OK"),
-            "amber": (TOKENS.notice_fg, TOKENS.notice_bg, TOKENS.notice_border, "Tight"),
-            "red": (TOKENS.danger_fg, TOKENS.danger_bg, TOKENS.danger_border, "Oversubscribed"),
-        }
-        fg, bg, border, label = palette[norm]
+        label = {"green": "OK", "amber": "Tight", "red": "Oversubscribed"}[norm]
         self.budget_badge.setText(f"Budget: {label}")
         self.budget_badge.setToolTip(message)
-        self.budget_badge.setStyleSheet(_pill_qss(fg=fg, bg=bg, border=border))
+        self.budget_badge.setProperty("tone", norm)
+        _repolish(self.budget_badge)
 
         if norm in {"amber", "red"} and message.strip():
-            icon_color = TOKENS.danger_fg if norm == "red" else TOKENS.notice_fg
             inline_text = _format_inline_budget_advisory(message)
             self._budget_notice.setProperty("tone", norm)
             self._budget_notice_label.setProperty("tone", norm)
-            self._budget_notice_icon.setPixmap(
-                icon("warning", color=icon_color, size=15).pixmap(QSize(15, 15))
-            )
+            self._refresh_budget_icon()
             self._budget_notice_label.setTextFormat(Qt.TextFormat.PlainText)
             self._budget_notice_label.setText(inline_text)
             self._budget_notice.setToolTip(message)
@@ -1050,9 +1095,8 @@ class ResourcePanel(QFrame):
             "The project file and model definitions will not be edited."
             if in_place else "Your original project stays untouched."
         )
-        self.dest_safe_note.setStyleSheet(
-            f"color: {TOKENS.notice_fg}; font-weight: 600;" if in_place else ""
-        )
+        self.dest_safe_note.setProperty("inPlace", in_place)
+        _repolish(self.dest_safe_note)
         self._on_paths_changed()
 
     def _browse_remote(self) -> None:
@@ -1099,9 +1143,22 @@ class ResourcePanel(QFrame):
 
     def _on_more_options_toggled(self, expanded: bool) -> None:
         self._more_options_box.setVisible(expanded)
+        self._refresh_more_options_icon()
+
+    def _refresh_more_options_icon(self) -> None:
+        t = tokens()
+        expanded = self.more_options_btn.isChecked()
         chevron = "chevron-down" if expanded else "chevron-right"
-        color = TOKENS.accent if expanded else TOKENS.muted
+        color = t.accent if expanded else t.muted
         self.more_options_btn.setIcon(icon(chevron, color=color, size=15))
+
+    def _refresh_budget_icon(self) -> None:
+        t = tokens()
+        if self._budget_level in {"amber", "red"}:
+            color = t.danger_fg if self._budget_level == "red" else t.notice_fg
+            self._budget_notice_icon.setPixmap(
+                icon("warning", color=color, size=15).pixmap(QSize(15, 15))
+            )
 
     def _browse_dest(self) -> None:
         start = self.dest_edit.text().strip() or (
@@ -1124,10 +1181,8 @@ class ResourcePanel(QFrame):
     def _refresh_resource_bars(self) -> None:
         if self._hardware_info is None:
             self.budget_bar.setValue(0)
-            self.budget_bar.setStyleSheet(_bar_qss(TOKENS.accent))
             self._cpu_usage_label.setText("--")
             self._ram_bar.setValue(0)
-            self._ram_bar.setStyleSheet(_bar_qss(TOKENS.accent))
             self._ram_usage_label.setText("--")
             return
 
@@ -1136,34 +1191,39 @@ class ResourcePanel(QFrame):
         cpu_ratio = total_cores / phys_cores
         cpu_pct = min(100, int(round(cpu_ratio * 100)))
         if total_cores > self._hardware_info.logical_cores:
-            cpu_color = TOKENS.danger_fg
+            cpu_tone = "red"
         elif total_cores > phys_cores:
-            cpu_color = "#B7791F"
+            cpu_tone = "amber"
         else:
-            cpu_color = TOKENS.accent
+            cpu_tone = "green"
 
-        self.budget_bar.setValue(cpu_pct)
-        self.budget_bar.setStyleSheet(_bar_qss(cpu_color))
+        self._set_meter(self.budget_bar, cpu_pct, cpu_tone)
         self._cpu_usage_label.setText(f"{total_cores} / {phys_cores} physical")
 
         est_ram = self.max_workers * self.ram_per_worker_gb
         avail_ram = max(0.0, float(self._hardware_info.available_ram_gb))
         if avail_ram <= 0.0:
             ram_pct = 100
-            ram_color = TOKENS.danger_fg
+            ram_tone = "red"
         else:
             ram_ratio = est_ram / avail_ram
             ram_pct = min(100, int(round(ram_ratio * 100)))
             if ram_ratio > 0.95:
-                ram_color = TOKENS.danger_fg
+                ram_tone = "red"
             elif ram_ratio > 0.80:
-                ram_color = "#B7791F"
+                ram_tone = "amber"
             else:
-                ram_color = TOKENS.accent
+                ram_tone = "green"
 
-        self._ram_bar.setValue(ram_pct)
-        self._ram_bar.setStyleSheet(_bar_qss(ram_color))
+        self._set_meter(self._ram_bar, ram_pct, ram_tone)
         self._ram_usage_label.setText(f"{est_ram:.1f} / {avail_ram:.1f} GB")
+
+    @staticmethod
+    def _set_meter(bar: QProgressBar, percent: int, tone: str) -> None:
+        if bar.property("tone") != tone:
+            bar.setProperty("tone", tone)
+            _repolish(bar)
+        bar.setValue(percent)
 
     def _refresh_disk_labels(self) -> None:
         dest_free = disk_free_gb(self.dest_folder())

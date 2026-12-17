@@ -1,4 +1,4 @@
-"""Native-light Fluent/Linear design system for RAS Parallel Runner.
+"""Light and dark design system for RAS Parallel Runner.
 
 Provides a cohesive color palette, Segoe UI 14px typographic scale, Fusion-based
 QProxyStyle (for crisp checkboxes and guaranteed visible native combo/spinbox
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
@@ -18,28 +19,35 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontDatabase,
+    QIcon,
     QPainter,
     QPainterPath,
     QPalette,
     QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
     QLabel,
     QProxyStyle,
+    QPushButton,
     QStyle,
     QStyleFactory,
     QStyleOption,
     QStyleOptionComboBox,
     QStyleOptionSpinBox,
+    QTabBar,
+    QToolButton,
     QWidget,
 )
 
 
 @dataclass(frozen=True)
 class DesignTokens:
-    """Immutable color and typography tokens for the native-light UI."""
+    """Immutable color and typography tokens for one appearance."""
+
+    dark: bool = False
 
     # Surfaces & canvas
     canvas: str = "#F4F7FA"
@@ -47,19 +55,24 @@ class DesignTokens:
     soft_surface: str = "#EEF3F7"
     surface_hover: str = "#F5F8FB"
     surface_subtle: str = "#F8FAFC"
+    quiet_hover: str = "#E8F0F5"
+    quiet_pressed: str = "#E2EBF1"
+    track: str = "#DFE9EF"
+    inactive_selection: str = "#E6F1F4"
 
     # Borders & dividers
     border: str = "#DCE5EB"
     border_strong: str = "#BDCDD8"
     divider: str = "#E6EDF2"
+    control_border: str = "#718493"
 
     # Text hierarchy
     ink: str = "#142D43"
     ink_secondary: str = "#2A455B"
-    muted: str = "#526B7B"
-    subtle: str = "#7A91A0"
-    disabled_fg: str = "#8BA0AE"
-    disabled_bg: str = "#EDF2F6"
+    muted: str = "#455F71"
+    subtle: str = "#506677"
+    disabled_fg: str = "#506574"
+    disabled_bg: str = "#E1EAF0"
 
     # Primary brand accent (teal)
     accent: str = "#00766F"
@@ -68,7 +81,7 @@ class DesignTokens:
     accent_ink: str = "#005A54"
     accent_soft: str = "#E5F5F2"
     accent_soft_border: str = "#A8DBD3"
-    accent_selection: str = "#CBEBE6"
+    accent_selection: str = "#CEF0EB"
     on_accent: str = "#FFFFFF"
 
     # Semantic caution / status
@@ -76,13 +89,13 @@ class DesignTokens:
     notice_border: str = "#EED39B"
     notice_fg: str = "#7C4D00"
 
-    danger_fg: str = "#B42318"
+    danger_fg: str = "#AA241A"
     danger_bg: str = "#FEF3F2"
-    danger_pressed: str = "#FDE2DF"
-    danger_border: str = "#F0B4AE"
-    danger_border_hover: str = "#DD766E"
+    danger_pressed: str = "#FDE5E2"
+    danger_border: str = "#BA6660"
+    danger_border_hover: str = "#B44D45"
 
-    success_fg: str = "#0A6B49"
+    success_fg: str = "#096444"
     success_bg: str = "#E7F6F0"
     success_border: str = "#A9DEC9"
 
@@ -92,7 +105,56 @@ class DesignTokens:
     base_font_px: int = 14
 
 
-TOKENS = DesignTokens()
+LIGHT_TOKENS = DesignTokens()
+DARK_TOKENS = DesignTokens(
+    dark=True,
+    canvas="#101820",
+    surface="#192530",
+    soft_surface="#243644",
+    surface_hover="#283B49",
+    surface_subtle="#1D2B37",
+    quiet_hover="#293D4D",
+    quiet_pressed="#324855",
+    track="#354C5B",
+    inactive_selection="#233E46",
+    border="#3C5161",
+    border_strong="#93ADBE",
+    divider="#344755",
+    control_border="#7E9BAD",
+    ink="#F0F6FA",
+    ink_secondary="#D2E0E9",
+    muted="#BCD0DD",
+    subtle="#B4C8D6",
+    disabled_fg="#ACC0CF",
+    disabled_bg="#303F4B",
+    accent="#5DE1CE",
+    accent_hover="#83EFE0",
+    accent_pressed="#3BC5B4",
+    accent_ink="#96F4E7",
+    accent_soft="#164341",
+    accent_soft_border="#458D86",
+    accent_selection="#1C504E",
+    on_accent="#082C2B",
+    notice_bg="#3E301A",
+    notice_border="#9B7939",
+    notice_fg="#FFCF79",
+    danger_fg="#FFA9A1",
+    danger_bg="#45262D",
+    danger_pressed="#582E36",
+    danger_border="#C47877",
+    danger_border_hover="#F5958C",
+    success_fg="#82E8B5",
+    success_bg="#163B32",
+    success_border="#4A9A7C",
+)
+
+# Qt has one application palette. Look up the corresponding immutable design
+# when painting or creating widgets, never capture the active colors at import.
+_active_tokens = LIGHT_TOKENS
+
+
+def tokens() -> DesignTokens:
+    return _active_tokens
 
 
 _OFFSCREEN_FONTS_LOADED = False
@@ -118,14 +180,14 @@ def _ensure_offscreen_fonts() -> None:
 
 def make_font(
     *,
-    pixel_size: int = TOKENS.base_font_px,
+    pixel_size: int = LIGHT_TOKENS.base_font_px,
     weight: QFont.Weight = QFont.Weight.Normal,
     uppercase: bool = False,
     letter_spacing: float | None = None,
     monospace: bool = False,
 ) -> QFont:
     """Create a pixel-sized QFont that stays well-proportioned on Windows and offscreen."""
-    family = TOKENS.mono_family if monospace else TOKENS.font_family
+    family = tokens().mono_family if monospace else tokens().font_family
     font = QFont(family)
     if monospace:
         font.setStyleHint(QFont.StyleHint.Monospace)
@@ -141,8 +203,10 @@ def make_font(
     return font
 
 
-def build_palette(tokens: DesignTokens = TOKENS) -> QPalette:
-    """Construct a complete explicit light QPalette resilient to Windows dark mode."""
+def build_palette(tokens: DesignTokens | None = None) -> QPalette:
+    """Match inherited Qt controls, popups and dialogs to the custom painters."""
+    if tokens is None:
+        tokens = _active_tokens
     pal = QPalette()
 
     def _set(
@@ -163,9 +227,9 @@ def build_palette(tokens: DesignTokens = TOKENS) -> QPalette:
     _set(QPalette.ColorRole.WindowText, tokens.ink, disabled=tokens.disabled_fg)
     _set(QPalette.ColorRole.Base, tokens.surface, disabled=tokens.disabled_bg)
     _set(QPalette.ColorRole.AlternateBase, tokens.surface_subtle, disabled=tokens.disabled_bg)
-    _set(QPalette.ColorRole.ToolTipBase, tokens.ink)
-    _set(QPalette.ColorRole.ToolTipText, tokens.on_accent)
-    _set(QPalette.ColorRole.PlaceholderText, tokens.subtle, disabled="#A2B4C0")
+    _set(QPalette.ColorRole.ToolTipBase, tokens.soft_surface if tokens.dark else tokens.ink)
+    _set(QPalette.ColorRole.ToolTipText, tokens.ink if tokens.dark else tokens.surface)
+    _set(QPalette.ColorRole.PlaceholderText, tokens.subtle, disabled=tokens.disabled_fg)
     _set(QPalette.ColorRole.Text, tokens.ink, disabled=tokens.disabled_fg)
     _set(QPalette.ColorRole.Button, tokens.surface, disabled=tokens.disabled_bg)
     _set(QPalette.ColorRole.ButtonText, tokens.ink, disabled=tokens.disabled_fg)
@@ -174,27 +238,27 @@ def build_palette(tokens: DesignTokens = TOKENS) -> QPalette:
     _set(QPalette.ColorRole.Light, tokens.surface)
     _set(QPalette.ColorRole.Midlight, tokens.soft_surface)
     _set(QPalette.ColorRole.Mid, tokens.border)
-    _set(QPalette.ColorRole.Dark, "#96AAB8")
-    _set(QPalette.ColorRole.Shadow, "#667D8D")
+    _set(QPalette.ColorRole.Dark, tokens.control_border)
+    _set(QPalette.ColorRole.Shadow, tokens.muted)
 
     _set(
         QPalette.ColorRole.Highlight,
-        tokens.accent_soft,
-        inactive="#ECF3F7",
-        disabled=tokens.disabled_bg,
+        tokens.accent,
+        inactive=tokens.muted,
+        disabled=tokens.disabled_fg,
     )
     _set(
         QPalette.ColorRole.HighlightedText,
-        tokens.ink,
-        inactive=tokens.ink,
-        disabled=tokens.disabled_fg,
+        tokens.on_accent,
+        inactive=tokens.surface,
+        disabled=tokens.disabled_bg,
     )
     _set(QPalette.ColorRole.Link, tokens.accent, disabled=tokens.disabled_fg)
     _set(QPalette.ColorRole.LinkVisited, tokens.accent_ink, disabled=tokens.disabled_fg)
 
     accent_role = getattr(QPalette.ColorRole, "Accent", None)
     if accent_role is not None:
-        _set(accent_role, tokens.accent, disabled="#9FC2BE")
+        _set(accent_role, tokens.accent, disabled=tokens.disabled_fg)
 
     return pal
 
@@ -222,6 +286,40 @@ class _DesignProxyStyle(QProxyStyle):
         if hint == QStyle.StyleHint.SH_ItemView_ShowDecorationSelected:
             return 1
         return super().styleHint(hint, option, widget, returnData)
+
+    def standardIcon(self, standard_icon, option=None, widget=None):  # type: ignore[override]
+        # Fusion supplies black file-picker arrows even with a dark palette,
+        # and a white-on-yellow warning symbol in light mode.
+        from ras_parallel_runner.ui.icons import icon
+
+        sp = QStyle.StandardPixmap
+        if standard_icon == sp.SP_MessageBoxWarning:
+            return icon("warning", color=tokens().notice_fg, size=40)
+        if standard_icon == sp.SP_MessageBoxInformation:
+            return icon("info", color=tokens().accent, size=40)
+        arrows = {
+            sp.SP_ArrowLeft: "arrow-left",
+            sp.SP_ArrowRight: "arrow-right",
+            sp.SP_ArrowUp: "arrow-up",
+            sp.SP_FileDialogToParent: "arrow-up",
+        }
+        if standard_icon in arrows:
+            return icon(arrows[standard_icon], color=tokens().ink_secondary, size=16)
+        if standard_icon == sp.SP_LineEditClearButton:
+            return icon("close", size=16)
+        return super().standardIcon(standard_icon, option, widget)
+
+    def generatedIconPixmap(self, mode, pixmap, option):  # type: ignore[override]
+        # QLabel pixmaps (e.g. recent projects while loading) don't have the
+        # explicit Disabled variant provided by our QIcons.
+        if mode == QIcon.Mode.Disabled and pixmap.hasAlphaChannel():
+            tinted = QPixmap(pixmap)
+            painter = QPainter(tinted)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+            painter.fillRect(tinted.rect(), QColor(tokens().disabled_fg))
+            painter.end()
+            return tinted
+        return super().generatedIconPixmap(mode, pixmap, option)
 
     def sizeFromContents(self, contents_type, option, size: QSize, widget=None) -> QSize:  # type: ignore[override]
         result = super().sizeFromContents(contents_type, option, size, widget)
@@ -257,7 +355,7 @@ class _DesignProxyStyle(QProxyStyle):
         painter: QPainter,
         widget: QWidget | None,
     ) -> None:
-        t = TOKENS
+        t = tokens()
         state = option.state
         enabled = bool(state & QStyle.StateFlag.State_Enabled)
         hovered = bool(state & QStyle.StateFlag.State_MouseOver)
@@ -265,16 +363,16 @@ class _DesignProxyStyle(QProxyStyle):
 
         bg = QColor(t.surface if enabled else t.disabled_bg)
         if not enabled:
-            border = QColor(t.border)
+            border = QColor(t.control_border)
             border_w = 1.0
         elif focused:
             border = QColor(t.accent)
             border_w = 1.5
         elif hovered:
-            border = QColor(t.border_strong)
+            border = QColor(t.muted)
             border_w = 1.0
         else:
-            border = QColor(t.border)
+            border = QColor(t.control_border)
             border_w = 1.0
 
         rect = QRectF(option.rect).adjusted(0.5, 0.5, -0.5, -0.5)
@@ -305,7 +403,7 @@ class _DesignProxyStyle(QProxyStyle):
         painter: QPainter,
         widget: QWidget | None,
     ) -> None:
-        t = TOKENS
+        t = tokens()
         state = option.state
         enabled = bool(state & QStyle.StateFlag.State_Enabled)
         hovered = bool(state & QStyle.StateFlag.State_MouseOver)
@@ -313,16 +411,16 @@ class _DesignProxyStyle(QProxyStyle):
 
         bg = QColor(t.surface if enabled else t.disabled_bg)
         if not enabled:
-            border = QColor(t.border)
+            border = QColor(t.control_border)
             border_w = 1.0
         elif focused:
             border = QColor(t.accent)
             border_w = 1.5
         elif hovered:
-            border = QColor(t.border_strong)
+            border = QColor(t.muted)
             border_w = 1.0
         else:
-            border = QColor(t.border)
+            border = QColor(t.control_border)
             border_w = 1.0
 
         up_rect = self.subControlRect(
@@ -350,21 +448,35 @@ class _DesignProxyStyle(QProxyStyle):
 
         painter.fillRect(rect, bg)
 
-        for sub_ctrl, sub_rect in (
-            (QStyle.SubControl.SC_SpinBoxUp, up_rect),
-            (QStyle.SubControl.SC_SpinBoxDown, down_rect),
+        for sub_ctrl, sub_rect, step, arrow in (
+            (
+                QStyle.SubControl.SC_SpinBoxUp, up_rect,
+                QAbstractSpinBox.StepEnabledFlag.StepUpEnabled,
+                QStyle.PrimitiveElement.PE_IndicatorSpinUp,
+            ),
+            (
+                QStyle.SubControl.SC_SpinBoxDown, down_rect,
+                QAbstractSpinBox.StepEnabledFlag.StepDownEnabled,
+                QStyle.PrimitiveElement.PE_IndicatorSpinDown,
+            ),
         ):
             sub_active = bool(option.activeSubControls & sub_ctrl)
             sunken = bool(state & QStyle.StateFlag.State_Sunken) and sub_active
-            if not enabled:
+            arrow_opt = QStyleOption(option)
+            arrow_opt.rect = sub_rect
+            if not sub_active:
+                arrow_opt.state &= ~QStyle.StateFlag.State_MouseOver
+            if not enabled or not option.stepEnabled & step:
+                arrow_opt.state &= ~QStyle.StateFlag.State_Enabled
                 fill = QColor(t.disabled_bg)
             elif sunken:
-                fill = QColor(t.accent_soft)
+                fill = QColor(t.accent_selection)
             elif hovered and sub_active:
                 fill = QColor(t.soft_surface)
             else:
                 fill = QColor(t.surface_subtle)
             painter.fillRect(QRectF(sub_rect), fill)
+            self._draw_arrow_indicator(arrow, arrow_opt, painter)
 
         div_pen = QPen(QColor(t.divider), 1.0)
         painter.setPen(div_pen)
@@ -377,18 +489,6 @@ class _DesignProxyStyle(QProxyStyle):
         painter.setPen(QPen(border, border_w))
         painter.drawRoundedRect(rect, 7.0, 7.0)
         painter.restore()
-
-        up_opt = QStyleOption(option)
-        up_opt.rect = up_rect
-        if not (option.stepEnabled & QAbstractSpinBox.StepEnabledFlag.StepUpEnabled):
-            up_opt.state &= ~QStyle.StateFlag.State_Enabled
-        self._draw_arrow_indicator(QStyle.PrimitiveElement.PE_IndicatorSpinUp, up_opt, painter)
-
-        down_opt = QStyleOption(option)
-        down_opt.rect = down_rect
-        if not (option.stepEnabled & QAbstractSpinBox.StepEnabledFlag.StepDownEnabled):
-            down_opt.state &= ~QStyle.StateFlag.State_Enabled
-        self._draw_arrow_indicator(QStyle.PrimitiveElement.PE_IndicatorSpinDown, down_opt, painter)
 
     def drawPrimitive(  # type: ignore[override]
         self,
@@ -406,26 +506,30 @@ class _DesignProxyStyle(QProxyStyle):
         if element == QStyle.PrimitiveElement.PE_IndicatorRadioButton:
             self._draw_radio_indicator(option, painter)
             return
-        if element in (
+        branch = element == QStyle.PrimitiveElement.PE_IndicatorBranch
+        if (branch and option.state & QStyle.StateFlag.State_Children) or element in (
             QStyle.PrimitiveElement.PE_IndicatorArrowDown,
             QStyle.PrimitiveElement.PE_IndicatorArrowUp,
+            QStyle.PrimitiveElement.PE_IndicatorArrowLeft,
+            QStyle.PrimitiveElement.PE_IndicatorArrowRight,
             QStyle.PrimitiveElement.PE_IndicatorSpinUp,
             QStyle.PrimitiveElement.PE_IndicatorSpinDown,
         ):
             self._draw_arrow_indicator(element, option, painter)
             return
         if element == QStyle.PrimitiveElement.PE_FrameFocusRect:
-            self._draw_focus_rect(option, painter)
+            self._draw_focus_rect(option, painter, widget)
             return
         super().drawPrimitive(element, option, painter, widget)
 
     @staticmethod
     def _draw_radio_indicator(option: QStyleOption, painter: QPainter) -> None:
-        t = TOKENS
+        t = tokens()
         state = option.state
         enabled = bool(state & QStyle.StateFlag.State_Enabled)
         checked = bool(state & QStyle.StateFlag.State_On)
         hovered = bool(state & QStyle.StateFlag.State_MouseOver)
+        pressed = bool(state & QStyle.StateFlag.State_Sunken)
         focused = bool(state & QStyle.StateFlag.State_HasFocus)
 
         raw = option.rect
@@ -437,7 +541,8 @@ class _DesignProxyStyle(QProxyStyle):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if checked:
-            fill = QColor("#B4CECB" if not enabled else (t.accent_hover if hovered else t.accent))
+            accent = t.accent_pressed if pressed else t.accent_hover if hovered else t.accent
+            fill = QColor(accent if enabled else t.disabled_fg)
             painter.setBrush(QBrush(fill))
             painter.setPen(QPen(fill, 1.2))
             painter.drawEllipse(QPointF(cx, cy), radius, radius)
@@ -445,10 +550,8 @@ class _DesignProxyStyle(QProxyStyle):
             painter.setBrush(QBrush(QColor(t.on_accent)))
             painter.drawEllipse(QPointF(cx, cy), radius * 0.42, radius * 0.42)
         else:
-            fill = QColor(t.disabled_bg if not enabled else t.surface)
-            border = QColor(
-                "#D2DFE7" if not enabled else (t.accent if (hovered or focused) else "#B3C5D2")
-            )
+            fill = QColor(t.disabled_bg if not enabled else t.accent_soft if pressed else t.surface)
+            border = QColor(t.accent if enabled and (hovered or focused) else t.control_border)
             painter.setBrush(QBrush(fill))
             painter.setPen(QPen(border, 1.3))
             painter.drawEllipse(QPointF(cx, cy), radius, radius)
@@ -456,12 +559,13 @@ class _DesignProxyStyle(QProxyStyle):
 
     @staticmethod
     def _draw_checkbox_indicator(option: QStyleOption, painter: QPainter) -> None:
-        t = TOKENS
+        t = tokens()
         state = option.state
         enabled = bool(state & QStyle.StateFlag.State_Enabled)
         checked = bool(state & QStyle.StateFlag.State_On)
         indeterminate = bool(state & QStyle.StateFlag.State_NoChange)
         hovered = bool(state & QStyle.StateFlag.State_MouseOver)
+        pressed = bool(state & QStyle.StateFlag.State_Sunken)
         focused = bool(state & QStyle.StateFlag.State_HasFocus)
 
         raw = option.rect
@@ -476,8 +580,9 @@ class _DesignProxyStyle(QProxyStyle):
 
         if checked or indeterminate:
             if not enabled:
-                fill = QColor("#B4CECB")
-                border = QColor("#B4CECB")
+                fill = border = QColor(t.disabled_fg)
+            elif pressed:
+                fill = border = QColor(t.accent_pressed)
             elif hovered:
                 fill = QColor(t.accent_hover)
                 border = QColor(t.accent_hover)
@@ -509,10 +614,10 @@ class _DesignProxyStyle(QProxyStyle):
         else:
             if not enabled:
                 fill = QColor(t.disabled_bg)
-                border = QColor("#D2DFE7")
+                border = QColor(t.control_border)
             else:
-                fill = QColor(t.surface)
-                border = QColor(t.accent if (hovered or focused) else "#B3C5D2")
+                fill = QColor(t.accent_soft if pressed else t.surface)
+                border = QColor(t.accent if (hovered or focused) else t.control_border)
             painter.setBrush(QBrush(fill))
             painter.setPen(QPen(border, 1.3))
             painter.drawRoundedRect(box, 4.0, 4.0)
@@ -525,10 +630,15 @@ class _DesignProxyStyle(QProxyStyle):
         option: QStyleOption,
         painter: QPainter,
     ) -> None:
-        t = TOKENS
+        t = tokens()
         enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        color = QColor(t.disabled_fg if not enabled else (t.ink if hovered else t.muted))
+        branch = element == QStyle.PrimitiveElement.PE_IndicatorBranch
+        if branch and option.state & QStyle.StateFlag.State_Selected:
+            # A selected tree row also highlights the disclosure gutter.
+            color = option.palette.color(QPalette.ColorRole.HighlightedText)
+        else:
+            color = QColor(t.disabled_fg if not enabled else (t.accent_ink if hovered else t.ink))
 
         rect = QRectF(option.rect)
         cx = rect.center().x()
@@ -555,8 +665,21 @@ class _DesignProxyStyle(QProxyStyle):
             path.lineTo(cx + half_w, cy - half_h)
 
         painter.save()
+        if branch and not option.state & QStyle.StateFlag.State_Open:
+            left = option.direction == Qt.LayoutDirection.RightToLeft
+        elif element in (
+            QStyle.PrimitiveElement.PE_IndicatorArrowLeft,
+            QStyle.PrimitiveElement.PE_IndicatorArrowRight,
+        ):
+            left = element == QStyle.PrimitiveElement.PE_IndicatorArrowLeft
+        else:
+            left = None
+        if left is not None:
+            painter.translate(rect.center())
+            painter.rotate(90 if left else -90)
+            painter.translate(-rect.center())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(color, 1.65)
+        pen = QPen(color, 1.9)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
@@ -565,22 +688,37 @@ class _DesignProxyStyle(QProxyStyle):
         painter.restore()
 
     @staticmethod
-    def _draw_focus_rect(option: QStyleOption, painter: QPainter) -> None:
+    def _draw_focus_rect(
+        option: QStyleOption, painter: QPainter, widget: QWidget | None
+    ) -> None:
+        # Fusion passes a tight text rectangle. Buttons already have QSS focus
+        # borders; framing their text again can strike through short labels.
+        color = tokens().accent
         rect = QRectF(option.rect).adjusted(1.0, 1.0, -1.0, -1.0)
+        if isinstance(widget, QPushButton) and widget.objectName() == "primary":
+            # An inset ring remains visible even on a same-color outer surface.
+            rect = QRectF(widget.rect()).adjusted(4, 4, -4, -4)
+            color = tokens().on_accent
+        elif isinstance(widget, (QPushButton, QToolButton)):
+            return
+        elif isinstance(widget, QTabBar):
+            rect = QRectF(widget.tabRect(widget.currentIndex())).adjusted(2, 2, -2, -4)
+        elif option.state & QStyle.StateFlag.State_Selected:
+            color = tokens().on_accent
         if rect.width() < 4.0 or rect.height() < 4.0:
             return
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor(TOKENS.accent), 1.5)
+        pen = QPen(QColor(color), 1.5)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(rect, 5.0, 5.0)
         painter.restore()
 
 
-def build_stylesheet(tokens: DesignTokens = TOKENS) -> str:
+def build_stylesheet(tokens: DesignTokens | None = None) -> str:
     """Build the objectName- and component-scoped stylesheet for the app window."""
-    t = tokens
+    t = tokens or _active_tokens
     return f"""
 /* ---------- Root Canvas & Structural Chrome ---------- */
 QMainWindow, QDialog {{
@@ -706,7 +844,7 @@ QLabel#noticeText {{
 QPushButton, QToolButton {{
     background-color: {t.surface};
     color: {t.ink};
-    border: 1px solid {t.border};
+    border: 1px solid {t.control_border};
     border-radius: 8px;
     padding: 0px 14px;
     min-height: 34px;
@@ -716,22 +854,24 @@ QPushButton, QToolButton {{
 
 QPushButton:hover, QToolButton:hover {{
     background-color: {t.surface_hover};
-    border-color: {t.border_strong};
+    border-color: {t.muted};
 }}
 
 QPushButton:pressed, QToolButton:pressed {{
     background-color: {t.soft_surface};
-    border-color: {t.border_strong};
+    border-color: {t.muted};
 }}
 
 QPushButton:focus, QToolButton:focus {{
-    border: 1px solid {t.accent};
+    border: 2px solid {t.accent};
+    padding: 0px 13px;
+    min-height: 32px;
 }}
 
 QPushButton:disabled, QToolButton:disabled {{
     background-color: {t.disabled_bg};
     color: {t.disabled_fg};
-    border-color: {t.border};
+    border-color: {t.control_border};
 }}
 
 /* Primary: 40px total height, 8px radius */
@@ -756,23 +896,23 @@ QPushButton#primary:pressed, QToolButton#primary:pressed {{
     border-color: {t.accent_pressed};
 }}
 
-QPushButton#primary:focus, QToolButton#primary:focus {{
-    border: 2px solid {t.ink};
+QToolButton#primary:focus {{
+    border: 2px solid {t.on_accent};
     padding: 0px 17px;
     min-height: 36px;
 }}
 
 QPushButton#primary:disabled, QToolButton#primary:disabled {{
-    background-color: #9EC4C0;
-    color: {t.on_accent};
-    border-color: #9EC4C0;
+    background-color: {t.disabled_bg};
+    color: {t.disabled_fg};
+    border-color: {t.control_border};
 }}
 
 /* Secondary: 36px total height (34px inner + 2px border), 8px radius */
 QPushButton#secondary, QToolButton#secondary {{
     background-color: {t.surface};
     color: {t.ink};
-    border: 1px solid {t.border};
+    border: 1px solid {t.control_border};
     border-radius: 8px;
     padding: 0px 14px;
     min-height: 34px;
@@ -782,12 +922,12 @@ QPushButton#secondary, QToolButton#secondary {{
 
 QPushButton#secondary:hover, QToolButton#secondary:hover {{
     background-color: {t.surface_hover};
-    border-color: {t.border_strong};
+    border-color: {t.muted};
 }}
 
 QPushButton#secondary:pressed, QToolButton#secondary:pressed {{
     background-color: {t.soft_surface};
-    border-color: {t.border_strong};
+    border-color: {t.muted};
 }}
 
 QPushButton#secondary:focus, QToolButton#secondary:focus {{
@@ -799,7 +939,7 @@ QPushButton#secondary:focus, QToolButton#secondary:focus {{
 QPushButton#secondary:disabled, QToolButton#secondary:disabled {{
     background-color: {t.disabled_bg};
     color: {t.disabled_fg};
-    border-color: {t.border};
+    border-color: {t.control_border};
 }}
 
 /* Quiet: borderless hover */
@@ -815,13 +955,13 @@ QPushButton#quiet, QToolButton#quiet {{
 }}
 
 QPushButton#quiet:hover, QToolButton#quiet:hover {{
-    background-color: #E8F0F5;
+    background-color: {t.quiet_hover};
     color: {t.ink};
     border-color: transparent;
 }}
 
 QPushButton#quiet:pressed, QToolButton#quiet:pressed {{
-    background-color: #DCE6EE;
+    background-color: {t.quiet_pressed};
     color: {t.ink};
 }}
 
@@ -867,8 +1007,8 @@ QPushButton#danger:focus, QToolButton#danger:focus {{
 
 QPushButton#danger:disabled, QToolButton#danger:disabled {{
     background-color: {t.disabled_bg};
-    color: #C39490;
-    border-color: #E7D2D0;
+    color: {t.disabled_fg};
+    border-color: {t.control_border};
 }}
 
 /* Icon Button: 32x32 compact icon-only button */
@@ -888,12 +1028,12 @@ QToolButton#iconButton {{
 }}
 
 QPushButton#iconButton:hover, QToolButton#iconButton:hover {{
-    background-color: #E8F0F5;
+    background-color: {t.quiet_hover};
     color: {t.ink};
 }}
 
 QPushButton#iconButton:pressed, QToolButton#iconButton:pressed {{
-    background-color: #DCE6EE;
+    background-color: {t.quiet_pressed};
     color: {t.ink};
 }}
 
@@ -907,20 +1047,53 @@ QPushButton#iconButton:disabled, QToolButton#iconButton:disabled {{
     color: {t.disabled_fg};
 }}
 
+QPushButton:checked, QToolButton:checked,
+QPushButton#quiet:checked, QToolButton#quiet:checked {{
+    background-color: {t.accent_soft};
+    color: {t.accent_ink};
+    border-color: {t.accent};
+}}
+
+QPushButton:checked:focus, QToolButton:checked:focus,
+QPushButton#quiet:checked:focus, QToolButton#quiet:checked:focus {{
+    background-color: {t.accent_selection};
+    border-color: {t.ink};
+}}
+
+QPushButton:checked:disabled, QToolButton:checked:disabled,
+QPushButton#quiet:checked:disabled, QToolButton#quiet:checked:disabled {{
+    background-color: {t.disabled_bg};
+    color: {t.disabled_fg};
+    border-color: {t.disabled_fg};
+}}
+
+QPushButton#quiet:focus:pressed, QToolButton#quiet:focus:pressed,
+QPushButton#iconButton:focus:pressed, QToolButton#iconButton:focus:pressed {{
+    background-color: {t.quiet_pressed};
+}}
+
 QToolButton#iconButton::menu-indicator {{
     image: none;
     width: 0px;
+}}
+
+/* Qt's fallback file picker packs an icon into each square toolbar button. */
+QFileDialog QToolButton {{
+    padding: 0px;
+    min-width: 30px;
+    min-height: 30px;
 }}
 
 /* ---------- Text Inputs & Search ---------- */
 QLineEdit, QPlainTextEdit, QTextEdit {{
     background-color: {t.surface};
     color: {t.ink};
-    border: 1px solid {t.border};
+    placeholder-text-color: {t.subtle};
+    border: 1px solid {t.control_border};
     border-radius: 7px;
     padding: 5px 10px;
-    selection-background-color: {t.accent_selection};
-    selection-color: {t.ink};
+    selection-background-color: {t.accent};
+    selection-color: {t.on_accent};
     font-size: 14px;
 }}
 
@@ -929,20 +1102,26 @@ QLineEdit {{
 }}
 
 QLineEdit:hover, QPlainTextEdit:hover, QTextEdit:hover {{
-    border-color: {t.border_strong};
+    border-color: {t.muted};
 }}
 
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {{
     border: 1px solid {t.accent};
 }}
 
-QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled {{
-    background-color: {t.disabled_bg};
-    color: {t.disabled_fg};
-    border-color: {t.border};
+QLineEdit:read-only:enabled, QLineEdit#search:read-only:enabled,
+QPlainTextEdit:read-only:enabled, QTextEdit:read-only:enabled {{
+    background-color: {t.soft_surface};
 }}
 
-QSpinBox QLineEdit, QDoubleSpinBox QLineEdit, QComboBox QLineEdit {{
+QLineEdit:disabled, QLineEdit#search:disabled, QPlainTextEdit:disabled, QTextEdit:disabled {{
+    background-color: {t.disabled_bg};
+    color: {t.disabled_fg};
+    border-color: {t.control_border};
+}}
+
+QAbstractSpinBox QLineEdit, QComboBox QLineEdit,
+QAbstractSpinBox QLineEdit:read-only:enabled, QComboBox QLineEdit:read-only:enabled {{
     background: transparent;
     border: none;
     border-radius: 0px;
@@ -967,7 +1146,7 @@ QLineEdit QToolButton:hover {{
 QLineEdit#search {{
     background-color: {t.surface};
     color: {t.ink};
-    border: 1px solid {t.border};
+    border: 1px solid {t.control_border};
     border-radius: 8px;
     padding: 0px 10px;
     min-height: 34px;
@@ -975,7 +1154,7 @@ QLineEdit#search {{
 }}
 
 QLineEdit#search:hover {{
-    border-color: {t.border_strong};
+    border-color: {t.muted};
 }}
 
 QLineEdit#search:focus {{
@@ -988,7 +1167,7 @@ QLineEdit#search:focus {{
 QComboBox QAbstractItemView {{
     background-color: {t.surface};
     color: {t.ink};
-    border: 1px solid {t.border};
+    border: 1px solid {t.control_border};
     border-radius: 8px;
     padding: 4px;
     outline: 0;
@@ -998,7 +1177,8 @@ QComboBox QAbstractItemView {{
 
 QComboBox QAbstractItemView::item {{
     min-height: 30px;
-    padding: 4px 10px;
+    padding: 3px 9px;
+    border: 1px solid transparent;
     border-radius: 5px;
 }}
 
@@ -1009,6 +1189,12 @@ QComboBox QAbstractItemView::item:hover {{
 QComboBox QAbstractItemView::item:selected {{
     background-color: {t.accent_soft};
     color: {t.accent_ink};
+    border-color: {t.accent};
+}}
+
+QComboBox QAbstractItemView::item:disabled {{
+    color: {t.disabled_fg};
+    background: transparent;
 }}
 
 /* ---------- Checkboxes & Radio Buttons (Indicators Drawn by _DesignProxyStyle) ---------- */
@@ -1044,13 +1230,14 @@ QMenuBar::item:selected {{
 QMenu {{
     background-color: {t.surface};
     color: {t.ink};
-    border: 1px solid {t.border};
+    border: 1px solid {t.control_border};
     border-radius: 8px;
     padding: 5px;
 }}
 
 QMenu::item {{
-    padding: 6px 14px;
+    padding: 5px 13px;
+    border: 1px solid transparent;
     border-radius: 5px;
     background: transparent;
 }}
@@ -1058,6 +1245,7 @@ QMenu::item {{
 QMenu::item:selected {{
     background-color: {t.accent_soft};
     color: {t.accent_ink};
+    border-color: {t.accent};
 }}
 
 QMenu::item:disabled {{
@@ -1072,9 +1260,9 @@ QMenu::separator {{
 }}
 
 QToolTip {{
-    background-color: {t.ink};
-    color: {t.on_accent};
-    border: 1px solid {t.ink};
+    background-color: {t.soft_surface if t.dark else t.ink};
+    color: {t.ink if t.dark else t.surface};
+    border: 1px solid {t.control_border};
     border-radius: 6px;
     padding: 6px 10px;
     font-size: 12px;
@@ -1088,8 +1276,8 @@ QTableView, QTableWidget {{
     border: 1px solid {t.border};
     border-radius: 8px;
     gridline-color: {t.divider};
-    selection-background-color: {t.accent_soft};
-    selection-color: {t.ink};
+    selection-background-color: {t.accent};
+    selection-color: {t.on_accent};
     outline: 0;
 }}
 
@@ -1098,18 +1286,28 @@ QTableView::item, QTableWidget::item {{
     border: none;
 }}
 
-QTableView::item:hover, QTableWidget::item:hover {{
+QTableView::item:hover, QListView::item:hover, QTreeView::item:hover {{
     background-color: {t.surface_hover};
 }}
 
-QTableView::item:selected, QTableWidget::item:selected {{
-    background-color: {t.accent_soft};
-    color: {t.ink};
+QTableView::item:selected, QListView::item:selected, QTreeView::item:selected {{
+    background-color: {t.accent};
+    color: {t.on_accent};
 }}
 
-QTableView::item:selected:!active, QTableWidget::item:selected:!active {{
-    background-color: #EDF4F7;
-    color: {t.ink};
+QTableView::item:selected:!active, QListView::item:selected:!active,
+QTreeView::item:selected:!active {{
+    background-color: {t.muted};
+    color: {t.surface};
+}}
+
+QTableView::item:focus {{
+    border: 1px solid {t.accent};
+    padding: 5px 9px;
+}}
+
+QTableView::item:selected:focus {{
+    border-color: {t.on_accent};
 }}
 
 QHeaderView {{
@@ -1147,7 +1345,11 @@ QTableCornerButton::section {{
 /* ---------- Scroll Areas & Scroll Bars ---------- */
 QScrollArea {{
     background: transparent;
-    border: none;
+    border: 1px solid transparent;
+}}
+
+QScrollArea:focus {{
+    border-color: {t.accent};
 }}
 
 QScrollArea > QWidget > QWidget {{
@@ -1161,17 +1363,17 @@ QScrollBar:vertical {{
 }}
 
 QScrollBar::handle:vertical {{
-    background-color: #C7D4DE;
+    background-color: {t.control_border};
     border-radius: 4px;
     min-height: 28px;
 }}
 
 QScrollBar::handle:vertical:hover {{
-    background-color: #9FB4C4;
+    background-color: {t.muted};
 }}
 
 QScrollBar::handle:vertical:pressed {{
-    background-color: #7E97AA;
+    background-color: {t.ink_secondary};
 }}
 
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
@@ -1188,17 +1390,21 @@ QScrollBar:horizontal {{
 }}
 
 QScrollBar::handle:horizontal {{
-    background-color: #C7D4DE;
+    background-color: {t.control_border};
     border-radius: 4px;
     min-width: 28px;
 }}
 
 QScrollBar::handle:horizontal:hover {{
-    background-color: #9FB4C4;
+    background-color: {t.muted};
 }}
 
 QScrollBar::handle:horizontal:pressed {{
-    background-color: #7E97AA;
+    background-color: {t.ink_secondary};
+}}
+
+QScrollBar::handle:disabled {{
+    background-color: {t.disabled_fg};
 }}
 
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
@@ -1209,18 +1415,25 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
 }}
 
 /* ---------- Supporting Controls ---------- */
-QProgressBar {{
-    background-color: #E4ECF1;
-    border: none;
-    border-radius: 4px;
-    min-height: 8px;
-    max-height: 10px;
-    text-align: center;
-    color: {t.ink};
-    font-size: 11px;
+/* Fusion lightens the highlight behind inline progress labels. */
+QProgressBar[textVisible="true"] {{
+    selection-background-color: {t.accent_hover};
+    selection-color: {t.on_accent};
 }}
 
-QProgressBar::chunk {{
+QProgressBar[textVisible="true"]:disabled {{
+    selection-background-color: {t.muted};
+}}
+
+QProgressBar[textVisible="false"] {{
+    background-color: {t.track};
+    border: 1px solid {t.control_border};
+    border-radius: 5px;
+    min-height: 6px;
+    max-height: 8px;
+}}
+
+QProgressBar[textVisible="false"]::chunk {{
     background-color: {t.accent};
     border-radius: 4px;
 }}
@@ -1233,7 +1446,7 @@ QTabWidget::pane {{
 
 QTabBar::tab {{
     background: transparent;
-    color: {t.muted};
+    color: {t.ink_secondary};
     border: none;
     border-bottom: 2px solid transparent;
     padding: 8px 14px;
@@ -1248,6 +1461,11 @@ QTabBar::tab:selected {{
     color: {t.accent};
     border-bottom: 2px solid {t.accent};
     font-weight: 600;
+}}
+
+QTabBar::tab:disabled {{
+    color: {t.disabled_fg};
+    font-style: italic;
 }}
 
 QSplitter::handle {{
@@ -1270,44 +1488,46 @@ QStatusBar::item {{
 """.strip()
 
 
-_CACHED_STYLESHEET: str | None = None
+@lru_cache(maxsize=2)
+def _stylesheet(theme: DesignTokens) -> str:
+    return build_stylesheet(theme)
 
 
-def _stylesheet() -> str:
-    global _CACHED_STYLESHEET
-    if _CACHED_STYLESHEET is None:
-        _CACHED_STYLESHEET = build_stylesheet(TOKENS)
-    return _CACHED_STYLESHEET
+def apply_design(window: QWidget, *, dark: bool | None = None) -> None:
+    """Apply a theme to a window; new dialogs inherit the current appearance.
 
-
-def apply_design(window: QWidget) -> None:
-    """Apply the native-light RAS Parallel Runner design system to ``window``.
-
-    Intended to be called at ``MainWindow`` (or ``QDialog``) construction before
-    child widgets are created. Configures the Fusion-backed proxy style and
-    explicit light palette so the app stays consistent across Windows light,
-    Windows dark, and Qt offscreen modes without setting a global QSS string on
-    ``QApplication``.
+    Set ``dark`` at startup and on appearance changes. The application palette
+    also covers popup windows outside the stylesheet's widget tree.
     """
+    global _active_tokens
+    if dark is not None:
+        _active_tokens = DARK_TOKENS if dark else LIGHT_TOKENS
     _ensure_offscreen_fonts()
-    palette = build_palette(TOKENS)
-    font = make_font(pixel_size=TOKENS.base_font_px)
+    palette = build_palette()
+    font = make_font()
 
     app = QApplication.instance()
     if isinstance(app, QApplication):
+        # Qt 6.8+ can also request matching native window chrome on Windows.
+        if dark is not None and hasattr(app.styleHints(), "setColorScheme"):
+            app.styleHints().setColorScheme(Qt.ColorScheme.Dark if dark else Qt.ColorScheme.Light)
         if not isinstance(app.style(), _DesignProxyStyle):
             app.setStyle(_DesignProxyStyle())
-        app.setPalette(palette)
-        app.setFont(font)
+        if app.palette() != palette:
+            app.setPalette(palette)
+        if app.font() != font:
+            app.setFont(font)
 
     window.setPalette(palette)
     window.setFont(font)
-    window.setStyleSheet(_stylesheet())
+    window.setStyleSheet(_stylesheet(tokens()))
 
 
 __all__ = [
     "DesignTokens",
-    "TOKENS",
+    "LIGHT_TOKENS",
+    "DARK_TOKENS",
+    "tokens",
     "apply_design",
     "build_palette",
     "build_stylesheet",
