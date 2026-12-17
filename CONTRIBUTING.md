@@ -104,6 +104,10 @@ For opt-in local tests against a real HEC-RAS installation (`tests/integration/t
 
 ## Packaging (Windows Portable Build)
 
+For a candidate build on GitHub, choose **Actions → CI → Run workflow** and select the candidate branch.
+After all three Windows jobs pass, download the portable ZIP and its `.sha256` file from the run's
+**Artifacts** section. Manual builds retain both files for 30 days without publishing a release.
+
 `packaging/build_windows.ps1` resolves `uv` via `$env:UV_EXE`, `PATH`, or standard user install locations, runs lint, unit tests, and source `--self-test`, builds `dist\RasParallelRunner\RasParallelRunner.exe`, and verifies the packaged `--self-test`:
 
 ```powershell

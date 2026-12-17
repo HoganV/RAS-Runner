@@ -97,7 +97,26 @@ jobs:
       - name: Build Windows one-folder bundle and run packaged --self-test
         shell: pwsh
         run: |
-          .\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean
+          $createZip = $env:GITHUB_EVENT_NAME -eq "workflow_dispatch"
+          .\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean -CreateZip:$createZip
+
+      - name: Upload portable Windows ZIP
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/RAS-Parallel-Runner-v*-win64.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload ZIP checksum
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/RAS-Parallel-Runner-v*-win64.zip.sha256
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload frozen self-test report
         if: always()
