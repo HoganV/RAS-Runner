@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_SCHEMA_VERSION = 1
+
 
 def _preferences_path(path: Path | None) -> Path:
     if path is not None:
@@ -38,13 +40,18 @@ def _read_preferences(path: Path) -> dict:
     except (ValueError, RecursionError) as exc:
         logger.warning("Ignoring invalid desktop preferences at %s: %s", path, exc)
         return {}
+
+    # Schema 0 uses the same settings fields but predates the version marker.
+    version = data.get("schema_version", 0)
+    if type(version) is not int or version not in (0, _SCHEMA_VERSION):
+        raise ValueError(f"Unsupported desktop preferences schema version at {path}: {version!r}")
     return data
 
 
 def _load_preferences(path: Path | None) -> dict:
     try:
         return _read_preferences(_preferences_path(path))
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         logger.warning("Could not read desktop preferences: %s", exc)
         return {}
 
@@ -189,6 +196,7 @@ def save_preferences(panel: ResourcePanel, ras_exe: Path | None, path: Path | No
 
         scratch = panel.scratch_root()
         data = {
+            "schema_version": _SCHEMA_VERSION,
             "preferred_ras_exe": str(ras_exe.absolute()) if ras_exe is not None else None,
             "max_workers": panel.max_workers,
             "num_cores": panel.num_cores,

@@ -9,7 +9,7 @@
 
 Run independent HEC-RAS plans side by side on Windows. Choose a CPU and memory budget, follow each plan as it runs, and open the verified results in HEC-RAS.
 
-**[Download Windows x64 portable](https://github.com/HoganV/RAS-Runner/releases/latest)** · [User Guide](docs/user-guide.md) · [Changelog](CHANGELOG.md) · [Build from source](CONTRIBUTING.md)
+**[Download for Windows x64](https://github.com/HoganV/RAS-Runner/releases/latest)** · [User Guide](docs/user-guide.md) · [Changelog](CHANGELOG.md) · [Build from source](CONTRIBUTING.md)
 
 ![Monitor stage](docs/screenshots/monitor.png)
 
@@ -39,9 +39,11 @@ Run independent HEC-RAS plans side by side on Windows. Choose a CPU and memory b
 Requires Windows 10 or 11 (64-bit) and HEC-RAS installed separately.
 
 1. Open your chosen HEC-RAS version once interactively to accept its terms.
-2. Download and extract the entire portable ZIP to a short local folder outside OneDrive or SharePoint, then run `RasParallelRunner.exe`.
+2. Download `RasParallelRunner.exe` to any local folder and run it. The desktop app works offline and needs no administrator rights. The first launch of each build shows a preparing splash while it extracts the verified runtime to your local app data.
 3. Open, drop, or pick a recent `.prj` file, check the selected HEC-RAS version, pick independent plans, and set workers, cores per plan, and a fresh output folder.
 4. Run the batch, follow live progress, inspect QA results, and choose **Open in HEC-RAS** on **Results** to review the local project.
+
+See the [user guide](docs/user-guide.md#install-and-hec-ras-setup) to verify the download, update from an older release, or manage cached versions.
 
 ## Storage & Outputs
 

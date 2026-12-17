@@ -69,6 +69,7 @@ from ras_parallel_runner.models import (
     QueueOrder,
     WorkerStatusEvent,
 )
+from ras_parallel_runner.ui.app_storage import add_application_menu
 from ras_parallel_runner.ui.design import apply_design, tokens
 from ras_parallel_runner.ui.engine_adapter import (
     PAUSED_STAGE,
@@ -792,6 +793,8 @@ class MainWindow(QMainWindow):
         menu.addAction(self.act_focus_log_search)
 
         menu.addSeparator()
+
+        add_application_menu(menu, self)
 
         self.act_exit = QAction("Exit", self)
         self.act_exit.setShortcut(QKeySequence("Ctrl+Q"))

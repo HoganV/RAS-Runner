@@ -1,18 +1,23 @@
 # Windows release validation
 
-Contributor guide for verifying the portable Windows build and running the optional real HEC-RAS acceptance suites locally on Windows 10/11 (x64).
+Contributor guide for verifying the Windows EXE and running the optional real HEC-RAS acceptance suites locally on Windows 10/11 (x64).
 
 ## Build and packaged smoke test
 
 From the repository root in PowerShell with `uv` available (or `$env:UV_EXE` set):
 
 ```powershell
-.\packaging\build_windows.ps1 -Python 3.14 -CreateZip -Clean
+.\packaging\build_windows.ps1 -Python 3.14 -Clean
 ```
 
-This runs lint, the [solver-free suite including simulated Windows execution](../CONTRIBUTING.md#continuous-integration-and-solver-validation), source `--self-test` (`build\self_test_source.json`), the PyInstaller one-folder build, and the frozen `--self-test` (`build\self_test_frozen.json`).
+This runs lint, the [solver-free suite including simulated Windows execution](../CONTRIBUTING.md#continuous-integration-and-solver-validation), and the source `--self-test` (`build\self_test_source.json`). It embeds the internal PyInstaller one-folder runtime in `dist\RasParallelRunner.exe` and runs the frozen `--self-test` through that launcher (`build\self_test_frozen.json`). The Windows frozen CI job also checks the launcher and prints the EXE's SHA-256.
 
-To verify the portable bundle on a clean Windows machine or VM (standard user account; no Python, `uv`, or repository checkout required), extract the ZIP and run from the folder containing `RasParallelRunner.exe`:
+For a manual check on a clean Windows machine or VM, get `RasParallelRunner.exe`
+from a release or a [candidate CI build](../CONTRIBUTING.md#packaging-windows-exe). Sign in as a standard user;
+Python, `uv` and a repository checkout are unnecessary. From the download folder,
+compare `Get-FileHash .\RasParallelRunner.exe -Algorithm SHA256` to the hash in the
+release notes or CI output. Run the downloaded EXE normally while offline and
+verify the first-launch behavior below. Then close it and run the packaged self-test:
 
 ```powershell
 $env:QT_QPA_PLATFORM = 'offscreen'
@@ -29,10 +34,27 @@ if ($result.status -ne 'passed' -or $result.environment.frozen -ne $true) {
     throw "Unexpected smoke report: $report"
 }
 Remove-Item Env:QT_QPA_PLATFORM
-Start-Process -FilePath $exe
 ```
 
-Confirm the GUI opens, project picker and settings dialogs work, and the app closes cleanly. Because `--self-test` does not run HEC-RAS, optionally verify packaged computation on a machine with HEC-RAS installed and terms accepted: open a disposable sample copy, run four plans in **Working Copy** mode (`2 workers × 2 cores`) with empty destination and scratch folders separate from the sample, and confirm four verified output HDFs, `run_manifest.json`, and the finished Results view.
+### Manual launcher checks
+
+Use a disposable Windows account or VM for cache repair and concurrency checks.
+
+| Scenario | What to verify |
+| --- | --- |
+| First launch | A preparing splash appears and the GUI opens without elevation. A complete cache appears at `%LOCALAPPDATA%\RasParallelRunner\runtime\<version>-<hash>` and contains licenses, notices and offline guides. The project picker and settings dialogs work, and the app closes cleanly. |
+| Warm launch, move and rename | Close, move the EXE to another local folder, and rename it. Relaunch and confirm it reuses the same cache without extracting again. |
+| Concurrent launch | With no cache for the build, start two copies together. Confirm extraction completes without conflicts and any app windows use the same complete cache. |
+| Cache repair | With all app instances closed in the test account, remove a bundled file from that build's cache to simulate an incomplete extraction. Relaunch and confirm the file is restored and the app opens. |
+| Shortcut and project argument | Point a Windows shortcut at the downloaded EXE in a path with spaces, set **Start in** to a different folder, and pass `--project "C:\path with spaces\sample.prj"`. Confirm the requested project opens without starting a run. |
+| Update, rollback and cleanup | Close the app, replace the EXE with a different build, and launch it. Confirm the current and previous caches remain, and the older EXE still runs for rollback. In **⋯ → Application → Manage cached versions…**, verify unused caches can be cleared and a runtime in use is protected. Check **About RAS Parallel Runner** and the app data, logs and offline guides shortcuts. |
+| Existing user data | In an account with pre-0.1.3 data, verify that opening the new EXE preserves run preferences, theme, recent projects, scratch and recovery files. Confirm an old unversioned preferences file is upgraded on the next normal save. |
+
+`--self-test` does not run HEC-RAS. To verify packaged computation, run the downloaded
+EXE on a machine with HEC-RAS installed and terms accepted. Open a disposable sample
+copy, run four plans in **Working Copy** mode (`2 workers × 2 cores`) with fresh
+destination and scratch folders separate from the sample and runtime cache, and
+confirm four verified output HDFs, `run_manifest.json`, and the finished Results view.
 
 ## Sample model requirements
 

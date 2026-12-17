@@ -114,26 +114,15 @@ jobs:
       - name: Set up Python 3.14
         run: uv python install 3.14
 
-      - name: Build Windows one-folder bundle and run packaged --self-test
+      - name: Build and verify the standalone Windows EXE
         shell: pwsh
-        run: |
-          $createZip = $env:GITHUB_EVENT_NAME -eq "workflow_dispatch"
-          .\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean -CreateZip:$createZip
+        run: .\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean
 
-      - name: Upload portable Windows ZIP
-        if: github.event_name == 'workflow_dispatch'
+      - name: Upload standalone Windows EXE
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_name != 'main')
         uses: actions/upload-artifact@v7
         with:
-          path: dist/RAS-Parallel-Runner-v*-win64.zip
-          archive: false
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload ZIP checksum
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
-        with:
-          path: dist/RAS-Parallel-Runner-v*-win64.zip.sha256
+          path: dist/RasParallelRunner.exe
           archive: false
           if-no-files-found: error
           retention-days: 30

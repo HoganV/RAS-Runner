@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller one-folder Windows GUI spec for RAS Parallel Runner."""
+"""Internal PyInstaller layout embedded by build_launcher.py."""
 
 from __future__ import annotations
 
