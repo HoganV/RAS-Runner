@@ -102,7 +102,7 @@ def test_qa_summary_actions_and_metrics_are_reachable_at_default_size(qapp, fail
         button = next(b for b in failed_dialog.findChildren(QPushButton) if b.text() == caption)
         assert button.isEnabled()
         _assert_reachable(qapp, button)
-    for caption in ("MAX WSEL ERROR", "0.3456 ft"):
+    for caption in ("MAX WSEL ERROR", "0.345600 ft"):
         metric = next(lbl for lbl in failed_dialog.findChildren(QLabel) if lbl.text() == caption)
         _assert_reachable(qapp, metric)
 

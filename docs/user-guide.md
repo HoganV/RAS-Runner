@@ -235,8 +235,11 @@ without closing the dialog or changing tabs. In **Full Details**, click
 and available hydraulic diagnostics. Switching plans leaves these details
 unloaded until you request them.
 
-QA displays the plan-level WSEL error with extra decimal places, and when available
-**Runtime & Diagnostics** shows a separately labeled 2D cell max WSEL error with
+QA and Markdown reports show volume and WSEL errors to six decimal places.
+Magnitudes below `0.000001` display as zero. Warning checks and numeric CSV and
+JSON exports use the original values.
+
+When available, **Runtime & Diagnostics** shows a separate 2D cell max WSEL error with
 its 2D flow area, cell ID and timestamp (HEC-RAS plan summary can report zero
 while a 2D cell max error is nonzero). This separate cell diagnostic is
 informational only and does not change plan summary QA status or warning

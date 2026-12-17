@@ -19,14 +19,28 @@ import pandas as pd
 from ras_commander.hdf import HdfBase, HdfMesh, HdfResultsMesh, HdfUtils
 
 from ras_parallel_runner.engine.hdf_qa import (
+    _MAX_WSEL_ERROR_COLUMNS,
+    _VOLUME_ERROR_PCT_COLUMNS,
     _extract_runtime_and_vol_from_messages,
+    _parse_float,
     _read_compute_messages,
     _read_runtime,
     _Runtime,
 )
-from ras_parallel_runner.models.plan import format_wsel_number
+from ras_parallel_runner.models.plan import (
+    format_error_number,
+    format_volume_error,
+    format_wsel_number,
+)
 
 _UNSTEADY_SUMMARY = "Results/Unsteady/Summary"
+_ERROR_ATTRIBUTES = {
+    *_MAX_WSEL_ERROR_COLUMNS,
+    *_VOLUME_ERROR_PCT_COLUMNS,
+    "error",
+    "volume error",
+    "volume accounting error",
+}
 _SUMMARY_2D_PATH = (
     "Results/Unsteady/Output/Output Blocks/Base Output/Summary Output/2D Flow Areas"
 )
@@ -365,7 +379,13 @@ def _attribute_rows(handle: h5py.File, path: str) -> tuple[tuple[str, str], ...]
             value = value.item()
         if isinstance(value, bytes):
             value = value.decode("utf-8", errors="replace").rstrip("\0")
-        rows.append((str(name), str(value)))
+        text = str(value)
+        if name.strip().casefold() in _ERROR_ATTRIBUTES:
+            number = _parse_float(value)
+            if number is not None:
+                suffix = "%" if text.rstrip().endswith("%") else ""
+                text = format_error_number(number, suffix=suffix)
+        rows.append((str(name), text))
     return tuple(rows)
 
 
@@ -506,7 +526,7 @@ def load_qa_details(
                 msg_volume_pct = text_volume_pct
 
     if not volume and msg_volume_pct is not None:
-        volume = (("Overall volume error (compute log)", f"{msg_volume_pct:.6g}%"),)
+        volume = (("Overall volume error (compute log)", format_volume_error(msg_volume_pct)),)
 
     check_cancelled()
     return QaDetails(messages, log_path, volume, diagnostics, runtime, tuple(notes))

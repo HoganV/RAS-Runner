@@ -325,7 +325,7 @@ def test_results_keep_run_thresholds_after_settings_change(qapp, tmp_path: Path)
         settings.max_wsel_error_warn = 0.5
         win.resource_panel.thresholds_changed.emit(2.0, 0.5)
         text = win.plan_proxy.index(0, PlanTableModel.COL_QA).data()
-        assert "Vol 1.20%" in text and "WSEL -0.2500 ft" in text
+        assert "Vol 1.200000%" in text and "WSEL -0.250000 ft" in text
         dialog = win.open_qa_dialog(win.plan_model.job_for_plan("02"))
         labels = [label.text() for label in dialog.findChildren(QLabel)]
         assert "Limit ≤ 1.00%" in labels
@@ -377,7 +377,7 @@ def test_qa_plan_switch_uses_visible_table_order_and_updates_summary(
         assert "p02" in dialog.windowTitle()
         assert dialog.messages_edit.toPlainText() == "Design log"
         labels = {label.text() for label in dialog.findChildren(QLabel)}
-        assert {"Completed cleanly", "0.25%", "Limit ≤ 1.00%", "Limit ≤ 0.1 ft"} <= labels
+        assert {"Completed cleanly", "0.250000%", "Limit ≤ 1.00%", "Limit ≤ 0.1 ft"} <= labels
 
         dialog.tabs.setCurrentIndex(1)
         dialog.resize(900, 700)
@@ -392,7 +392,7 @@ def test_qa_plan_switch_uses_visible_table_order_and_updates_summary(
         assert dialog.messages_edit.toPlainText() == "Extreme log"
         labels = {label.text() for label in dialog.findChildren(QLabel) if label.isVisible()}
         assert {
-            "Failed", "3.50%", "Limit ≤ 2.00%", "Limit ≤ 0.5 ft",
+            "Failed", "3.500000%", "Limit ≤ 2.00%", "Limit ≤ 0.5 ft",
             f"Diagnostic HDF: {diagnostic_hdf.name}",
         } <= labels
         folder_button = next(

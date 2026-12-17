@@ -1160,7 +1160,8 @@ def test_smart_skip_combines_real_loader_staleness_and_hdf_qa(
         assert row["volume_error_pct"] == "1.0000001"
     manifest.export_markdown(path, tmp_path / "qa.md")
     report = (tmp_path / "qa.md").read_text(encoding="utf-8")
-    assert "skipped (warnings)" in report and "1.0000001%" in report
+    assert "skipped (warnings)" in report and "1.000000%" in report
+    assert "exceeded 1.00% before rounding" in report
 
 
 @pytest.mark.parametrize("prior_name", ["SyntheticModel.p02", "SyntheticModel.p02.hdf"])

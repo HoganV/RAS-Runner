@@ -26,7 +26,7 @@ from ras_parallel_runner.engine._workspace_fs import (
     _unlink_temp_file,
 )
 from ras_parallel_runner.models import BatchConfig, OutputMode, PlanJob, PlanState
-from ras_parallel_runner.models.plan import format_volume_error, format_wsel_number
+from ras_parallel_runner.models.plan import format_limit, format_volume_error, format_wsel_number
 
 logger = logging.getLogger(__name__)
 
@@ -593,6 +593,7 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
     summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
     plans: list[dict[str, Any]] = data["plans"]
     volume_limit = _finite_float_or_none(settings.get("max_vol_error_pct_warn"))
+    wsel_limit = _finite_float_or_none(settings.get("max_wsel_error_warn"))
 
     lines: list[str] = [
         "# HEC-RAS Parallel Runner QA Report",
@@ -620,8 +621,8 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
             f"output_mode=`{settings.get('output_mode', '--')}`, "
             f"backend=`{settings.get('execution_backend', 'local')}`, "
             f"affinity=`{settings.get('affinity_mode', '--')}`, "
-            f"vol_warn=`{settings.get('max_vol_error_pct_warn', '--')}%`, "
-            f"wsel_warn=`{settings.get('max_wsel_error_warn', '--')}`"
+            f"vol_warn=`{format_limit(volume_limit) if volume_limit is not None else '--'}%`, "
+            f"wsel_warn=`{format_limit(wsel_limit) if wsel_limit is not None else '--'}`"
         ),
         "",
         "## Batch Summary",
@@ -670,9 +671,7 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
                     _md_float(record.get("unsteady_seconds")),
                     _md_float(record.get("postprocess_seconds")),
                     _md_escape(record.get("max_iterations")),
-                    format_volume_error(
-                        _finite_float_or_none(record.get("volume_error_pct")), limit=volume_limit
-                    ),
+                    format_volume_error(_finite_float_or_none(record.get("volume_error_pct"))),
                     _md_wsel(record.get("max_wsel_error")),
                     _md_escape(record.get("warning_count", 0)),
                     _md_escape(record.get("error_count", 0)),

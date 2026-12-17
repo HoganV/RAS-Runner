@@ -56,28 +56,28 @@ def _open_folder_button(dialog: PlanQaDialog) -> QPushButton:
         (float("nan"), "--"),
         (float("inf"), "--"),
         (float("-inf"), "--"),
-        (0.0, "0.00%"),
-        (-0.0, "0.00%"),
+        (0.0, "0.000000%"),
+        (-0.0, "0.000000%"),
+        (-9.9e-7, "0.000000%"),
+        (1e-6, "0.000001%"),
+        (2.59e-6, "0.000003%"),
         (0.0010475, "0.001048%"),
         (-0.0010475, "-0.001048%"),
         (0.000404, "0.000404%"),
-        (1e-5, "1e-05%"),
-        (-5e-6, "-5e-06%"),
-        (0.01, "0.01%"),
-        (-0.01, "-0.01%"),
-        (0.05, "0.05%"),
-        (1.75, "1.75%"),
-        (-2.345, "-2.35%"),
-        (12.3, "12.30%"),
+        (1e-5, "0.000010%"),
+        (-5e-6, "-0.000005%"),
+        (0.01, "0.010000%"),
+        (-0.01, "-0.010000%"),
+        (0.05, "0.050000%"),
+        (1.75, "1.750000%"),
+        (-2.345, "-2.345000%"),
+        (12.3, "12.300000%"),
     ],
 )
-def test_format_volume_error_preserves_small_nonzero_values(
+def test_format_volume_error_uses_fixed_decimals(
     value: float | None, expected: str
 ) -> None:
-    formatted = format_volume_error(value)
-    assert formatted == expected
-    if value is not None and value != 0.0 and expected != "--":
-        assert formatted not in {"0.00%", "-0.00%"}
+    assert format_volume_error(value) == expected
 
 
 def test_format_qa_cell_uses_small_volume_error_formatting() -> None:
@@ -89,9 +89,9 @@ def test_format_qa_cell_uses_small_volume_error_formatting() -> None:
     assert format_qa_cell(job, is_metric=False, max_vol_warn=0.0005) == "Vol 0.001048%"
 
 
-@pytest.mark.parametrize("value", [0.999, 1.001, -1.001])
-def test_volume_display_does_not_round_onto_limit(value: float) -> None:
-    assert format_volume_error(value, limit=1.0) == f"{value}%"
+def test_volume_precision_is_independent_of_warning_limit() -> None:
+    assert format_volume_error(1.0000001, limit=1.0) == "1.000000%"
+    assert format_volume_error(-1e-8, limit=0.0) == "0.000000%"
 
 
 @pytest.mark.gui
@@ -112,8 +112,8 @@ def test_skipped_warning_uses_review_tone_and_keeps_skipped_status(qapp, tmp_pat
     status = proxy.index(0, PlanTableModel.COL_STATUS)
     details = proxy.index(0, PlanTableModel.COL_QA)
     assert status.data() == "Skipped (Warn)"
-    assert details.data() == "Current · Vol 1.001%"
-    assert "Vol Err 1.001%" in details.data(Qt.ItemDataRole.ToolTipRole)
+    assert details.data() == "Current · Vol 1.001000%"
+    assert "Vol Err 1.001000%" in details.data(Qt.ItemDataRole.ToolTipRole)
     for index in (status, details):
         assert index.data(Qt.ItemDataRole.ForegroundRole).color() == QColor(tokens().notice_fg)
         assert index.data(Qt.ItemDataRole.BackgroundRole).color() == QColor(tokens().notice_bg)
@@ -121,9 +121,9 @@ def test_skipped_warning_uses_review_tone_and_keeps_skipped_status(qapp, tmp_pat
     dlg = PlanQaDialog(job, is_metric=False, max_vol_warn=1.0, max_wsel_warn=0.1)
     try:
         labels = set(_all_label_texts(dlg))
-        assert {"Skipped with warnings", "1.001%", "Limit ≤ 1.00%"} <= labels
+        assert {"Skipped with warnings", "1.001000%", "Limit ≤ 1.00%"} <= labels
         assert f"Source HDF: {source.name}" in labels
-        assert "1.001% exceeded 1.00%" in dlg.summary_label.text()
+        assert "1.001000% exceeded 1.00%" in dlg.summary_label.text()
         assert tokens().notice_fg in dlg.summary_label.styleSheet()
     finally:
         dlg.close()
@@ -478,9 +478,9 @@ def test_load_details_shows_selected_hdf_log_volume_and_runtime(
             dtype=[("Process", "S32"), ("Compute Time (s)", "f8")],
         )
         unsteady = handle.create_group("Results/Unsteady/Summary")
-        unsteady.attrs.update({"Maximum WSEL Error": 0.125, "Maximum Iterations": 13})
+        unsteady.attrs.update({"Maximum WSEL Error": 0.01855291, "Maximum Iterations": 13})
         volume = unsteady.create_group("Volume Accounting")
-        volume.attrs.update({"Error Percent": 0.5, "Vol Accounting in": "Acre Feet"})
+        volume.attrs.update({"Error Percent": 2.59e-6, "Vol Accounting in": "Acre Feet"})
 
     source_hdf = source / hdf.name
     if selected != source:
@@ -509,7 +509,7 @@ def test_load_details_shows_selected_hdf_log_volume_and_runtime(
         dlg.copy_full_log_btn.click()
         assert qapp.clipboard().text() == log
         assert dlg.messages_edit.toPlainText() == "Saved tail"
-        assert dlg.volume_table.item(0, 1).text() == "0.5"
+        assert dlg.volume_table.item(0, 1).text() == "0.000003"
         runtime = {
             dlg.runtime_table.item(i, 0).text(): dlg.runtime_table.item(i, 1).text()
             for i in range(dlg.runtime_table.rowCount())
@@ -517,7 +517,7 @@ def test_load_details_shows_selected_hdf_log_volume_and_runtime(
         assert runtime["Geometry preprocessor"] == "1.5 s"
         assert runtime["Unsteady flow"] == "70 s"
         assert runtime["Post-processing"] == "0.25 s"
-        assert runtime["Maximum WSEL Error"] == "0.125"
+        assert runtime["Maximum WSEL Error"] == "0.018553"
         assert runtime["Maximum Iterations"] == "13"
     finally:
         dlg.close()
@@ -607,11 +607,12 @@ def test_details_cancel_or_close_while_worker_is_busy(
 @pytest.mark.parametrize(
     ("value", "is_metric", "expected"),
     [
-        (0.0, False, "0.0000 ft"),
-        (-0.0, True, "0.0000 m"),
-        (0.00999765, False, "0.00999765 ft"),
-        (-0.055, True, "-0.0550 m"),
-        (1e-5, False, "1e-05 ft"),
+        (0.0, False, "0.000000 ft"),
+        (-0.0, True, "0.000000 m"),
+        (0.00999765, False, "0.009998 ft"),
+        (-0.055, True, "-0.055000 m"),
+        (1e-5, False, "0.000010 ft"),
+        (-1e-8, True, "0.000000 m"),
     ],
 )
 def test_wsel_precision_consistent_across_qa_cell_tooltip_and_dialog(

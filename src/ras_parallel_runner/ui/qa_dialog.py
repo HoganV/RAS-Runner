@@ -37,7 +37,12 @@ from ras_parallel_runner.engine.qa_details import (
     load_qa_details,
 )
 from ras_parallel_runner.models import PlanJob, PlanState
-from ras_parallel_runner.models.plan import format_volume_limit, metric_needs_review
+from ras_parallel_runner.models.plan import (
+    format_error_warning,
+    format_limit,
+    format_volume_limit,
+    metric_needs_review,
+)
 from ras_parallel_runner.ui.design import make_font, tokens
 from ras_parallel_runner.ui.formatting import (
     existing_status_label,
@@ -168,17 +173,17 @@ def _human_summary_text(
     if job.needs_review:
         reasons: list[str] = []
         if metric_needs_review(qa.volume_error_pct, max_vol_warn):
-            vol_str = format_volume_error(qa.volume_error_pct, limit=max_vol_warn)
             reasons.append(
-                "non-finite volume error" if vol_str == "--"
-                else f"volume error {vol_str} exceeded {format_volume_limit(max_vol_warn)}"
+                format_error_warning(
+                    "absolute volume error", qa.volume_error_pct, max_vol_warn, unit="%"
+                )
             )
         if metric_needs_review(qa.max_wsel_error, max_wsel_warn):
-            unit = wsel_unit_label(is_metric)
-            wsel_str = format_wsel(qa.max_wsel_error, is_metric)
             reasons.append(
-                "non-finite max WSEL error" if wsel_str == "--"
-                else f"max WSEL error {wsel_str} exceeded {max_wsel_warn:.6g} {unit}"
+                format_error_warning(
+                    "max WSEL error", qa.max_wsel_error, max_wsel_warn,
+                    unit=wsel_unit_label(is_metric),
+                )
             )
         if qa.warning_count > 0:
             warning_word = "warning" if qa.warning_count == 1 else "warnings"
@@ -540,14 +545,14 @@ class PlanQaDialog(QDialog):
             ),
             (
                 "VOLUME ERROR",
-                format_volume_error(qa.volume_error_pct, limit=max_vol_warn),
+                format_volume_error(qa.volume_error_pct),
                 f"Limit ≤ {format_volume_limit(max_vol_warn)}",
                 t.notice_fg if vol_warn else t.ink,
             ),
             (
                 "MAX WSEL ERROR",
                 format_wsel(qa.max_wsel_error, is_metric),
-                f"Limit ≤ {max_wsel_warn:.6g} {unit}",
+                f"Limit ≤ {format_limit(max_wsel_warn)} {unit}",
                 t.notice_fg if wsel_warn else t.ink,
             ),
             (

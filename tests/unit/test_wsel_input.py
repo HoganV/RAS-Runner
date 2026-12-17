@@ -1,4 +1,4 @@
-"""Focused GUI regressions for 4-decimal WSEL threshold input and display."""
+"""Focused GUI regressions for WSEL threshold input and error display."""
 
 from __future__ import annotations
 
@@ -28,30 +28,27 @@ from ras_parallel_runner.ui.settings_dialog import AdvancedRunSettings, Advanced
         (float("nan"), True, "--"),
         (float("inf"), False, "--"),
         (float("-inf"), True, "--"),
-        (0.0, False, "0.0000 ft"),
-        (-0.0, True, "0.0000 m"),
-        (0.00999765, False, "0.00999765 ft"),
-        (-0.00999765, True, "-0.00999765 m"),
-        (0.00999, False, "0.00999 ft"),
-        (0.1234, False, "0.1234 ft"),
-        (0.1234, True, "0.1234 m"),
-        (0.055, True, "0.0550 m"),
-        (0.0001, False, "0.0001 ft"),
-        (0.000123456, True, "0.000123456 m"),
-        (1e-5, False, "1e-05 ft"),
-        (-2.5e-6, True, "-2.5e-06 m"),
-        (1.234567, False, "1.23457 ft"),
-        (12.34567, True, "12.3457 m"),
+        (0.0, False, "0.000000 ft"),
+        (-0.0, True, "0.000000 m"),
+        (0.00999765, False, "0.009998 ft"),
+        (-0.00999765, True, "-0.009998 m"),
+        (0.00999, False, "0.009990 ft"),
+        (0.1234, False, "0.123400 ft"),
+        (0.1234, True, "0.123400 m"),
+        (0.055, True, "0.055000 m"),
+        (0.0001, False, "0.000100 ft"),
+        (0.000123456, True, "0.000123 m"),
+        (1e-5, False, "0.000010 ft"),
+        (-2.59e-6, True, "-0.000003 m"),
+        (-8e-7, True, "0.000000 m"),
+        (1.234567, False, "1.234567 ft"),
+        (12.34567, True, "12.345670 m"),
     ],
 )
 def test_format_wsel_precision_and_edge_cases(
     value: float | None, is_metric: bool, expected: str
 ) -> None:
-    formatted = format_wsel(value, is_metric)
-    assert formatted == expected
-    if value is not None and value == value and value != 0.0 and expected != "--":
-        assert not formatted.startswith("0.0000 ")
-        assert not formatted.startswith("-0.0000 ")
+    assert format_wsel(value, is_metric) == expected
 
 
 @pytest.mark.gui

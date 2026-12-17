@@ -86,7 +86,7 @@ def flow_component_tag(desc: PlanDescriptor) -> str:
 
 
 def format_wsel(value: float | None, is_metric: bool) -> str:
-    """Format a WSEL error value with native units and at least 4 fractional places."""
+    """Format a WSEL error with native units at the shared QA display precision."""
     text = format_wsel_number(value)
     if text == "--":
         return "--"
@@ -245,7 +245,7 @@ def format_qa_cell(
     if job.needs_review:
         reasons: list[str] = []
         if metric_needs_review(qa.volume_error_pct, max_vol_warn):
-            vol = format_volume_error(qa.volume_error_pct, limit=max_vol_warn)
+            vol = format_volume_error(qa.volume_error_pct)
             reasons.append("Vol invalid" if vol == "--" else f"Vol {vol}")
         if metric_needs_review(qa.max_wsel_error, wsel_limit):
             wsel = format_wsel(qa.max_wsel_error, is_metric)
