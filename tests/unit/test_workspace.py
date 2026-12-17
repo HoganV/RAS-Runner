@@ -33,6 +33,7 @@ from ras_parallel_runner.models.config import BatchConfig, OutputMode
 from ras_parallel_runner.models.plan import PlanDescriptor
 
 from ..source_integrity import snapshot_tree
+from ..synthetic import write_modified_terrain
 from .fs_helpers import create_directory_link
 
 _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
@@ -442,6 +443,22 @@ def test_local_terrain_cannot_read_raster_outside_private_workspace(tmp_path: Pa
     with pytest.raises(WorkspaceSafetyError, match="Terrain preflight.*sibling.tif"):
         WorkspaceManager(config).prepare()
     assert not (tmp_path / "dest").exists()
+
+
+def test_broken_modified_terrain_blocks_forced_preparation(tmp_path, watch_source):
+    prj = _build_sample_project(tmp_path / "src")
+    modified = write_modified_terrain(prj.parent / "Terrain")
+    modified.with_name("Base.hdf").unlink()
+    prj.with_suffix(".rasmap").write_text(
+        '<RASMapper><Terrains><Layer Filename="Terrain/Modified.hdf"/></Terrains></RASMapper>'
+    )
+    watch_source(prj.parent)
+    config = _make_config(prj, tmp_path / "scratch", tmp_path / "dest", import_external_inputs=True)
+    config.smart_skip = False
+    config.force_geompre = True
+    with pytest.raises(WorkspaceSafetyError, match="Terrain preflight.*Modified.hdf.*Base.hdf"):
+        WorkspaceManager(config).prepare()
+    assert not config.dest_folder.exists()
 
 
 def test_terrain_dir_with_dss_is_not_junctioned(tmp_path: Path) -> None:

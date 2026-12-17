@@ -6,6 +6,19 @@ import h5py
 import numpy as np
 
 
+def write_modified_terrain(terrain: Path) -> Path:
+    """Write local edits over a sibling terrain with a tile unrelated to either stem."""
+    terrain.mkdir(parents=True, exist_ok=True)
+    with h5py.File(terrain / "Base.hdf", "w") as base:
+        base.create_group("Terrain/tile").attrs["File"] = b"elevation.tif"
+    (terrain / "elevation.tif").write_bytes(b"synthetic tile")
+    modified = terrain / "Modified.hdf"
+    with h5py.File(modified, "w") as wrapper:
+        wrapper.create_group("Modifications/Notch")
+        wrapper["Terrain"] = h5py.ExternalLink("Base.hdf", "/Terrain")
+    return modified
+
+
 def write_synthetic_plan_hdf(
     hdf_path: Path,
     *,

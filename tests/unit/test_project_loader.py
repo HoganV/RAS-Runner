@@ -9,6 +9,7 @@ import tempfile
 import types
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
+from unittest.mock import Mock
 
 import h5py
 import pytest
@@ -20,6 +21,8 @@ from ras_parallel_runner.engine import project_loader
 from ras_parallel_runner.engine._workspace_fs import stale_input_reason
 from ras_parallel_runner.engine.project_loader import ProjectSnapshot, load_project
 from ras_parallel_runner.models.plan import ExistingResultStatus, PlanDescriptor, PlanQaMetrics
+
+from ..synthetic import write_modified_terrain
 
 
 def _set_mtime(path: Path, epoch_seconds: float) -> None:
@@ -466,6 +469,68 @@ def test_newer_mapper_without_saved_terrain_requires_empty_registrations(tmp_pat
     mapper.write_text("<RASMapper><Terrains/><Results/></RASMapper>")
     _set_mtime(mapper, hdf.stat().st_mtime + 10)
     assert load_project(prj).plans[0].existing_status is ExistingResultStatus.COMPLETE
+
+
+def test_modified_terrain_scanned_once_per_audit_even_on_failure(tmp_path, monkeypatch):
+    prj = _write_synthetic_project(tmp_path / "model", create_terrain=False)
+    terrain = prj.parent / "Terrain"
+    modified = write_modified_terrain(terrain)
+    base = terrain / "Base.hdf"
+    mapper = prj.with_suffix(".rasmap")
+    edits = (
+        '<Layer Name="Edit" Filename="./Terrain/Modified.hdf">'
+        r'<Layer Name="Points" Filename=".\Terrain\Modified.hdf"/></Layer>'
+    ) * 6
+    mapper.write_text(
+        '<RASMapper><Terrains><Layer Name="Adjusted" Filename="Terrain/Modified.hdf">'
+        f'<Layer Name="Modifications" Filename="Terrain/Modified.hdf">{edits}</Layer>'
+        '</Layer></Terrains></RASMapper>'
+    )
+    scan = Mock(wraps=project_loader.terrain_dependencies)
+    monkeypatch.setattr(project_loader, "terrain_dependencies", scan)
+
+    inputs, registration = project_loader._current_terrain_inventory(prj)
+    scan.assert_called_once_with(modified, prj.parent)
+    assert registration.layers == (("Adjusted", modified),)
+    assert inputs == {mapper, modified, base, terrain / "elevation.tif"}
+
+    scan.reset_mock()
+    with h5py.File(base, "r+") as hdf:
+        hdf.move("Terrain", "Old")
+    with pytest.raises(ValueError) as error:
+        project_loader.current_terrain_inputs(prj)
+    scan.assert_called_once_with(modified, prj.parent)
+    message = str(error.value)
+    assert message.count("Cannot verify terrain inputs") == 1
+    assert "Modified.hdf" in message and "Base.hdf" in message
+    assert "hard-linked /Terrain group" in message
+
+    with h5py.File(base, "r+") as hdf:
+        hdf.move("Old", "Terrain")
+    assert project_loader.current_terrain_inputs(prj) == inputs
+
+    base.write_bytes(base.read_bytes()[:64])
+    with pytest.raises(ValueError, match="Modified.hdf.*Base.hdf"):
+        project_loader.current_terrain_inputs(prj)
+
+
+def test_terrain_scan_dedup_preserves_layer_names_and_other_errors(tmp_path):
+    prj = _write_synthetic_project(tmp_path / "model")
+    mapper = prj.with_suffix(".rasmap")
+    mapper.write_text(
+        '<RASMapper><Terrains><Layer Name="First" Filename="Terrain/Terrain.hdf"/>'
+        '<Layer Name="Second" Filename="./Terrain/Terrain.hdf"/>'
+        '<Layer Name="Other" Filename="Terrain/Missing.hdf">'
+        '<Layer Filename="./Terrain/Missing.hdf"/></Layer></Terrains>'
+        '<MapLayers><Layer Filename="Missing.tif"/></MapLayers></RASMapper>'
+    )
+    audit = project_loader._AuditCollector(prj.parent)
+    project_loader._audit_rasmap(mapper, audit)
+    terrain = prj.parent / "Terrain" / "Terrain.hdf"
+    assert audit.mapper.layers == (("First", terrain), ("Second", terrain))
+    assert len(audit.warnings) == 2
+    assert "Missing.hdf" in audit.warnings[0]
+    assert "Missing.tif" in audit.warnings[1]
 
 
 @pytest.mark.parametrize("source", ["missing.tif", "Terrain.vrt", "../../escape.tif"])
