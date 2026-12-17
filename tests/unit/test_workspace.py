@@ -8,11 +8,13 @@ import threading
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import h5py
 import pytest
 
+from ras_parallel_runner.engine import _file_use
 from ras_parallel_runner.engine import workspace as ws_mod
 from ras_parallel_runner.engine._workspace_fs import (
     is_junction,
@@ -20,6 +22,7 @@ from ras_parallel_runner.engine._workspace_fs import (
     normalized_real_path,
 )
 from ras_parallel_runner.engine.workspace import (
+    CopybackConflict,
     WorkspaceConsolidationError,
     WorkspaceError,
     WorkspaceManager,
@@ -1329,6 +1332,66 @@ def test_in_place_rejects_wrong_destination_and_selected_lock(
     wm = WorkspaceManager(_make_config(prj, scratch, selected_plans=["02"], **options))
     wm.prepare()
     wm.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file access")
+def test_in_place_reports_all_denied_outputs_without_changing_permissions(tmp_path: Path) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    cfg = _make_config(
+        prj, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE, in_place_confirmed=True
+    )
+    hdf, bco = prj.with_suffix(".p01.hdf"), prj.with_suffix(".bco01")
+    before = snapshot_tree(prj.parent)
+    hdf.chmod(0o444)
+    try:
+        with bco.open("rb"), pytest.raises(CopybackConflict) as failure:
+            WorkspaceManager(cfg).prepare()
+        assert hdf.name in str(failure.value) and bco.name in str(failure.value)
+        assert not os.access(hdf, os.W_OK)
+        assert not cfg.scratch_root.exists()
+        assert snapshot_tree(prj.parent) == before
+    finally:
+        hdf.chmod(0o666)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows RAS process handles")
+def test_in_place_matches_live_ras_handles_by_project_and_runnable_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    other = _build_sample_project(tmp_path / "other")
+    mapper = prj.with_suffix(".rasmap")
+    files = [other.with_suffix(".rasmap"), prj.with_suffix(".p01.hdf")]
+    proc = SimpleNamespace(
+        info={"name": "RasMapper.exe"}, pid=123,
+        open_files=lambda: [SimpleNamespace(path=str(path)) for path in files],
+    )
+    monkeypatch.setattr(_file_use.psutil, "process_iter", lambda _: [proc])
+    cfg = _make_config(
+        prj, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE, in_place_confirmed=True
+    )
+    wm = WorkspaceManager(cfg)
+    wm.prepare(frozenset({"02"}))  # p01 was skipped; the other Coastal.rasmap is unrelated.
+    try:
+        plan = PlanDescriptor("02")
+        staged = wm.stage(1, plan)
+        staged.with_suffix(".p02.hdf").write_bytes(b"new result")
+        files.append(mapper)
+        with pytest.raises(WorkspaceConsolidationError, match="RasMapper.exe"):
+            wm.consolidate(1, plan)
+        assert not prj.with_suffix(".p02.hdf").exists()
+    finally:
+        wm.cleanup(1)
+        wm.close()
+
+    with pytest.raises(CopybackConflict) as failure:
+        WorkspaceManager(cfg).prepare(frozenset({"02"}))
+    assert str(mapper) in str(failure.value) and "PID 123" in str(failure.value)
+    assert str(other.parent) not in str(failure.value)
+    assert "p01.hdf" not in str(failure.value)
+    working = WorkspaceManager(_make_config(prj, tmp_path / "scratch"))
+    working.prepare()
+    working.close()
 
 
 @pytest.mark.parametrize("failure", ["source edit", "edit during copy", "locked output"])

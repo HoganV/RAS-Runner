@@ -20,6 +20,7 @@ from ras_parallel_runner.models import (
     AffinityMode,
     BatchConfig,
     BatchFinishedEvent,
+    CopybackBlockedEvent,
     ExistingResultStatus,
     LogEvent,
     OutputMode,
@@ -522,8 +523,12 @@ class BatchScheduler:
                     )
                 warnings = self._workspace.prepare(runnable)
         except Exception as exc:
+            from ras_parallel_runner.engine.workspace import CopybackConflict
+
             msg = f"Workspace preparation failed: {exc}"
             self._log("ERROR", msg)
+            if isinstance(exc, CopybackConflict):
+                self._safe_emit(CopybackBlockedEvent(str(exc)))
             self._finalize_non_terminal_jobs(PlanState.FAILED, msg)
             return
 

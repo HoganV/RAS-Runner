@@ -160,10 +160,19 @@ solver.
   scratch, preserving the original model (see [Storage and scratch lifecycle](#storage-and-scratch-lifecycle)).
   The run manifest is saved in that output folder.
 - **In-place copy-back** runs from a private snapshot and requires confirmation
-  each time. Close RAS Mapper first. Verified outputs can replace existing
+  each time. Keep this project closed in HEC-RAS and RAS Mapper until the
+  batch finishes. Verified outputs can replace existing
   selected plan results, restart and auxiliary files, and missing or outdated
   geometry products. The `.prj`, plan, flow and geometry text files stay intact.
   The manifest stays in the unique scratch run directory; see **Run log**.
+- **If copy-back is blocked:** Before workers start, the Runner checks Windows
+  write and replacement access for existing outputs of plans left after Smart
+  Skip. It also checks for open HEC-RAS or RAS Mapper handles to those files
+  and this project's `.prj` and `.rasmap`. Other projects can stay open.
+  Close the listed files or correct their permissions, then choose **Retry**.
+  **Use Working Copy** starts the batch in a new sibling folder. **Cancel**
+  returns to setup. Windows may not identify every application, and an idle
+  window may hold no files open.
 - Local publication includes timestamped restart outputs such as
   `Model.p01.02JAN1900 1200.rst`. Explicit restart inputs are protected from
   replacement. For HEC-RAS 7 embedded geometry, publication checks the compiled
@@ -173,8 +182,10 @@ solver.
 - Local DSS inputs stay private. Unique declared DSS exports go to their
   model-relative paths. Look under `_dss_outputs/p##/` for shared or ambiguous
   exports. They are kept separate rather than merged.
-- Files are replaced individually, with the final plan HDF last. If publication
-  fails, earlier auxiliary files may have been published. Check the log for
+- Before copying back each plan, the Runner rechecks its full output set.
+  Files are then replaced individually, with the final plan HDF last. If a
+  conflict appears during publication, earlier auxiliary files may already
+  have been published. Check the log for
   `_pending_copyback` and the retained worker, close open files, and compare
   outputs before recovering them. Do not delete scratch while investigating.
 
@@ -224,8 +235,11 @@ without closing the dialog or changing tabs. In **Full Details**, click
 and available hydraulic diagnostics. Switching plans leaves these details
 unloaded until you request them.
 
-QA displays the plan-level WSEL error with extra decimal places, and when available
-**Runtime & Diagnostics** shows a separately labeled 2D cell max WSEL error with
+QA and Markdown reports show volume and WSEL errors to six decimal places.
+Magnitudes below `0.000001` display as zero. Warning checks and numeric CSV and
+JSON exports use the original values.
+
+When available, **Runtime & Diagnostics** shows a separate 2D cell max WSEL error with
 its 2D flow area, cell ID and timestamp (HEC-RAS plan summary can report zero
 while a 2D cell max error is nonzero). This separate cell diagnostic is
 informational only and does not change plan summary QA status or warning

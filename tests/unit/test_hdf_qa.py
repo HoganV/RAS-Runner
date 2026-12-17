@@ -485,14 +485,42 @@ def test_structured_volume_error_takes_precedence_over_legacy_value(
         assert metrics.volume_error_pct == structured_value
 
 
-def test_volume_error_summary_distinguishes_values_that_round_to_threshold(tmp_path: Path) -> None:
+def test_summary_formats_scientific_input_without_changing_raw_metrics(tmp_path: Path) -> None:
+    path = tmp_path / "Sample.p01.hdf"
+    line = "Overall Volume Accounting Error as percentage: 2.59E-06"
+    _write_unsteady_hdf(
+        path, messages=f"{line}\nComplete Process\n", include_volume_accounting=False,
+        max_wsel_error=0.01855291,
+    )
+    metrics = inspect_hdf(path)
+
+    assert metrics.volume_error_pct == 2.59e-6
+    assert metrics.max_wsel_error == 0.01855291
+    assert "Vol Err: 0.000003% | Max WSEL Err: 0.018553" in metrics.summary_message
+    assert line in metrics.compute_messages_tail
+
+
+def test_volume_error_summary_shows_absolute_error_above_threshold(tmp_path: Path) -> None:
     path = tmp_path / "Sample.p01.hdf"
     _write_unsteady_hdf(path, messages="Complete Process\n", volume_error_pct=-1.00001)
 
     metrics = inspect_hdf(path)
 
     assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED_WITH_WARNINGS
-    assert "absolute volume error 1.00001% > 1.00%" in metrics.summary_message
+    assert "absolute volume error 1.000010% exceeded 1.00%" in metrics.summary_message
+
+
+def test_warnings_explain_when_rounding_hides_a_threshold_crossing(tmp_path: Path) -> None:
+    path = tmp_path / "Sample.p01.hdf"
+    _write_unsteady_hdf(
+        path, messages="Complete Process\n", volume_error_pct=-1.0000001,
+        max_wsel_error=0.10000001,
+    )
+    metrics = inspect_hdf(path)
+
+    assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED_WITH_WARNINGS
+    assert "absolute volume error exceeded 1.00% before rounding" in metrics.summary_message
+    assert "max WSEL error exceeded 0.1 before rounding" in metrics.summary_message
 
 
 def test_inspect_hdf_tail_truncation_and_trailing_blank_stripping(tmp_path: Path) -> None:

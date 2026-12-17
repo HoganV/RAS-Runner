@@ -312,6 +312,8 @@ class _Rewrite:
         _replace_temp_file(
             self.temp,
             self.target,
+            # A brief deny-delete handle can surface as WinError 5 on rename.
+            default_retries=3,
             precheck=lambda: self.snapshot.verify(self.target),
         )
         self.temp = None
@@ -329,7 +331,7 @@ class _Rewrite:
             with tempfile.NamedTemporaryFile(dir=self.target.parent, delete=False) as handle:
                 temp = Path(handle.name)
                 handle.write(self.original)
-            _replace_temp_file(temp, self.target, precheck=_precheck)
+            _replace_temp_file(temp, self.target, default_retries=3, precheck=_precheck)
             temp = None
         finally:
             if temp is not None:

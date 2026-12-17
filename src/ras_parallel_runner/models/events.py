@@ -50,6 +50,13 @@ class LogEvent:
 
 
 @dataclass(frozen=True)
+class CopybackBlockedEvent:
+    """In-place preflight stopped before any worker started."""
+
+    message: str
+
+
+@dataclass(frozen=True)
 class BatchFinishedEvent:
     manifest_path: Path | None
     summary: dict[str, int]

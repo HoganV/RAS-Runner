@@ -10,6 +10,7 @@ from ras_parallel_runner.models.config import (
 )
 from ras_parallel_runner.models.events import (
     BatchFinishedEvent,
+    CopybackBlockedEvent,
     LogEvent,
     PlanFinishedEvent,
     PlanProgressEvent,
@@ -29,6 +30,7 @@ __all__ = [
     "AppSettings",
     "BatchConfig",
     "BatchFinishedEvent",
+    "CopybackBlockedEvent",
     "ExistingResultStatus",
     "LogEvent",
     "OutputMode",

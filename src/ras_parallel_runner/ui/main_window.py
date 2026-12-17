@@ -56,6 +56,7 @@ from ras_parallel_runner.models import (
     AffinityMode,
     BatchConfig,
     BatchFinishedEvent,
+    CopybackBlockedEvent,
     ExistingResultStatus,
     LogEvent,
     OutputMode,
@@ -352,6 +353,7 @@ class MainWindow(QMainWindow):
         self._qa_dialog: PlanQaDialog | None = None
         self._batch_finished_received: bool = False
         self._batch_had_error: bool = False
+        self._copyback_blocked: str = ""
         self._last_manifest_path: Path | None = None
         self._last_batch_config: BatchConfig | None = None
         self._live_workers = 0
@@ -2132,6 +2134,7 @@ class MainWindow(QMainWindow):
         self._batch_failed_plans.clear()
         self._batch_finished_received = False
         self._batch_had_error = False
+        self._copyback_blocked = ""
 
         self.plan_model.set_selection_locked(True)
         self._on_thresholds_changed(config.max_vol_error_pct_warn, config.max_wsel_error_warn)
@@ -2342,6 +2345,11 @@ class MainWindow(QMainWindow):
             self.log_console.append_event(event)
             return
 
+        if isinstance(event, CopybackBlockedEvent):
+            # Show the choices only after the scheduler has finished cleanup.
+            self._copyback_blocked = event.message
+            return
+
         if isinstance(event, BatchFinishedEvent):
             self._batch_finished_received = True
             self._queue_held = False
@@ -2492,6 +2500,21 @@ class MainWindow(QMainWindow):
         self._update_batch_progress_bar()
 
         if not self._pending_close:
+            if (
+                self._copyback_blocked and not was_cancelled and not was_stopped
+                and not any(
+                    job.state is PlanState.CANCELLED for job in self.plan_model.selected_jobs()
+                )
+            ):
+                self._last_batch_config = None
+                self._set_stage("setup")
+                self.statusBar().showMessage("Batch did not start — in-place copy-back is blocked.")
+                choice = self._resolve_copyback_conflict(self._copyback_blocked)
+                if choice is OutputMode.WORKING_COPY:
+                    self.resource_panel.regenerate_sibling_dest()
+                if choice is not None:
+                    self.start_run()  # Fresh validation, consent, inventory and Smart Skip.
+                return
             self.resource_panel.regenerate_sibling_dest()
             cfg = self._last_batch_config
             if cfg and cfg.output_mode is OutputMode.IN_PLACE:
@@ -2985,13 +3008,40 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Confirmation / Message Hooks (cleanly overridable in GUI tests)
     # ------------------------------------------------------------------
+    def _resolve_copyback_conflict(self, message: str) -> OutputMode | None:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Project files unavailable")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText("In-place copy-back is blocked. No plans have started.")
+        lines = message.splitlines()
+        if len(lines) > 6:
+            box.setDetailedText(message)
+            lines = [*lines[:4], "… See details for the full list.", lines[-1]]
+        box.setInformativeText(
+            "\n".join(lines) + "\n\nClose this project in RAS Mapper or HEC-RAS and check "
+            "file permissions, then retry. Use Working Copy to run in a separate folder."
+        )
+        retry = box.addButton(QMessageBox.StandardButton.Retry)
+        working = box.addButton("Use Working Copy", QMessageBox.ButtonRole.ActionRole)
+        cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is retry:
+            return OutputMode.IN_PLACE
+        if box.clickedButton() is working:
+            return OutputMode.WORKING_COPY
+        return None
+
     def _confirm_copyback(self, config: BatchConfig) -> bool:
         plans = ", ".join(f"p{n}" for n in config.selected_plans)
         reply = QMessageBox.warning(
             self, "Replace source project results?",
             f"Write verified results for {plans} back to:\n{config.project_prj.parent}\n\n"
             "This can replace existing plan outputs and outdated geometry products. "
-            "The .prj and model definitions will not be edited. Close RAS Mapper first.\n\n"
+            "The .prj and model definitions will not be edited. Keep this project closed "
+            "in HEC-RAS and RAS Mapper until the batch finishes.\n\n"
             "Use in-place copy-back for this batch?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,

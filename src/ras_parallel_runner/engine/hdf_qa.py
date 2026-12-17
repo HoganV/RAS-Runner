@@ -17,8 +17,8 @@ from ras_commander.results import ResultsParser
 
 from ras_parallel_runner.models import BatchConfig, PlanQaMetrics, PlanState
 from ras_parallel_runner.models.plan import (
+    format_error_warning,
     format_volume_error,
-    format_volume_limit,
     format_wsel_number,
     metric_needs_review,
 )
@@ -587,26 +587,16 @@ def _build_summary_message(
     warning_reasons: list[str] = []
     if volume_error_pct is _MALFORMED_VOLUME_ERROR:
         warning_reasons.append("malformed volume error in compute messages")
-    elif volume_error_pct is not None and not math.isfinite(volume_error_pct):
-        warning_reasons.append("non-finite volume error")
-    elif volume_error_pct is not None and abs(volume_error_pct) > max_vol_error_pct_warn:
-        actual_text = format_volume_error(abs(volume_error_pct), limit=max_vol_error_pct_warn)
-        limit_text = format_volume_limit(max_vol_error_pct_warn)
-        warning_reasons.append(f"absolute volume error {actual_text} > {limit_text}")
-    if max_wsel_error is not None and not math.isfinite(max_wsel_error):
-        warning_reasons.append("non-finite max WSEL error")
-    elif max_wsel_error is not None and abs(max_wsel_error) > max_wsel_error_warn:
-        actual = abs(max_wsel_error)
-        limit = 0.0 if max_wsel_error_warn == 0.0 else max_wsel_error_warn
-        actual_text = f"{actual:.6g}"
-        limit_text = f"{limit:.6g}"
-        if actual_text == limit_text:
-            for digits in range(7, 18):
-                actual_text = f"{actual:.{digits}g}"
-                limit_text = f"{limit:.{digits}g}"
-                if actual_text != limit_text:
-                    break
-        warning_reasons.append(f"max WSEL error {actual_text} > {limit_text}")
+    elif metric_needs_review(volume_error_pct, max_vol_error_pct_warn):
+        warning_reasons.append(
+            format_error_warning(
+                "absolute volume error", volume_error_pct, max_vol_error_pct_warn, unit="%"
+            )
+        )
+    if metric_needs_review(max_wsel_error, max_wsel_error_warn):
+        warning_reasons.append(
+            format_error_warning("max WSEL error", max_wsel_error, max_wsel_error_warn)
+        )
     if warning_count > 0:
         if first_warning_line:
             warning_reasons.append(
@@ -620,8 +610,7 @@ def _build_summary_message(
 
     parts = ["Verified Complete Process"]
     if volume_error_pct is not None:
-        volume = format_volume_error(volume_error_pct, limit=max_vol_error_pct_warn)
-        parts.append(f"Vol Err: {volume}")
+        parts.append(f"Vol Err: {format_volume_error(volume_error_pct)}")
     if max_wsel_error is not None:
         parts.append(f"Max WSEL Err: {format_wsel_number(max_wsel_error)}")
     return " | ".join(parts)

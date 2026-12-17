@@ -32,6 +32,7 @@ from ras_parallel_runner.models import (
     QueueOrder,
     default_scratch_root,
 )
+from ras_parallel_runner.models.plan import format_limit
 from ras_parallel_runner.ui.design import build_palette, make_font, tokens
 from ras_parallel_runner.ui.engine_adapter import HardwareInfoLike
 from ras_parallel_runner.ui.formatting import (
@@ -1245,5 +1246,5 @@ class ResourcePanel(QFrame):
             else ""
         )
         self.thresholds_label.setText(
-            f"Warn when Vol > {vol:.1f}% or WSEL > {wsel:.6g} {unit}{timeout}"
+            f"Warn when Vol > {vol:.1f}% or WSEL > {format_limit(wsel)} {unit}{timeout}"
         )

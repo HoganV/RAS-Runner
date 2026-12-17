@@ -10,7 +10,7 @@ import pytest
 from PySide6.QtCore import QModelIndex, Qt, QThreadPool, QTimer
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QInputDialog, QLabel, QPushButton
+from PySide6.QtWidgets import QInputDialog, QLabel, QMessageBox, QPushButton
 
 from ras_parallel_runner.engine.hdf_qa import _Runtime
 from ras_parallel_runner.engine.qa_details import QaDetails
@@ -18,6 +18,7 @@ from ras_parallel_runner.engine.ras_discovery import RasInstallation
 from ras_parallel_runner.models import (
     AffinityMode,
     BatchFinishedEvent,
+    CopybackBlockedEvent,
     LogEvent,
     OutputMode,
     PlanFinishedEvent,
@@ -157,6 +158,52 @@ def test_copyback_requires_per_launch_confirmation_and_resets(qapp, tmp_path, mo
         win.close()
 
 
+@pytest.mark.parametrize("action", ["Retry", "Use Working Copy", "Cancel"])
+def test_copyback_conflict_choices_after_preflight(qapp, tmp_path, monkeypatch, action):
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "InUse")
+    prompts = []
+    confirmations = []
+
+    def run(scheduler, emit):
+        if len(services.created_schedulers) == 1:
+            emit(CopybackBlockedEvent("InUse.p01.hdf — RasMapper.exe (PID 123)"))
+            emit(BatchFinishedEvent(None, {"failed": 1}))
+        else:
+            emit(BatchFinishedEvent(None, {"completed": 1}))
+
+    def choose(box):
+        prompts.append((win._is_running, box.informativeText()))
+        button = next(btn for btn in box.buttons() if btn.text().replace("&", "") == action)
+        button.click()
+
+    services.scheduler_on_run = run
+    monkeypatch.setattr(QMessageBox, "exec", choose)
+    monkeypatch.setattr(win, "_confirm_copyback", lambda cfg: confirmations.append(cfg) or True)
+    try:
+        _load_project(qapp, win, prj)
+        win._run_only("01")
+        win.resource_panel.output_mode_combo.setCurrentIndex(1)
+        assert win.start_run()
+        _wait_until(qapp, lambda: not win._is_running)
+        (running, text), = prompts
+        assert not running and "InUse.p01.hdf" in text and "RasMapper.exe" in text
+        if action == "Cancel":
+            assert len(services.created_schedulers) == 1 and win._stage == "setup"
+            return
+        assert len(services.created_schedulers) == 2
+        cfg = services.created_schedulers[-1].config
+        assert cfg.selected_plans == ["01"]
+        if action == "Retry":
+            assert cfg.in_place_confirmed and cfg.dest_folder == prj.parent
+            assert len(confirmations) == 2
+        else:
+            assert not cfg.in_place_confirmed and cfg.output_mode is OutputMode.WORKING_COPY
+            assert cfg.dest_folder != prj.parent and cfg.dest_folder.parent == prj.parent.parent
+            assert len(confirmations) == 1
+    finally:
+        win.close()
+
+
 def test_manual_fifo_order_survives_filtering_and_reaches_scheduler(qapp, tmp_path):
     win, services, prj, _ = _setup_window(qapp, tmp_path, "ManualQueue")
     try:
@@ -278,7 +325,7 @@ def test_results_keep_run_thresholds_after_settings_change(qapp, tmp_path: Path)
         settings.max_wsel_error_warn = 0.5
         win.resource_panel.thresholds_changed.emit(2.0, 0.5)
         text = win.plan_proxy.index(0, PlanTableModel.COL_QA).data()
-        assert "Vol 1.20%" in text and "WSEL -0.2500 ft" in text
+        assert "Vol 1.200000%" in text and "WSEL -0.250000 ft" in text
         dialog = win.open_qa_dialog(win.plan_model.job_for_plan("02"))
         labels = [label.text() for label in dialog.findChildren(QLabel)]
         assert "Limit ≤ 1.00%" in labels
@@ -330,7 +377,7 @@ def test_qa_plan_switch_uses_visible_table_order_and_updates_summary(
         assert "p02" in dialog.windowTitle()
         assert dialog.messages_edit.toPlainText() == "Design log"
         labels = {label.text() for label in dialog.findChildren(QLabel)}
-        assert {"Completed cleanly", "0.25%", "Limit ≤ 1.00%", "Limit ≤ 0.1 ft"} <= labels
+        assert {"Completed cleanly", "0.250000%", "Limit ≤ 1.00%", "Limit ≤ 0.1 ft"} <= labels
 
         dialog.tabs.setCurrentIndex(1)
         dialog.resize(900, 700)
@@ -345,7 +392,7 @@ def test_qa_plan_switch_uses_visible_table_order_and_updates_summary(
         assert dialog.messages_edit.toPlainText() == "Extreme log"
         labels = {label.text() for label in dialog.findChildren(QLabel) if label.isVisible()}
         assert {
-            "Failed", "3.50%", "Limit ≤ 2.00%", "Limit ≤ 0.5 ft",
+            "Failed", "3.500000%", "Limit ≤ 2.00%", "Limit ≤ 0.5 ft",
             f"Diagnostic HDF: {diagnostic_hdf.name}",
         } <= labels
         folder_button = next(

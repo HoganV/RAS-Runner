@@ -682,8 +682,7 @@ class PlanTableModel(QAbstractTableModel):
         elif job.status_message:
             lines.append(f"Detail: {job.status_message}")
         if job.qa.volume_error_pct is not None or job.qa.max_wsel_error is not None:
-            max_vol, _ = self.qa_thresholds_for(job.plan_number)
-            volume = format_volume_error(job.qa.volume_error_pct, limit=max_vol)
+            volume = format_volume_error(job.qa.volume_error_pct)
             lines.append(
                 f"QA: Vol Err {volume} | "
                 f"Max WSEL Err {format_wsel(job.qa.max_wsel_error, self._is_metric)} | "

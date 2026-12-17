@@ -43,7 +43,7 @@ from ras_parallel_runner.engine.experiments import (
     TrialResult,
 )
 from ras_parallel_runner.models.config import BatchConfig
-from ras_parallel_runner.models.plan import format_wsel_number
+from ras_parallel_runner.models.plan import format_volume_error, format_wsel_number
 from ras_parallel_runner.ui.engine_adapter import EngineServices
 
 _TITLES = {
@@ -655,7 +655,7 @@ class ExperimentsDialog(QDialog):
                 wsel = format_wsel_number(plan["max_wsel_error"])
                 line += f" · WSEL error {wsel} {trial.project_units}"
             if "volume_error_pct" in plan:
-                line += f" · Volume error {plan['volume_error_pct']:.4g}%"
+                line += f" · Volume error {format_volume_error(plan['volume_error_pct'])}"
             if plan["message"]:
                 line += f" · {plan['message']}"
             lines.append(line)

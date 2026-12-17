@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 
-from ras_parallel_runner.engine import project_loader
+from ras_parallel_runner.engine import _file_use, project_loader
 from ras_parallel_runner.engine._copyback import (
     ModelReferences,
     check_output_path,
@@ -40,6 +40,7 @@ from ras_parallel_runner.engine._copyback import (
     relative_reference,
 )
 from ras_parallel_runner.engine._workspace_fs import (
+    _DEFAULT_RMTREE_SHARING_LOCK_RETRIES,
     MapperTerrain,
     _replace_temp_file,
     _unlink_temp_file,
@@ -277,12 +278,42 @@ class WorkspacePreflightError(WorkspaceError):
     """Raised when workspace preflight validation fails (paths, mode, disk)."""
 
 
+class CopybackConflict(WorkspacePreflightError):
+    """A project file is in use or cannot be replaced in place."""
+
+
 class WorkspaceSafetyError(WorkspacePreflightError):
     """Raised when unsafe links, recursion, or external path escapes are found."""
 
 
 class WorkspaceConsolidationError(WorkspaceError):
     """Raised when consolidating verified worker outputs back to destination fails."""
+
+
+def _require_replaceable(targets: set[Path], *, wait: bool) -> None:
+    """Allow the usual transient sharing-lock grace period during publication only."""
+    attempts = _DEFAULT_RMTREE_SHARING_LOCK_RETRIES if wait else 1
+    for attempt in range(attempts):
+        locked: list[Path] = []
+        errors: list[str] = []
+        for target in sorted(targets):
+            try:
+                if project_loader._is_file_write_locked(target):
+                    locked.append(target)
+            except OSError as exc:
+                errors.append(f"{target} — {exc.strerror or exc}")
+        if errors or not locked:
+            break
+        if attempt + 1 < attempts:
+            time.sleep(0.05 * (attempt + 1))
+
+    if locked:
+        errors.extend(f"{path} — write-locked or blocked from replacement" for path in locked)
+        apps = _file_use.locking_applications(locked)
+        if apps:
+            errors.append(f"Applications using these files: {', '.join(apps)}")
+    if errors:
+        raise CopybackConflict("Cannot replace selected outputs:\n" + "\n".join(errors))
 
 
 @dataclass(frozen=True)
@@ -1278,6 +1309,13 @@ class WorkspaceManager:
                     raise WorkspaceSafetyError(
                         f"Result HDF is referenced as a model input: {hdf_relative}"
                     )
+                if self._in_place:
+                    # Check the whole publication set before installing even the first
+                    # auxiliary file. The plan HDF (published last) may now be in use.
+                    targets = {
+                        self._publication_target(self.destination, rel) for _, rel in contents
+                    }
+                    self._check_copyback_access(targets, publishing=True)
                 for src, relative in outputs.auxiliary:
                     self._publish_artifact(src, relative)
                 if outputs.embedded_pair:
@@ -1345,6 +1383,9 @@ class WorkspaceManager:
             atomic_copy_file(src, temporary, expected_sha256=digest)
 
             def _precheck() -> None:
+                check_unlinked(target)
+                # A large HDF may take minutes to copy to the temporary file.
+                _require_replaceable({target}, wait=True)
                 self._verify_source_unmodified(
                     self._source_snapshot, publishing=True, ignore=temporary
                 )
@@ -2183,6 +2224,9 @@ class WorkspaceManager:
     def _preflight_copyback(self) -> None:
         from ras_parallel_runner.engine.geom_dedup import _geometry_files, _needs_preprocessing
 
+        if not self._selected:
+            return  # Smart Skip left no outputs to publish.
+        targets: set[Path] = set()
         root_files = tuple(name for name in self._source_names if "/" not in name)
         try:
             for plan in sorted(self._selected):
@@ -2207,10 +2251,24 @@ class WorkspaceManager:
                         products = _geometry_files(self._source_prj, tag)
                         if products[0].is_file() and not _needs_preprocessing(*products):
                             continue
-                    if name in self._source_names and project_loader._is_file_write_locked(target):
-                        raise WorkspacePreflightError(f"Selected output is write-locked: {target}")
+                    if name in self._source_names:
+                        targets.add(target)
         except OSError as exc:
             raise WorkspaceSafetyError(str(exc)) from exc
+        self._check_copyback_access(targets, publishing=False)
+
+    def _check_copyback_access(self, targets: set[Path], *, publishing: bool) -> None:
+        _require_replaceable(targets, wait=publishing)
+        # The project and map are never replaced, but an open RAS session can
+        # save them during a run, invalidating the snapshot used for copy-back.
+        users = _file_use.ras_file_users(
+            targets | {self._source_prj, self._source_prj.with_suffix(".rasmap")}
+        )
+        if users:
+            details = "\n".join(
+                f"{path} — {', '.join(sorted(apps))}" for path, apps in sorted(users.items())
+            )
+            raise CopybackConflict(f"Project files are open in HEC-RAS or RAS Mapper:\n{details}")
 
     def _staged_path_warnings(self, run_dir: Path, copy_root: Path) -> list[str]:
         preview = run_dir / f"worker_{self._config.max_workers:02d}_p00_100"

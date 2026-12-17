@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import ctypes
 import logging
 import os
 import re
 import shutil
-import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -18,6 +16,7 @@ from typing import Any
 import pandas as pd
 from ras_commander import RasPlan, RasPrj, init_ras_project
 
+from ras_parallel_runner.engine._file_use import is_file_write_locked as _is_file_write_locked
 from ras_parallel_runner.engine._workspace_fs import MapperTerrain, safe_rmtree, stale_input_reason
 from ras_parallel_runner.engine.external_inputs import terrain_dependencies
 from ras_parallel_runner.models.plan import (
@@ -542,64 +541,6 @@ def _current_terrain_inventory(project_prj: Path) -> tuple[frozenset[Path], Mapp
     return frozenset(paths), audit.mapper
 
 
-def _is_file_write_locked(path: Path) -> bool:
-    """Check whether ``path`` is currently locked against writing by another process.
-
-    Read-only probe: never writes bytes or alters file modification time.
-    """
-    if not path.is_file():
-        return False
-
-    if sys.platform == "win32":
-        try:
-            from ctypes import wintypes
-
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            create_file = kernel32.CreateFileW
-            create_file.argtypes = [
-                wintypes.LPCWSTR,
-                wintypes.DWORD,
-                wintypes.DWORD,
-                ctypes.c_void_p,
-                wintypes.DWORD,
-                wintypes.DWORD,
-                wintypes.HANDLE,
-            ]
-            create_file.restype = wintypes.HANDLE
-
-            close_handle = kernel32.CloseHandle
-            close_handle.argtypes = [wintypes.HANDLE]
-            close_handle.restype = wintypes.BOOL
-
-            generic_write = 0x40000000
-            file_share_read = 0x00000001
-            open_existing = 3
-            file_attribute_normal = 0x80
-            invalid_handle = ctypes.c_void_p(-1).value
-            error_sharing_violation = 32
-            error_lock_violation = 33
-
-            handle = create_file(
-                str(path),
-                generic_write,
-                file_share_read,
-                None,
-                open_existing,
-                file_attribute_normal,
-                None,
-            )
-            if handle == invalid_handle:
-                err = ctypes.get_last_error()
-                return err in (error_sharing_violation, error_lock_violation)
-            close_handle(handle)
-            return False
-        except Exception as exc:
-            logger.debug("Write-lock probe failed for %s: %s", path, exc)
-            return False
-
-    return False
-
-
 def _dedupe_preserve_order(items: list[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
@@ -841,11 +782,16 @@ def _inspect_existing_plan_hdf(
         return
 
     plan.hdf_file = hdf_candidate
-    if _is_file_write_locked(hdf_candidate):
-        locked_hdf_files.append(hdf_candidate)
+    try:
+        if _is_file_write_locked(hdf_candidate):
+            locked_hdf_files.append(hdf_candidate)
+            audit.warnings.append(
+                f"Result file {hdf_candidate.name} (plan {plan.plan_tag}) appears "
+                "write-locked or blocked from replacement by another process (e.g., RAS Mapper)."
+            )
+    except OSError as exc:
         audit.warnings.append(
-            f"Result file {hdf_candidate.name} (plan {plan.plan_tag}) appears "
-            "write-locked by another process (e.g., open in RASMapper)."
+            f"Cannot verify in-place replacement access for {hdf_candidate.name}: {exc}"
         )
 
     from ras_parallel_runner.engine import hdf_qa  # type: ignore[attr-defined]
