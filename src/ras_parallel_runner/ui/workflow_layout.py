@@ -17,8 +17,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QFontMetrics, QPainter, QPaintEvent
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, Signal
+from PySide6.QtGui import QAction, QFontMetrics, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -37,8 +37,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ras_parallel_runner.ui.design import TOKENS
-from ras_parallel_runner.ui.icons import icon, pixmap
+from ras_parallel_runner.ui.design import tokens
+from ras_parallel_runner.ui.icons import add_clear_action, icon, pixmap
 from ras_parallel_runner.ui.log_console import LogConsole
 from ras_parallel_runner.ui.resource_panel import ResourcePanel
 from ras_parallel_runner.ui.worker_strip import WorkerStrip
@@ -85,16 +85,34 @@ class ElidingLabel(QLabel):
         painter.end()
 
 
-def _make_metric_pill(parent: QWidget, bg: str, border: str, fg: str) -> QLabel:
+def _make_metric_pill(parent: QWidget) -> QLabel:
     lbl = QLabel("", parent)
     lbl.setTextFormat(Qt.TextFormat.PlainText)
-    lbl.setStyleSheet(
+    lbl.setVisible(False)
+    return lbl
+
+
+def _style_metric_pill(pill: QLabel, bg: str, border: str, fg: str) -> None:
+    pill.setStyleSheet(
         f"QLabel {{ background-color: {bg}; border: 1px solid {border}; "
         f"border-radius: 11px; color: {fg}; font-size: 12px; font-weight: 600; "
         f"padding: 3px 8px; }}"
     )
-    lbl.setVisible(False)
-    return lbl
+
+
+def _style_notice(frame: QFrame, label: QLabel, glyph: QLabel, *, is_error: bool) -> None:
+    t = tokens()
+    bg, border, fg = (
+        (t.danger_bg, t.danger_border, t.danger_fg)
+        if is_error
+        else (t.notice_bg, t.notice_border, t.notice_fg)
+    )
+    frame.setStyleSheet(
+        f"QFrame#notice {{ background-color: {bg}; "
+        f"border: 1px solid {border}; border-radius: 8px; }}"
+    )
+    label.setStyleSheet(f"QLabel {{ color: {fg}; font-weight: 500; background: transparent; }}")
+    glyph.setPixmap(pixmap("warning", color=fg, size=16))
 
 
 class TableStagePage(QWidget):
@@ -113,6 +131,10 @@ class TableStagePage(QWidget):
         super().__init__(parent)
         self.plan_table = plan_table
         self.worker_strip = worker_strip
+        self._warning_is_error = False
+        self._results_icon: tuple[str, str] | None = None
+        self._has_completed_plans = False
+        self._has_skipped_warnings = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 20, 28, 16)
@@ -145,12 +167,6 @@ class TableStagePage(QWidget):
 
         self.unit_badge = QLabel("Units: —", self.plans_header_controls)
         self.unit_badge.setObjectName("softSurface")
-        self.unit_badge.setStyleSheet(
-            f"QLabel {{ background-color: {TOKENS.soft_surface}; "
-            f"border: 1px solid {TOKENS.border}; border-radius: 8px; "
-            f"color: {TOKENS.ink_secondary}; font-size: 12px; font-weight: 600; "
-            f"padding: 5px 10px; }}"
-        )
         self.unit_badge.setToolTip(
             "Project unit system detected from the HEC-RAS .prj file"
         )
@@ -158,7 +174,6 @@ class TableStagePage(QWidget):
 
         self.plans_reload_btn = QPushButton("Reload", self.plans_header_controls)
         self.plans_reload_btn.setObjectName("quiet")
-        self.plans_reload_btn.setIcon(icon("refresh", color=TOKENS.muted, size=15))
         self.plans_reload_btn.setIconSize(QSize(15, 15))
         self.plans_reload_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.plans_reload_btn.setAccessibleName("Reload HEC-RAS project")
@@ -173,27 +188,18 @@ class TableStagePage(QWidget):
         rh_layout.setSpacing(8)
 
         self.elapsed_chip = QFrame(self.run_header_controls)
-        self.elapsed_chip.setStyleSheet(
-            f"QFrame {{ background-color: {TOKENS.soft_surface}; "
-            f"border: 1px solid {TOKENS.border}; border-radius: 8px; }}"
-        )
+        self.elapsed_chip.setObjectName("elapsedChip")
         ec_layout = QHBoxLayout(self.elapsed_chip)
         ec_layout.setContentsMargins(10, 5, 10, 5)
         ec_layout.setSpacing(6)
-        clock_lbl = QLabel(self.elapsed_chip)
-        clock_lbl.setPixmap(pixmap("clock", color=TOKENS.muted, size=14))
-        ec_layout.addWidget(clock_lbl)
+        self._clock_icon = QLabel(self.elapsed_chip)
+        ec_layout.addWidget(self._clock_icon)
         self.elapsed_label = QLabel("00:00", self.elapsed_chip)
-        self.elapsed_label.setStyleSheet(
-            f"QLabel {{ border: none; background: transparent; color: {TOKENS.ink_secondary}; "
-            f"font-size: 13px; font-weight: 600; }}"
-        )
         ec_layout.addWidget(self.elapsed_label)
         rh_layout.addWidget(self.elapsed_chip)
 
         self.log_btn = QPushButton("Run log", self.run_header_controls)
         self.log_btn.setObjectName("secondary")
-        self.log_btn.setIcon(icon("log", color=TOKENS.ink_secondary, size=15))
         self.log_btn.setIconSize(QSize(15, 15))
         self.log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.log_btn.setAccessibleName("Open run log")
@@ -202,7 +208,6 @@ class TableStagePage(QWidget):
 
         self.open_dest_btn = QPushButton("Open output folder", self.run_header_controls)
         self.open_dest_btn.setObjectName("secondary")
-        self.open_dest_btn.setIcon(icon("folder-open", color=TOKENS.ink_secondary, size=15))
         self.open_dest_btn.setIconSize(QSize(15, 15))
         self.open_dest_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open_dest_btn.setAccessibleName("Open finished output folder")
@@ -220,7 +225,6 @@ class TableStagePage(QWidget):
         wn_layout.setSpacing(10)
 
         self.warnings_icon = QLabel(self.warnings_notice)
-        self.warnings_icon.setPixmap(pixmap("warning", color=TOKENS.notice_fg, size=16))
         wn_layout.addWidget(self.warnings_icon, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.warnings_label = ElidingLabel("", self.warnings_notice)
@@ -301,21 +305,11 @@ class TableStagePage(QWidget):
 
         rc_top.addStretch(1)
 
-        self.pill_completed = _make_metric_pill(
-            self.results_card, TOKENS.success_bg, TOKENS.success_border, TOKENS.success_fg
-        )
-        self.pill_warnings = _make_metric_pill(
-            self.results_card, TOKENS.notice_bg, TOKENS.notice_border, TOKENS.notice_fg
-        )
-        self.pill_failed = _make_metric_pill(
-            self.results_card, TOKENS.danger_bg, TOKENS.danger_border, TOKENS.danger_fg
-        )
-        self.pill_cancelled = _make_metric_pill(
-            self.results_card, TOKENS.soft_surface, TOKENS.border, TOKENS.ink_secondary
-        )
-        self.pill_skipped = _make_metric_pill(
-            self.results_card, TOKENS.soft_surface, TOKENS.border, TOKENS.ink_secondary
-        )
+        self.pill_completed = _make_metric_pill(self.results_card)
+        self.pill_warnings = _make_metric_pill(self.results_card)
+        self.pill_failed = _make_metric_pill(self.results_card)
+        self.pill_cancelled = _make_metric_pill(self.results_card)
+        self.pill_skipped = _make_metric_pill(self.results_card)
         for pill in (
             self.pill_completed,
             self.pill_warnings,
@@ -332,7 +326,6 @@ class TableStagePage(QWidget):
 
         self.qa_details_btn = QPushButton("View QA details", self.results_card)
         self.qa_details_btn.setObjectName("secondary")
-        self.qa_details_btn.setIcon(icon("info", color=TOKENS.ink_secondary, size=15))
         self.qa_details_btn.setIconSize(QSize(15, 15))
         self.qa_details_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.qa_details_btn.setEnabled(False)
@@ -346,7 +339,6 @@ class TableStagePage(QWidget):
 
         self.export_report_btn = QPushButton("Export report", self.results_card)
         self.export_report_btn.setObjectName("secondary")
-        self.export_report_btn.setIcon(icon("chevron-down", color=TOKENS.ink_secondary, size=14))
         self.export_report_btn.setIconSize(QSize(14, 14))
         self.export_report_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.export_report_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -359,7 +351,6 @@ class TableStagePage(QWidget):
 
         self.retry_failed_btn = QPushButton("Retry failed", self.results_card)
         self.retry_failed_btn.setObjectName("secondary")
-        self.retry_failed_btn.setIcon(icon("refresh", color=TOKENS.ink_secondary, size=15))
         self.retry_failed_btn.setIconSize(QSize(15, 15))
         self.retry_failed_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.retry_failed_btn.setVisible(False)
@@ -395,13 +386,12 @@ class TableStagePage(QWidget):
 
         self.select_more_btn = QPushButton("More", self.plans_toolbar)
         self.select_more_btn.setObjectName("quiet")
-        self.select_more_btn.setIcon(icon("chevron-down", color=TOKENS.muted, size=14))
         self.select_more_btn.setIconSize(QSize(14, 14))
         self.select_more_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.select_more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.select_more_btn.setAccessibleName("More plan selection shortcuts")
         self.select_more_menu = QMenu(self.select_more_btn)
-        self.act_select_stale = QAction("Stale & Missing", self.select_more_menu)
+        self.act_select_stale = QAction("Stale && Missing", self.select_more_menu)
         self.act_select_failed = QAction("Failed / Incomplete", self.select_more_menu)
         self.act_select_unsteady = QAction("Unsteady only", self.select_more_menu)
         self.act_select_steady = QAction("Steady only", self.select_more_menu)
@@ -420,13 +410,11 @@ class TableStagePage(QWidget):
         self.plan_filter_edit = QLineEdit(self.plans_toolbar)
         self.plan_filter_edit.setObjectName("search")
         self.plan_filter_edit.setPlaceholderText("Search plans...")
-        self.plan_filter_edit.setClearButtonEnabled(True)
+        self._clear_filter_action = add_clear_action(self.plan_filter_edit, "Clear plan search")
         self.plan_filter_edit.setFixedWidth(230)
         self.plan_filter_edit.setAccessibleName("Search plans")
-        self.plan_filter_edit.addAction(
-            icon("search", color=TOKENS.muted, size=14),
-            QLineEdit.ActionPosition.LeadingPosition,
-        )
+        self._filter_icon = QAction(self.plan_filter_edit)
+        self.plan_filter_edit.addAction(self._filter_icon, QLineEdit.ActionPosition.LeadingPosition)
         tb_layout.addWidget(self.plan_filter_edit)
 
         self.status_filter_combo = QComboBox(self.plans_toolbar)
@@ -491,6 +479,48 @@ class TableStagePage(QWidget):
         self.plan_stack.setCurrentIndex(0)
         root.addWidget(self.plan_stack, 1)
 
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        """Update stage styles and icons without modifying any stage data."""
+        t = tokens()
+        self.unit_badge.setStyleSheet(
+            f"QLabel {{ background-color: {t.soft_surface}; "
+            f"border: 1px solid {t.border}; border-radius: 8px; "
+            f"color: {t.ink_secondary}; font-size: 12px; font-weight: 600; "
+            f"padding: 5px 10px; }}"
+        )
+        self.elapsed_chip.setStyleSheet(
+            f"QFrame#elapsedChip {{ background-color: {t.soft_surface}; "
+            f"border: 1px solid {t.border}; border-radius: 8px; }}"
+        )
+        self.elapsed_label.setStyleSheet(
+            f"QLabel {{ color: {t.ink_secondary}; font-size: 13px; font-weight: 600; }}"
+        )
+        self._clock_icon.setPixmap(pixmap("clock", color=t.muted, size=14))
+        self._filter_icon.setIcon(icon("search", color=t.muted, size=14))
+        self._clear_filter_action.setIcon(icon("close", size=15))
+        for button, name, color, size in (
+            (self.plans_reload_btn, "refresh", t.muted, 15),
+            (self.log_btn, "log", t.ink_secondary, 15),
+            (self.open_dest_btn, "folder-open", t.ink_secondary, 15),
+            (self.qa_details_btn, "info", t.ink_secondary, 15),
+            (self.export_report_btn, "chevron-down", t.ink_secondary, 14),
+            (self.retry_failed_btn, "refresh", t.ink_secondary, 15),
+            (self.select_more_btn, "chevron-down", t.muted, 14),
+        ):
+            button.setIcon(icon(name, color=color, size=size))
+        _style_notice(
+            self.warnings_notice,
+            self.warnings_label,
+            self.warnings_icon,
+            is_error=self._warning_is_error,
+        )
+        _style_metric_pill(self.pill_warnings, t.notice_bg, t.notice_border, t.notice_fg)
+        _style_metric_pill(self.pill_failed, t.danger_bg, t.danger_border, t.danger_fg)
+        _style_metric_pill(self.pill_cancelled, t.soft_surface, t.border, t.ink_secondary)
+        self._refresh_result_status()
+
     def _popup_export_report_menu(self) -> None:
         pos = self.export_report_btn.mapToGlobal(
             QPoint(0, self.export_report_btn.height() + 4)
@@ -530,20 +560,11 @@ class TableStagePage(QWidget):
         """Update the compact preflight notice text and semantic tone."""
         self.warnings_label.setText(text)
         self.warnings_label.setToolTip(text)
-        if is_error:
-            self.warnings_notice.setStyleSheet(
-                f"QFrame#notice {{ background-color: {TOKENS.danger_bg}; "
-                f"border: 1px solid {TOKENS.danger_border}; border-radius: 8px; }}"
+        if self._warning_is_error != is_error:
+            self._warning_is_error = is_error
+            _style_notice(
+                self.warnings_notice, self.warnings_label, self.warnings_icon, is_error=is_error
             )
-            self.warnings_label.setStyleSheet(
-                f"QLabel {{ color: {TOKENS.danger_fg}; font-weight: 500; "
-                f"background: transparent; }}"
-            )
-            self.warnings_icon.setPixmap(pixmap("warning", color=TOKENS.danger_fg, size=16))
-        else:
-            self.warnings_notice.setStyleSheet("")
-            self.warnings_label.setStyleSheet("")
-            self.warnings_icon.setPixmap(pixmap("warning", color=TOKENS.notice_fg, size=16))
         self.warnings_notice.setVisible(visible and bool(text.strip()))
 
     def set_results_summary(
@@ -554,36 +575,49 @@ class TableStagePage(QWidget):
         failed: int,
         cancelled: int,
         skipped: int,
+        skipped_with_warnings: int = 0,
     ) -> None:
         """Populate truthful outcome counts and headline on the Results banner."""
         total = completed + warnings + failed + cancelled + skipped
         if total == 0:
             headline = "No plans were executed"
-            icon_name, icon_color = "info", TOKENS.muted
+            status_icon = ("info", "muted")
+        elif skipped == total and not skipped_with_warnings:
+            headline = "1 plan skipped" if total == 1 else f"All {total} plans skipped"
+            status_icon = ("info", "muted")
         elif failed > 0 and (completed + warnings) == 0:
             headline = f"Batch failed ({failed} failed)"
-            icon_name, icon_color = "warning", TOKENS.danger_fg
+            status_icon = ("warning", "danger_fg")
         elif cancelled > 0 and failed == 0 and (completed + warnings) == 0:
             headline = f"Batch cancelled ({cancelled} cancelled)"
-            icon_name, icon_color = "stop", TOKENS.muted
+            status_icon = ("stop", "muted")
         elif failed > 0:
             noun = "plan" if failed == 1 else "plans"
             headline = f"Finished with {failed} failed {noun}"
-            icon_name, icon_color = "warning", TOKENS.danger_fg
+            status_icon = ("warning", "danger_fg")
         elif cancelled > 0:
             headline = f"Stopped early ({cancelled} cancelled)"
-            icon_name, icon_color = "warning", TOKENS.notice_fg
+            status_icon = ("warning", "notice_fg")
+        elif skipped_with_warnings:
+            count = skipped_with_warnings + warnings
+            headline = f"{count} {'plan needs' if count == 1 else 'plans need'} QA review"
+            status_icon = ("warning", "notice_fg")
         elif warnings > 0:
             noun = "warning" if warnings == 1 else "warnings"
             headline = f"Completed with {warnings} {noun}"
-            icon_name, icon_color = "warning", TOKENS.notice_fg
+            status_icon = ("warning", "notice_fg")
         else:
-            noun = "plan" if total == 1 else "plans"
-            headline = f"All {total} {noun} completed"
-            icon_name, icon_color = "circle-check", TOKENS.success_fg
+            if skipped:
+                headline = f"{completed} completed, {skipped} skipped"
+            else:
+                headline = "1 plan completed" if total == 1 else f"All {total} plans completed"
+            status_icon = ("circle-check", "success_fg")
 
         self.results_headline.setText(headline)
-        self.results_status_icon.setPixmap(pixmap(icon_name, color=icon_color, size=18))
+        self._results_icon = status_icon
+        self._has_completed_plans = completed > 0
+        self._has_skipped_warnings = skipped_with_warnings > 0
+        self._refresh_result_status()
 
         def _update_pill(pill: QLabel, count: int, label: str, *, always: bool = False) -> None:
             if count > 0 or always:
@@ -596,8 +630,28 @@ class TableStagePage(QWidget):
         _update_pill(self.pill_warnings, warnings, "with warnings")
         _update_pill(self.pill_failed, failed, "failed")
         _update_pill(self.pill_cancelled, cancelled, "cancelled")
-        _update_pill(self.pill_skipped, skipped, "skipped")
+        skipped_label = (
+            f"skipped ({skipped_with_warnings} with warnings)"
+            if skipped_with_warnings else "skipped"
+        )
+        _update_pill(self.pill_skipped, skipped, skipped_label)
         self.retry_failed_btn.setVisible(failed > 0)
+
+    def _refresh_result_status(self) -> None:
+        t = tokens()
+        if self._has_skipped_warnings:
+            _style_metric_pill(self.pill_skipped, t.notice_bg, t.notice_border, t.notice_fg)
+        else:
+            _style_metric_pill(self.pill_skipped, t.soft_surface, t.border, t.ink_secondary)
+        if self._has_completed_plans:
+            _style_metric_pill(self.pill_completed, t.success_bg, t.success_border, t.success_fg)
+        else:
+            _style_metric_pill(self.pill_completed, t.soft_surface, t.border, t.ink_secondary)
+        if self._results_icon is not None:
+            name, color_role = self._results_icon
+            self.results_status_icon.setPixmap(
+                pixmap(name, color=getattr(t, color_role), size=18)
+            )
 
 
 class SetupStagePage(QWidget):
@@ -634,24 +688,16 @@ class SetupStagePage(QWidget):
         # always visible without scrolling whenever Run is disabled.
         self.validation_banner = QFrame(self)
         self.validation_banner.setObjectName("notice")
-        self.validation_banner.setStyleSheet(
-            f"QFrame#notice {{ background-color: {TOKENS.danger_bg}; "
-            f"border: 1px solid {TOKENS.danger_border}; border-radius: 8px; }}"
-        )
         vb_layout = QHBoxLayout(self.validation_banner)
         vb_layout.setContentsMargins(14, 10, 12, 10)
         vb_layout.setSpacing(10)
 
-        vb_icon = QLabel(self.validation_banner)
-        vb_icon.setPixmap(pixmap("warning", color=TOKENS.danger_fg, size=16))
-        vb_layout.addWidget(vb_icon, 0, Qt.AlignmentFlag.AlignTop)
+        self._validation_icon = QLabel(self.validation_banner)
+        vb_layout.addWidget(self._validation_icon, 0, Qt.AlignmentFlag.AlignTop)
 
         self.validation_label = QLabel("", self.validation_banner)
         self.validation_label.setObjectName("dangerText")
         self.validation_label.setWordWrap(True)
-        self.validation_label.setStyleSheet(
-            f"QLabel {{ color: {TOKENS.danger_fg}; font-weight: 500; background: transparent; }}"
-        )
         vb_layout.addWidget(self.validation_label, 1)
 
         self.fix_tcu_btn = QPushButton("Open installation settings", self.validation_banner)
@@ -666,6 +712,13 @@ class SetupStagePage(QWidget):
         # ResourcePanel owns its own single internal scroll area.
         self.resource_panel.setParent(self)
         layout.addWidget(self.resource_panel, 1)
+
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        _style_notice(
+            self.validation_banner, self.validation_label, self._validation_icon, is_error=True
+        )
 
     def set_validation_message(self, message: str, *, show_engine_action: bool = False) -> None:
         cleaned = message.strip()
@@ -723,7 +776,6 @@ class EngineSettingsDialog(QDialog):
 
         self.ras_browse_btn = QPushButton("Browse...", inst_card)
         self.ras_browse_btn.setObjectName("secondary")
-        self.ras_browse_btn.setIcon(icon("folder-open", color=TOKENS.muted, size=15))
         self.ras_browse_btn.setIconSize(QSize(15, 15))
         self.ras_browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.ras_browse_btn.setAccessibleName("Browse for Ras.exe")
@@ -770,77 +822,99 @@ class EngineSettingsDialog(QDialog):
         btn_row.addWidget(self.done_btn)
         root.addLayout(btn_row)
 
+        self.refresh_theme()
 
-RECENT_PROJECTS_STYLESHEET = """
-QPushButton#quiet[welcomeRole="clearRecents"] {
+    def refresh_theme(self) -> None:
+        self.ras_browse_btn.setIcon(icon("folder-open", color=tokens().muted, size=15))
+
+    def event(self, event: QEvent) -> bool:
+        handled = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest:
+            # The default minimum height can clip wrapped TCU details when they change.
+            layout = self.layout()
+            if layout is not None:
+                width = max(self.minimumWidth(), layout.totalMinimumSize().width())
+                height = layout.totalHeightForWidth(width)
+                if height > 0 and height != self.minimumHeight():
+                    self.setMinimumHeight(height)
+        return handled
+
+
+def recent_projects_stylesheet() -> str:
+    t = tokens()
+    return f"""
+QPushButton#quiet[welcomeRole="clearRecents"] {{
     font-size: 12px;
     min-height: 26px;
     padding: 0px 8px;
-}
+}}
 
-QFrame#surface[welcomeRole="recentList"] {
-    background-color: #FFFFFF;
-    border: 1px solid #DCE5EB;
+QFrame#surface[welcomeRole="recentList"] {{
+    background-color: {t.surface};
+    border: 1px solid {t.border};
     border-radius: 10px;
-}
+}}
 
-QPushButton#recentProjectRow {
+QPushButton#recentProjectRow {{
     background-color: transparent;
-    border: none;
+    border: 1px solid transparent;
     border-radius: 0px;
     text-align: left;
     padding: 0px;
     min-height: 36px;
-}
+}}
 
-QPushButton#recentProjectRow:hover {
-    background-color: #F4F8FA;
-    border: none;
-}
+QPushButton#recentProjectRow:hover {{
+    background-color: {t.quiet_hover};
+}}
 
-QPushButton#recentProjectRow:pressed {
-    background-color: #EAF2F5;
-    border: none;
-}
-
-QPushButton#recentProjectRow:focus {
-    background-color: #F0F7F7;
-    border: none;
+QPushButton#recentProjectRow:focus {{
+    background-color: {t.accent_soft};
+    border-color: {t.accent};
     outline: none;
-}
+}}
 
-QPushButton#recentProjectRow:disabled {
+QPushButton#recentProjectRow:pressed {{
+    background-color: {t.quiet_pressed};
+}}
+
+QPushButton#recentProjectRow:disabled {{
     background-color: transparent;
-    border: none;
-}
+    border-color: transparent;
+}}
 
-QPushButton#recentProjectRow[rowPos="first"] {
+QPushButton#recentProjectRow[rowPos="first"] {{
     border-top-left-radius: 9px;
     border-top-right-radius: 9px;
-}
+}}
 
-QPushButton#recentProjectRow[rowPos="last"] {
+QPushButton#recentProjectRow[rowPos="last"] {{
     border-bottom-left-radius: 9px;
     border-bottom-right-radius: 9px;
-}
+}}
 
-QPushButton#recentProjectRow[rowPos="only"] {
+QPushButton#recentProjectRow[rowPos="only"] {{
     border-radius: 9px;
-}
+}}
 
-QFrame#recentRowDivider {
-    background-color: #EEF3F6;
+QFrame#recentRowDivider {{
+    background-color: {t.divider};
     border: none;
     max-height: 1px;
     min-height: 1px;
-}
+}}
 
-QLabel#recentProjectName {
-    color: #142D43;
+QLabel#recentProjectName {{
+    color: {t.ink};
     font-size: 13px;
     font-weight: 600;
     background: transparent;
-}
+}}
+
+QPushButton#recentProjectRow:disabled QLabel#recentProjectName,
+QPushButton#recentProjectRow:disabled QLabel#muted {{
+    color: {t.disabled_fg};
+}}
 """
 
 
@@ -866,10 +940,9 @@ class RecentProjectRow(QPushButton):
         layout.setContentsMargins(14, 4, 14, 4)
         layout.setSpacing(12)
 
-        badge = QLabel(self)
-        badge.setPixmap(icon("file", color=TOKENS.accent, size=16).pixmap(QSize(16, 16)))
-        badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._file_icon = QLabel(self)
+        self._file_icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self._file_icon, 0, Qt.AlignmentFlag.AlignVCenter)
 
         for text, role, stretch in (
             (path.name, "recentProjectName", 2),
@@ -881,12 +954,17 @@ class RecentProjectRow(QPushButton):
             label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             layout.addWidget(label, stretch)
 
-        chevron = QLabel(self)
-        chevron.setPixmap(icon("chevron-right", color="#7B91A0", size=16).pixmap(QSize(16, 16)))
-        chevron.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        layout.addWidget(chevron, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._chevron_icon = QLabel(self)
+        self._chevron_icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self._chevron_icon, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.clicked.connect(self._emit_selected)
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        t = tokens()
+        self._file_icon.setPixmap(pixmap("file", color=t.accent, size=16))
+        self._chevron_icon.setPixmap(pixmap("chevron-right", color=t.muted, size=16))
 
     @property
     def project_path(self) -> Path:
@@ -935,7 +1013,6 @@ class ProjectDialog(QDialog):
 
         self.project_browse_btn = QPushButton("Browse...", self)
         self.project_browse_btn.setObjectName("secondary")
-        self.project_browse_btn.setIcon(icon("folder-open", color=TOKENS.muted, size=15))
         self.project_browse_btn.setIconSize(QSize(15, 15))
         self.project_browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.project_browse_btn.setAccessibleName("Browse for HEC-RAS project file")
@@ -944,7 +1021,6 @@ class ProjectDialog(QDialog):
 
         self._recent_rows: list[RecentProjectRow] = []
         self._recent_section = QWidget(self)
-        self._recent_section.setStyleSheet(RECENT_PROJECTS_STYLESHEET)
         recent_layout = QVBoxLayout(self._recent_section)
         recent_layout.setContentsMargins(0, 2, 0, 0)
         recent_layout.setSpacing(4)
@@ -985,7 +1061,6 @@ class ProjectDialog(QDialog):
 
         self.reload_btn = QPushButton("Reload current", self)
         self.reload_btn.setObjectName("secondary")
-        self.reload_btn.setIcon(icon("refresh", color=TOKENS.muted, size=15))
         self.reload_btn.setIconSize(QSize(15, 15))
         self.reload_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reload_btn.setAccessibleName("Reload HEC-RAS project")
@@ -1006,6 +1081,16 @@ class ProjectDialog(QDialog):
         btn_row.addWidget(self.load_btn)
 
         root.addLayout(btn_row)
+
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        t = tokens()
+        self.project_browse_btn.setIcon(icon("folder-open", color=t.muted, size=15))
+        self.reload_btn.setIcon(icon("refresh", color=t.muted, size=15))
+        self._recent_section.setStyleSheet(recent_projects_stylesheet())
+        for row in self._recent_rows:
+            row.refresh_theme()
 
     def recent_project_rows(self) -> list[RecentProjectRow]:
         return list(self._recent_rows)
@@ -1112,8 +1197,6 @@ class RunLogDialog(QDialog):
 def build_footer_divider(parent: QWidget) -> QFrame:
     """Create a subtle vertical divider separating distinct footer action groups."""
     div = QFrame(parent)
+    div.setObjectName("footerDivider")
     div.setFixedSize(1, 22)
-    div.setStyleSheet(
-        f"QFrame {{ background-color: {QColor(TOKENS.border).name()}; border: none; }}"
-    )
     return div

@@ -45,7 +45,7 @@ Requires Windows 10 or 11 (64-bit) and HEC-RAS installed separately.
 
 ## Storage & Outputs
 
-Each **Working copy** batch creates one full project copy with terrain in a fresh output folder, leaving the source intact. Scratch files clean up automatically while retaining failed workers or recovery files on error. Skipped plans point to their verified source HDFs. Explicit **In-place copy-back** can publish verified results back when confirmed.
+Each **Working copy** batch that runs plans creates one full project copy with terrain in a fresh output folder, leaving the source intact. If Smart Skip verifies every plan, the output folder contains just the manifest. Skipped plans point to their source HDFs and retain any QA warnings. Scratch files clean up automatically while retaining failed workers or recovery files on error. Explicit **In-place copy-back** can publish verified results back when confirmed.
 
 ## Documentation
 

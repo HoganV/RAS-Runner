@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import ctypes
 import logging
 import os
 import re
 import shutil
-import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -18,6 +16,7 @@ from typing import Any
 import pandas as pd
 from ras_commander import RasPlan, RasPrj, init_ras_project
 
+from ras_parallel_runner.engine._file_use import is_file_write_locked as _is_file_write_locked
 from ras_parallel_runner.engine._workspace_fs import MapperTerrain, safe_rmtree, stale_input_reason
 from ras_parallel_runner.engine.external_inputs import terrain_dependencies
 from ras_parallel_runner.models.plan import (
@@ -30,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 _PROJ_TITLE_RE = re.compile(r"^\s*Proj Title\s*=\s*(.*)$", re.IGNORECASE | re.MULTILINE)
 _STAGED_TEXT_SUFFIX_RE = re.compile(r"^\.[pgufqs]\d{2,3}$", re.IGNORECASE)
+_PLAN_FILE_SUFFIX_RE = re.compile(r"^\.p\d{2,3}$", re.IGNORECASE)
 _CLOUD_DIR_TOKENS = (
     "onedrive",
     "sharepoint",
@@ -199,6 +199,7 @@ class _FileRefAudit:
     dormant_dss: list[str] = field(default_factory=list)
     active_restart: list[str] = field(default_factory=list)
     dormant_restart: list[str] = field(default_factory=list)
+    prior_ws: str = ""
     other_inputs: list[str] = field(default_factory=list)
     raster_folders: list[str] = field(default_factory=list)
     unset_inputs: list[str] = field(default_factory=list)
@@ -330,8 +331,8 @@ def _extract_dss_and_restart_refs(
     dormant_dss: list[str] = []
     restart_entries: list[str] = []
     use_restart: bool | None = None
-    use_prior_ws = False
-    prior_ws = ""
+    use_prior_ws: bool | None = None
+    prior_ws_filename = ""
     met_fields: dict[str, dict[str, str]] = {}
     met_modes: dict[str, bool | None] = {}
 
@@ -393,9 +394,9 @@ def _extract_dss_and_restart_refs(
                     val = file_path.with_suffix(".dss").name
             section_dss.setdefault(key_cf.removesuffix("dss file"), []).append(val)
         elif key_cf == "use prior ws":
-            use_prior_ws = _parse_hecras_bool(val) is True
+            use_prior_ws = _parse_hecras_bool(val)
         elif key_cf == "prior ws filename":
-            prior_ws = val
+            prior_ws_filename = "" if val.casefold() in _PLACEHOLDER_REF_VALUES else val
         elif key_cf == "use restart":
             parsed_restart_flag = _parse_hecras_bool(val)
             if parsed_restart_flag is not None:
@@ -409,13 +410,15 @@ def _extract_dss_and_restart_refs(
     other_inputs: list[str] = []
     raster_folders: list[str] = []
     unset_inputs: list[str] = []
+    # Restart takes precedence. Without the legacy Use Prior WS flag, the
+    # filename itself selects prior water surface (Prior WS Profile is optional).
+    prior_ws_selected = use_restart is not True and (
+        use_prior_ws is True or (use_prior_ws is None and bool(prior_ws_filename))
+    )
     if use_restart and not restart_entries:
         unset_inputs.append("Restart Filename")
-    if use_prior_ws:
-        if prior_ws and prior_ws.casefold() not in _PLACEHOLDER_REF_VALUES:
-            other_inputs.append(prior_ws)
-        else:
-            unset_inputs.append("Prior WS Filename")
+    if prior_ws_selected and not prior_ws_filename:
+        unset_inputs.append("Prior WS Filename")
     for category, fields in met_fields.items():
         mode = fields.get("mode", "gridded").casefold()
         if met_modes.get(category) is False or mode != "gridded":
@@ -438,7 +441,7 @@ def _extract_dss_and_restart_refs(
         if not found and source and met_modes.get(category) is True:
             unset_inputs.append(f"Gridded {category} input")
 
-    if use_restart is False:
+    if use_restart is False or prior_ws_selected:
         active_restart: list[str] = []
         dormant_restart = restart_entries
     else:
@@ -450,6 +453,7 @@ def _extract_dss_and_restart_refs(
         dormant_dss=dormant_dss,
         active_restart=active_restart,
         dormant_restart=dormant_restart,
+        prior_ws=prior_ws_filename if prior_ws_selected else "",
         other_inputs=other_inputs,
         raster_folders=raster_folders,
         unset_inputs=unset_inputs,
@@ -537,64 +541,6 @@ def _current_terrain_inventory(project_prj: Path) -> tuple[frozenset[Path], Mapp
     return frozenset(paths), audit.mapper
 
 
-def _is_file_write_locked(path: Path) -> bool:
-    """Check whether ``path`` is currently locked against writing by another process.
-
-    Read-only probe: never writes bytes or alters file modification time.
-    """
-    if not path.is_file():
-        return False
-
-    if sys.platform == "win32":
-        try:
-            from ctypes import wintypes
-
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            create_file = kernel32.CreateFileW
-            create_file.argtypes = [
-                wintypes.LPCWSTR,
-                wintypes.DWORD,
-                wintypes.DWORD,
-                ctypes.c_void_p,
-                wintypes.DWORD,
-                wintypes.DWORD,
-                wintypes.HANDLE,
-            ]
-            create_file.restype = wintypes.HANDLE
-
-            close_handle = kernel32.CloseHandle
-            close_handle.argtypes = [wintypes.HANDLE]
-            close_handle.restype = wintypes.BOOL
-
-            generic_write = 0x40000000
-            file_share_read = 0x00000001
-            open_existing = 3
-            file_attribute_normal = 0x80
-            invalid_handle = ctypes.c_void_p(-1).value
-            error_sharing_violation = 32
-            error_lock_violation = 33
-
-            handle = create_file(
-                str(path),
-                generic_write,
-                file_share_read,
-                None,
-                open_existing,
-                file_attribute_normal,
-                None,
-            )
-            if handle == invalid_handle:
-                err = ctypes.get_last_error()
-                return err in (error_sharing_violation, error_lock_violation)
-            close_handle(handle)
-            return False
-        except Exception as exc:
-            logger.debug("Write-lock probe failed for %s: %s", path, exc)
-            return False
-
-    return False
-
-
 def _dedupe_preserve_order(items: list[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
@@ -674,6 +620,13 @@ def _audit_required_file(
     return False
 
 
+def prior_ws_candidates(prior: Path) -> tuple[Path, ...]:
+    """A prior solution can name a result directly or a plan with modern/legacy results."""
+    if not _PLAN_FILE_SUFFIX_RE.fullmatch(prior.suffix):
+        return (prior,)
+    return prior, prior.with_name(prior.name + ".hdf"), prior.with_suffix(f".o{prior.suffix[2:]}")
+
+
 def _audit_embedded_references(
     file_path: Path,
     *,
@@ -719,6 +672,12 @@ def _audit_embedded_references(
             has_missing = True
         if resolved is not None and resolved.is_file():
             staleness_inputs.append(resolved)
+
+    if refs.prior_ws:
+        prior, missing = _classify_path_reference(refs.prior_ws, file_path.name, audit)
+        has_missing |= missing
+        if prior is not None and not missing:
+            staleness_inputs.extend(path for path in prior_ws_candidates(prior) if path.is_file())
 
     for ref in refs.raster_folders:
         folder, missing = _classify_path_reference(ref, file_path.name, audit, directory=True)
@@ -823,11 +782,16 @@ def _inspect_existing_plan_hdf(
         return
 
     plan.hdf_file = hdf_candidate
-    if _is_file_write_locked(hdf_candidate):
-        locked_hdf_files.append(hdf_candidate)
+    try:
+        if _is_file_write_locked(hdf_candidate):
+            locked_hdf_files.append(hdf_candidate)
+            audit.warnings.append(
+                f"Result file {hdf_candidate.name} (plan {plan.plan_tag}) appears "
+                "write-locked or blocked from replacement by another process (e.g., RAS Mapper)."
+            )
+    except OSError as exc:
         audit.warnings.append(
-            f"Result file {hdf_candidate.name} (plan {plan.plan_tag}) appears "
-            "write-locked by another process (e.g., open in RASMapper)."
+            f"Cannot verify in-place replacement access for {hdf_candidate.name}: {exc}"
         )
 
     from ras_parallel_runner.engine import hdf_qa  # type: ignore[attr-defined]

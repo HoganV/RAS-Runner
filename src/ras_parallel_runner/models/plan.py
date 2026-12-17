@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 
@@ -36,21 +37,48 @@ def metric_needs_review(value: float | None, limit: float) -> bool:
     return value is not None and (not math.isfinite(value) or abs(value) > limit)
 
 
-def format_wsel_number(value: float | None) -> str:
-    """Format a numeric WSEL error value with at least 4 fractional places."""
+def format_error_number(value: float | None, *, suffix: str = "") -> str:
+    """Display hydraulic errors to six decimal places, suppressing sub-resolution noise."""
     if value is None or not math.isfinite(value):
         return "--"
-    if value == 0.0:
-        return "0.0000"
-    if abs(value) >= 10.0:
-        return f"{value:.4f}"
-    text = f"{value:.6g}"
-    if "e" in text or "E" in text:
-        return text
-    whole, _dot, frac = text.partition(".")
-    if len(frac) < 4:
-        return f"{whole}.{frac.ljust(4, '0')}"
-    return text
+    if abs(value) < 0.000001:
+        value = 0.0
+    return f"{value:.6f}{suffix}"
+
+
+def format_volume_error(value: float | None, *, limit: float | None = None) -> str:
+    """Format the signed percentage independently of the caller's warning limit."""
+    return format_error_number(value, suffix="%")
+
+
+def format_wsel_number(value: float | None) -> str:
+    """Format a WSEL error without its project-specific length unit."""
+    return format_error_number(value)
+
+
+def format_limit(limit: float) -> str:
+    """Keep configured thresholds exact, including ones smaller than display precision."""
+    return f"{Decimal(str(limit)):f}"
+
+
+def format_volume_limit(limit: float) -> str:
+    """Show the exact warning limit, with two decimal places when possible."""
+    text = f"{limit:.2f}"
+    return f"{text if float(text) == limit else format_limit(limit)}%"
+
+
+def format_error_warning(
+    label: str, value: float | None, limit: float, *, unit: str = ""
+) -> str:
+    """Describe a flagged magnitude without claiming that two equal numbers differ."""
+    if value is None or not math.isfinite(value):
+        return f"non-finite {label}"
+    suffix = f" {unit}" if unit and unit != "%" else unit
+    threshold = format_volume_limit(limit) if unit == "%" else format_limit(limit) + suffix
+    magnitude = format_error_number(abs(value))
+    if float(magnitude) <= limit:
+        return f"{label} exceeded {threshold} before rounding"
+    return f"{label} {magnitude}{suffix} exceeded {threshold}"
 
 
 @dataclass
@@ -72,6 +100,8 @@ class PlanQaMetrics:
     unsteady_seconds: float | None = None
     postprocess_seconds: float | None = None
     max_iterations: int | None = None
+    # Captures the batch classifier's verdict even when execution was skipped.
+    has_warnings: bool = False
 
 
 @dataclass
@@ -122,3 +152,9 @@ class PlanJob:
     @property
     def plan_number(self) -> str:
         return self.descriptor.plan_number
+
+    @property
+    def needs_review(self) -> bool:
+        return self.state is PlanState.COMPLETED_WITH_WARNINGS or (
+            self.state is PlanState.SKIPPED and self.qa.has_warnings
+        )

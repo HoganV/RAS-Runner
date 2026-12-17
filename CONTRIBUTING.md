@@ -46,9 +46,12 @@ All automated checks below run without a HEC-RAS installation:
 # Lint (matches CI)
 .\.venv\Scripts\ruff.exe check src tests packaging
 
-# Offscreen unit & GUI tests (tests/conftest.py defaults QT_QPA_PLATFORM=offscreen)
+# Offscreen unit, GUI and simulated solver tests
 $env:QT_QPA_PLATFORM = "offscreen"
 .\.venv\Scripts\python.exe -m pytest -m "not integration"
+
+# Just the Windows process and publication scenarios
+.\.venv\Scripts\python.exe -m pytest -m simulated_ras -v
 
 # Source self-test (offscreen)
 New-Item -ItemType Directory -Path build -Force | Out-Null
@@ -57,11 +60,78 @@ New-Item -ItemType Directory -Path build -Force | Out-Null
 
 Focused unit suites live under `tests/unit/` (for example, `test_ui_workflow.py`, `test_ui_main_window.py`, `test_plan_table_filters.py`, `test_batch_workflow.py`, `test_experiments.py`, and `test_remote.py`).
 
-**CI never runs a real HEC-RAS solver.** `.github/workflows/ci.yml` runs Windows unit tests (`ruff`, offscreen `pytest -m "not integration"`, and source `--self-test`) on Python 3.12 and 3.14, plus a Windows frozen EXE smoke build on Python 3.14 (`.\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean`) for PRs/pushes to `main` and manual `workflow_dispatch`.
+### Coverage and property tests
+
+After syncing the `dev` extra, run these commands from the repository root.
+
+```powershell
+uv run --no-sync pytest -m "not integration" --cov --cov-config=pyproject.toml --cov-report=term --cov-report=html:build/coverage/html
+Start-Process build/coverage/html/index.html
+
+uv run --no-sync pytest tests/unit/test_properties.py --hypothesis-show-statistics
+```
+
+Coverage includes all of `src/ras_parallel_runner`, including unimported modules, threads
+and multiprocessing workers that exit normally. The total combines executed statements
+and branch outcomes. The separate application self-test and real solver runs are outside
+this measurement. There is no minimum coverage gate.
+
+Both Windows CI jobs publish a per-file table in the job summary and a
+`coverage-windows-py<version>` artifact for 14 days. Extract the archive and open
+`html/index.html` to explore missed lines and branches. The archive also contains
+`pytest.xml` (JUnit results), `coverage.xml` and `coverage.json`. Compare runs on
+the same OS and Python version.
+
+Hypothesis generates CPU topologies, plan selections, workspace reuse sequences,
+simulation dates and solver timestamps. If it finds a failure, rerun the reported
+test and keep the smallest reproducing input as an `@example` when fixing the bug.
+
+### Source integrity
+
+In a working-copy test, call the `watch_source` fixture with the **directory** of
+the finished input project before loading or running it. Register external input
+directories separately. Pytest checks each tree at teardown, including on failure.
+The snapshot records relative paths, empty directories and streaming SHA-256
+digests. It rejects links and reports added, removed and modified paths. Renames
+appear as a removal and an addition. The check compares final contents, so it
+cannot detect temporary edits restored before teardown or metadata-only changes.
+
+For in-place tests, compare `snapshot_tree` results from `tests/source_integrity.py`
+and explicitly account for the selected outputs allowed to change. These helpers
+run only in tests and add no hashing overhead to normal simulations.
+
+### Continuous integration and solver validation
+
+**CI runs without a HEC-RAS installation.** Every PR, manual dispatch and push to
+`main`, a numeric version branch (e.g. `0.1.2`) or `release/**` gets all three
+Windows checks. Pushes to `feature/**`, `fix/**` and `bugfix/**` run the two
+Python jobs. Both run lint, offscreen `pytest -m "not integration"` and the source
+`--self-test`. CI fails if no simulator cases run or any of them skip.
+
+`tests/simulated/` builds `RprSim.exe` once per pytest session in a temporary
+directory. It receives the staged `-c` command from the production worker via
+RAS Commander. Tests use synthetic projects, progress files and HDFs, and wait
+for live progress before releasing or cancelling concurrent plans. They exercise
+Windows Job Object cleanup and real file sharing. The distinct executable name
+keeps the fixture separate from installed versions. It does not test hydraulic
+accuracy, native dialogs or cooperative cancellation specific to `Ras.exe`.
+
+**Merge protection is a separate GitHub setting.** Once the workflow is present
+on a candidate branch, include that branch in the repository's **Main Windows CI**
+ruleset (Settings → Rules → Rulesets). Require the branch to be up to date and
+select these checks from GitHub Actions:
+
+- `Windows Unit Tests (Python 3.12)`
+- `Windows Unit Tests (Python 3.14)`
+- `Windows Frozen EXE Smoke (Python 3.14)`
 
 For opt-in local tests against a real HEC-RAS installation (`tests/integration/test_parallel_real_ras.py` and `tests/integration/test_real_ras_windows_scenarios.py`), see [Windows validation](docs/windows-validation.md). Keep all local validation outputs under git-ignored `_scratch/`.
 
 ## Packaging (Windows Portable Build)
+
+For a candidate build on GitHub, choose **Actions → CI → Run workflow** and select the candidate branch.
+After all three Windows jobs pass, download the portable ZIP and its `.sha256` file from the run's
+**Artifacts** section. Manual builds retain both files for 30 days without publishing a release.
 
 `packaging/build_windows.ps1` resolves `uv` via `$env:UV_EXE`, `PATH`, or standard user install locations, runs lint, unit tests, and source `--self-test`, builds `dist\RasParallelRunner\RasParallelRunner.exe`, and verifies the packaged `--self-test`:
 
@@ -78,10 +148,10 @@ For opt-in local tests against a real HEC-RAS installation (`tests/integration/t
 
 ## Pull Requests
 
-1. Branch from an up-to-date `main` (e.g., `feature/<topic>` or `fix/<topic>`).
+1. Branch from an up-to-date `main` or the active release candidate (e.g., `feature/<topic>` or `fix/<topic>`).
 2. Keep changes focused and update tests and documentation alongside code changes.
 3. Run `ruff check src tests packaging` and offscreen `pytest -m "not integration"` locally before pushing.
-4. Open a pull request against `main` and wait for CI checks and review.
+4. Open a pull request against the branch you started from and wait for all three CI checks and review.
 5. Never commit local machine paths, usernames, proprietary models, credentials, or scratch/test outputs.
 
 ## Releases & Rollback (Maintainers)

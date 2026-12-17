@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from ras_parallel_runner.models import AffinityMode
-from ras_parallel_runner.ui.design import TOKENS, apply_design
+from ras_parallel_runner.ui.design import apply_design, tokens
 from ras_parallel_runner.ui.formatting import (
     DEFAULT_VOL_ERROR_PCT_WARN,
     default_wsel_threshold,
@@ -64,6 +64,7 @@ class AdvancedSettingsDialog(QDialog):
         self._wsel_customized = settings.wsel_customized
 
         apply_design(self)
+        t = tokens()
         self.setWindowTitle("Run Settings & QA Thresholds")
         self.setMinimumWidth(540)
 
@@ -91,7 +92,7 @@ class AdvancedSettingsDialog(QDialog):
         qa_header = QHBoxLayout()
         qa_header.setSpacing(8)
         qa_icon = QLabel(qa_card)
-        qa_icon.setPixmap(icon("shield", color=TOKENS.accent, size=17).pixmap(QSize(17, 17)))
+        qa_icon.setPixmap(icon("shield", color=t.accent, size=17).pixmap(QSize(17, 17)))
         qa_icon.setFixedSize(18, 18)
         qa_header.addWidget(qa_icon)
 
@@ -179,7 +180,7 @@ class AdvancedSettingsDialog(QDialog):
         exec_header = QHBoxLayout()
         exec_header.setSpacing(8)
         exec_icon = QLabel(exec_card)
-        exec_icon.setPixmap(icon("settings", color=TOKENS.muted, size=17).pixmap(QSize(17, 17)))
+        exec_icon.setPixmap(icon("settings", color=t.muted, size=17).pixmap(QSize(17, 17)))
         exec_icon.setFixedSize(18, 18)
         exec_header.addWidget(exec_icon)
 
@@ -297,6 +298,8 @@ class AdvancedSettingsDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+        # A minimum based on the narrow layout keeps wrapped help text visible.
+        self.setMinimumHeight(root.totalHeightForWidth(self.minimumWidth()))
 
     def _reset_qa_defaults(self) -> None:
         self.vol_spin.setValue(DEFAULT_VOL_ERROR_PCT_WARN)

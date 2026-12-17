@@ -8,19 +8,21 @@ import threading
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import h5py
 import pytest
 
+from ras_parallel_runner.engine import _file_use
 from ras_parallel_runner.engine import workspace as ws_mod
 from ras_parallel_runner.engine._workspace_fs import (
-    file_digest,
     is_junction,
     is_link_or_junction,
     normalized_real_path,
 )
 from ras_parallel_runner.engine.workspace import (
+    CopybackConflict,
     WorkspaceConsolidationError,
     WorkspaceError,
     WorkspaceManager,
@@ -30,6 +32,7 @@ from ras_parallel_runner.engine.workspace import (
 from ras_parallel_runner.models.config import BatchConfig, OutputMode
 from ras_parallel_runner.models.plan import PlanDescriptor
 
+from ..source_integrity import snapshot_tree
 from .fs_helpers import create_directory_link
 
 _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
@@ -147,14 +150,6 @@ def _make_config(
     )
 
 
-def _tree_digests(root: Path) -> dict[str, str]:
-    digests: dict[str, str] = {}
-    for p in sorted(root.rglob("*")):
-        if p.is_file():
-            digests[p.relative_to(root).as_posix()] = file_digest(p)
-    return digests
-
-
 def _assert_static_asset(slot: Path, destination: Path) -> None:
     if os.name == "nt":
         assert is_junction(slot)
@@ -162,7 +157,7 @@ def _assert_static_asset(slot: Path, destination: Path) -> None:
     else:
         assert slot.is_dir() and not is_link_or_junction(slot)
         assert not slot.samefile(destination)
-        assert _tree_digests(slot) == _tree_digests(destination)
+        assert snapshot_tree(slot) == snapshot_tree(destination)
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +363,7 @@ def test_prepare_rejects_unsafe_model_file_paths(
 def test_stage_uses_dest_junctions_private_dss_and_scoped_geom_cache(tmp_path: Path) -> None:
     src = tmp_path / "src"
     prj = _build_sample_project(src)
-    src_before = _tree_digests(src)
+    src_before = snapshot_tree(src)
 
     dest = tmp_path / "dest"
     scratch = tmp_path / "scratch"
@@ -431,7 +426,7 @@ def test_stage_uses_dest_junctions_private_dss_and_scoped_geom_cache(tmp_path: P
     wm.close()
     assert not wm.run_dir.exists()
     assert dest.is_dir()
-    assert _tree_digests(src) == src_before
+    assert snapshot_tree(src) == src_before
 
 
 def test_local_terrain_cannot_read_raster_outside_private_workspace(tmp_path: Path) -> None:
@@ -649,9 +644,11 @@ def test_consolidate_atomic_failure_preserves_prior_dest_and_worker_slot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
+    watch_source,
 ) -> None:
     src = tmp_path / "src"
     prj = _build_sample_project(src)
+    watch_source(src)
     dest = tmp_path / "dest"
     wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest, compute_sha256=True))
     wm.prepare()
@@ -773,7 +770,7 @@ def test_close_leaves_orphan_worker_slot_intact(tmp_path: Path) -> None:
 def test_concurrent_workers_stage_consolidate_and_cleanup(tmp_path: Path) -> None:
     src = tmp_path / "src"
     prj = _build_sample_project(src)
-    src_before = _tree_digests(src)
+    src_before = snapshot_tree(src)
     dest = tmp_path / "dest"
 
     plan_nums = [f"{i:02d}" for i in range(1, 7)]
@@ -828,7 +825,7 @@ def test_concurrent_workers_stage_consolidate_and_cleanup(tmp_path: Path) -> Non
             assert (dest / f"Coastal.bco{pnum}").read_text(encoding="utf-8") == f"bco {pnum}"
 
     assert (dest / "Boundary.dss").read_bytes() == b"BOUNDARY-DSS-ORIGINAL"
-    assert _tree_digests(src) == src_before
+    assert snapshot_tree(src) == src_before
 
 
 def test_shapefile_prj_in_gis_dir_stays_pure_static_and_empty_dest_allowed(tmp_path: Path) -> None:
@@ -906,7 +903,7 @@ def test_prepare_warns_on_inert_georas_metadata_in_geometry_only(tmp_path: Path)
         "GIS Cross Section Layer=C:\\GIS_data\\Muncie\\muncie.mdb\\XSCutLines\n",
         encoding="utf-8",
     )
-    src_before = _tree_digests(src)
+    src_before = snapshot_tree(src)
 
     dest = tmp_path / "dest"
     wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest))
@@ -920,7 +917,7 @@ def test_prepare_warns_on_inert_georas_metadata_in_geometry_only(tmp_path: Path)
 
     staged = wm.stage(1, PlanDescriptor(plan_number="01", geometry_number="01"))
     assert staged.is_file()
-    assert _tree_digests(src) == src_before
+    assert snapshot_tree(src) == src_before
     wm.cleanup(1)
     wm.close()
 
@@ -954,7 +951,7 @@ def test_prepare_quarantines_external_dxf_filename_in_working_copy_only(tmp_path
         b"DXF OffsetX= 0 \r\n"
     )
     prj.write_bytes(orig_prj_bytes)
-    src_before = _tree_digests(src)
+    src_before = snapshot_tree(src)
 
     dest = tmp_path / "dest"
     wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest))
@@ -967,7 +964,7 @@ def test_prepare_quarantines_external_dxf_filename_in_working_copy_only(tmp_path
 
     # Source .prj MUST remain byte-for-byte identical.
     assert prj.read_bytes() == orig_prj_bytes
-    assert _tree_digests(src) == src_before
+    assert snapshot_tree(src) == src_before
 
     # Working-copy dest and staged worker .prj must clear DXF Filename while preserving CRLF.
     expected_quarantined = orig_prj_bytes.replace(
@@ -1109,7 +1106,7 @@ def test_stage_rerun_from_completed_destination_excludes_prior_outputs(tmp_path:
         (dest1 / artifact).write_bytes(b"PRIOR-OUTPUT")
 
     (dest1 / "run_manifest.json").write_text("{}", encoding="utf-8")
-    dest1_before = _tree_digests(dest1)
+    dest1_before = snapshot_tree(dest1)
     dest2 = tmp_path / "dest2"
     wm2 = WorkspaceManager(_make_config(dest1 / "Coastal.prj", tmp_path / "scratch2", dest2))
     wm2.prepare()
@@ -1149,7 +1146,7 @@ def test_stage_rerun_from_completed_destination_excludes_prior_outputs(tmp_path:
     wm2.cleanup(1)
     wm2.cleanup(2)
     wm2.close()
-    assert _tree_digests(dest1) == dest1_before
+    assert snapshot_tree(dest1) == dest1_before
 
 
 def test_close_retries_already_emptied_orphan_slot_and_removes_run_dir(
@@ -1264,7 +1261,7 @@ def test_close_preserves_nonempty_orphan_slot_and_untracked_or_retained_dirs(
 def test_in_place_publishes_selected_results_and_preserves_the_model(tmp_path: Path) -> None:
     prj = _build_sample_project(tmp_path / "src")
     (prj.parent / "Coastal.g01.hdf").unlink()
-    model = _tree_digests(prj.parent)
+    model = snapshot_tree(prj.parent)
     wm = WorkspaceManager(
         _make_config(
             prj,
@@ -1303,7 +1300,7 @@ def test_in_place_publishes_selected_results_and_preserves_the_model(tmp_path: P
         assert (prj.parent / name).read_bytes() == (slot / name).read_bytes()
     assert not (prj.parent / "Coastal.p02.hdf").exists()
     assert {
-        name: digest for name, digest in _tree_digests(prj.parent).items() if name not in outputs
+        name: digest for name, digest in snapshot_tree(prj.parent).items() if name not in outputs
     } == {name: digest for name, digest in model.items() if name not in outputs}
 
     wm.reset_slot(1)
@@ -1335,6 +1332,66 @@ def test_in_place_rejects_wrong_destination_and_selected_lock(
     wm = WorkspaceManager(_make_config(prj, scratch, selected_plans=["02"], **options))
     wm.prepare()
     wm.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file access")
+def test_in_place_reports_all_denied_outputs_without_changing_permissions(tmp_path: Path) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    cfg = _make_config(
+        prj, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE, in_place_confirmed=True
+    )
+    hdf, bco = prj.with_suffix(".p01.hdf"), prj.with_suffix(".bco01")
+    before = snapshot_tree(prj.parent)
+    hdf.chmod(0o444)
+    try:
+        with bco.open("rb"), pytest.raises(CopybackConflict) as failure:
+            WorkspaceManager(cfg).prepare()
+        assert hdf.name in str(failure.value) and bco.name in str(failure.value)
+        assert not os.access(hdf, os.W_OK)
+        assert not cfg.scratch_root.exists()
+        assert snapshot_tree(prj.parent) == before
+    finally:
+        hdf.chmod(0o666)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows RAS process handles")
+def test_in_place_matches_live_ras_handles_by_project_and_runnable_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    other = _build_sample_project(tmp_path / "other")
+    mapper = prj.with_suffix(".rasmap")
+    files = [other.with_suffix(".rasmap"), prj.with_suffix(".p01.hdf")]
+    proc = SimpleNamespace(
+        info={"name": "RasMapper.exe"}, pid=123,
+        open_files=lambda: [SimpleNamespace(path=str(path)) for path in files],
+    )
+    monkeypatch.setattr(_file_use.psutil, "process_iter", lambda _: [proc])
+    cfg = _make_config(
+        prj, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE, in_place_confirmed=True
+    )
+    wm = WorkspaceManager(cfg)
+    wm.prepare(frozenset({"02"}))  # p01 was skipped; the other Coastal.rasmap is unrelated.
+    try:
+        plan = PlanDescriptor("02")
+        staged = wm.stage(1, plan)
+        staged.with_suffix(".p02.hdf").write_bytes(b"new result")
+        files.append(mapper)
+        with pytest.raises(WorkspaceConsolidationError, match="RasMapper.exe"):
+            wm.consolidate(1, plan)
+        assert not prj.with_suffix(".p02.hdf").exists()
+    finally:
+        wm.cleanup(1)
+        wm.close()
+
+    with pytest.raises(CopybackConflict) as failure:
+        WorkspaceManager(cfg).prepare(frozenset({"02"}))
+    assert str(mapper) in str(failure.value) and "PID 123" in str(failure.value)
+    assert str(other.parent) not in str(failure.value)
+    assert "p01.hdf" not in str(failure.value)
+    working = WorkspaceManager(_make_config(prj, tmp_path / "scratch"))
+    working.prepare()
+    working.close()
 
 
 @pytest.mark.parametrize("failure", ["source edit", "edit during copy", "locked output"])
@@ -1570,7 +1627,7 @@ def test_in_place_rejects_changed_external_boundary_and_keeps_results(tmp_path: 
     external = tmp_path / "boundary.dss"
     external.write_bytes(b"original")
     prj.with_suffix(".u01").write_bytes(b"Use DSS=True\nDSS File=..\\boundary.dss\n")
-    original = _tree_digests(prj.parent)
+    original = snapshot_tree(prj.parent)
     wm = WorkspaceManager(
         _make_config(
             prj, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE,
@@ -1586,7 +1643,7 @@ def test_in_place_rejects_changed_external_boundary_and_keeps_results(tmp_path: 
         wm.consolidate(1, plan)
     wm.cleanup(1)
     wm.close()
-    assert _tree_digests(prj.parent) == original
+    assert snapshot_tree(prj.parent) == original
     (pending,) = (wm.run_dir / "_pending_copyback").glob(f"*/{result.name}")
     assert pending.read_bytes() == b"verified"
 
@@ -1614,7 +1671,7 @@ def test_remote_profile_budgets_and_stages_private_static_copies(
     wm.prepare()
     slot = wm.stage(1, PlanDescriptor("01")).parent
     assert not is_link_or_junction(slot / "Terrain")
-    assert _tree_digests(slot / "Terrain") == _tree_digests(wm.destination / "Terrain")
+    assert snapshot_tree(slot / "Terrain") == snapshot_tree(wm.destination / "Terrain")
     wm.cleanup(1)
     wm.close()
 
@@ -1652,3 +1709,207 @@ def test_in_place_rerun_excludes_old_dss_exports_but_keeps_restart_inputs(tmp_pa
     assert restart.read_bytes() == b"input restart"
     wm.cleanup(1)
     wm.close()
+
+
+@pytest.mark.parametrize("mode", list(OutputMode))
+def test_timestamped_restarts_are_scoped_to_the_producing_plan(
+    tmp_path: Path, mode: OutputMode, watch_source,
+) -> None:
+    from ras_commander import RasPlan
+
+    prj = _build_sample_project(tmp_path / "src")
+    output = RasPlan._expected_restart_filename(prj.with_suffix(".p01"), "02JAN1900", "1200")
+    assert output == "Coastal.p01.02JAN1900 1200.rst"
+    protected = "Coastal.p01.01JAN1900 2400.rst"
+    with prj.with_suffix(".u01").open("a") as flow:
+        flow.write(f"Use Restart=-1\nRestart Filename={protected}\n")
+    (prj.parent / protected).write_bytes(b"initial condition")
+    (prj.parent / output).write_bytes(b"stale")
+    if mode is OutputMode.WORKING_COPY:
+        watch_source(prj.parent)
+    wm = WorkspaceManager(_make_config(
+        prj, tmp_path / "scratch", output_mode=mode, in_place_confirmed=True,
+    ))
+    wm.prepare()
+    plan = PlanDescriptor("01", geometry_number="01", input_files=(prj.parent / protected,))
+    slot = wm.stage(1, plan).parent
+    assert not (slot / output).exists()
+    assert (slot / protected).read_bytes() == b"initial condition"
+    (slot / protected).write_bytes(b"worker change")
+    (slot / output).write_bytes(b"replacement")
+    second = "Coastal.p01.03jan1900 0000.RST"
+    (slot / second).write_bytes(b"second output")
+    unrelated = ["Coastal.p02.02JAN1900 1200.rst", "Other.p01.02JAN1900 1200.rst",
+                 "Coastal.p01.user notes.rst"]
+    for filename in unrelated:
+        (slot / filename).write_bytes(b"unrelated")
+    (slot / "Coastal.p01.hdf").write_bytes(b"verified")
+    wm.consolidate(1, plan)
+    wm.reset_slot(1)
+    wm.close()
+    assert (wm.destination / output).read_bytes() == b"replacement"
+    assert (wm.destination / second).read_bytes() == b"second output"
+    assert (wm.destination / protected).read_bytes() == b"initial condition"
+    assert not any((wm.destination / name).exists() for name in unrelated)
+
+
+@pytest.mark.parametrize("mode", list(OutputMode))
+def test_prior_solution_results_are_available_in_private_slots(
+    tmp_path: Path, mode: OutputMode, watch_source,
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    prj.with_suffix(".u01").write_text(
+        "Use Restart= 0\nPrior WS Filename=Coastal.p02\nPrior WS Profile=PF 1\n"
+    )
+    upstream = [prj.with_suffix(".p02.hdf"), prj.with_suffix(".o02")]
+    for path in upstream:
+        path.write_bytes(b"upstream")
+    if mode is OutputMode.WORKING_COPY:
+        watch_source(prj.parent)
+    wm = WorkspaceManager(_make_config(
+        prj, tmp_path / "scratch", selected_plans=["01"], output_mode=mode, in_place_confirmed=True,
+    ))
+    wm.prepare()
+    plan = PlanDescriptor("01", input_files=tuple(upstream))
+    slot = wm.stage(1, plan).parent
+    for path in upstream:
+        assert (slot / path.name).read_bytes() == b"upstream"
+        (slot / path.name).write_bytes(b"private")
+    assert not (slot / "Coastal.p01.hdf").exists()
+    (slot / "Coastal.p01.hdf").write_bytes(b"verified")
+    wm.consolidate(1, plan)
+    wm.cleanup(1)
+    wm.close()
+    for path in upstream:
+        assert (wm.destination / path.name).read_bytes() == b"upstream"
+
+
+@pytest.mark.parametrize("reference", ["Coastal.p02", "Coastal.p02.hdf"])
+def test_in_place_protects_prior_solution_even_if_producer_is_selected(
+    tmp_path: Path, reference: str, watch_source,
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    prj.with_suffix(".u01").write_text(f"Use Restart=0\nPrior WS Filename={reference}\n")
+    prj.with_suffix(".p02.hdf").write_bytes(b"input")
+    watch_source(prj.parent)
+    wm = WorkspaceManager(_make_config(
+        prj, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE, in_place_confirmed=True,
+    ))
+    with pytest.raises(WorkspaceSafetyError, match="referenced as a model input"):
+        wm.prepare()
+    assert not (tmp_path / "scratch").exists()
+
+
+@pytest.mark.parametrize("mode", list(OutputMode))
+def test_publish_verified_embedded_geometry_as_a_pair(
+    tmp_path: Path, mode: OutputMode, watch_source,
+) -> None:
+    from ras_parallel_runner.engine import geom_dedup
+
+    from .test_geom_dedup import _write_compiled_7x_hdf
+
+    prj = _build_sample_project(tmp_path / "src")
+    prj.with_suffix(".c01").unlink()
+    old = prj.with_suffix(".g01.hdf")
+    _write_compiled_7x_hdf(old, include_xsec_tables=False)
+    prj.with_suffix(".x01").write_bytes(b"old")
+    if mode is OutputMode.WORKING_COPY:
+        watch_source(prj.parent)
+    wm = WorkspaceManager(_make_config(
+        prj, tmp_path / "scratch", output_mode=mode, in_place_confirmed=True,
+    ))
+    wm.prepare()
+    plan = PlanDescriptor("01", geometry_number="01")
+    staged = wm.stage(1, plan)
+    _write_compiled_7x_hdf(staged.with_suffix(".g01.hdf"))
+    staged.with_suffix(".x01").write_bytes(b"matched")
+    staged.with_suffix(".p01.hdf").write_bytes(b"verified")
+    wm.consolidate(1, plan)
+    products = geom_dedup._geometry_files(wm.destination / prj.name, "g01")
+    assert not geom_dedup._needs_preprocessing(*products)
+    assert products[1].read_bytes() == staged.with_suffix(".g01.hdf").read_bytes()
+    assert products[3].read_bytes() == b"matched"
+    wm.cleanup(1)
+    wm.close()
+
+
+@pytest.mark.parametrize("failure", ["tables", "association", "xfile", "unchanged_xfile"])
+def test_incomplete_geometry_update_cannot_split_existing_pair(
+    tmp_path: Path, failure: str,
+) -> None:
+    from .test_geom_dedup import _write_compiled_7x_hdf
+
+    prj = _build_sample_project(tmp_path / "src")
+    prj.with_suffix(".c01").unlink()
+    old = prj.with_suffix(".g01.hdf")
+    _write_compiled_7x_hdf(old, include_xsec_tables=False)
+    with h5py.File(old, "a") as geo:
+        geo["Geometry"].attrs["Terrain Filename"] = r".\Terrain\DEM.hdf"
+    if failure == "unchanged_xfile":
+        prj.with_suffix(".x01").write_bytes(b"previous run geometry")
+    before = snapshot_tree(prj.parent)
+    wm = WorkspaceManager(_make_config(
+        prj, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE, in_place_confirmed=True,
+    ))
+    wm.prepare()
+    plan = PlanDescriptor("01", geometry_number="01")
+    staged = wm.stage(1, plan)
+    candidate = staged.with_suffix(".g01.hdf")
+    _write_compiled_7x_hdf(candidate, include_xsec_tables=failure != "tables")
+    if failure != "association":
+        with h5py.File(candidate, "a") as geo:
+            geo["Geometry"].attrs["Terrain Filename"] = r".\Terrain\DEM.hdf"
+    if failure not in {"xfile", "unchanged_xfile"}:
+        staged.with_suffix(".x01").write_bytes(b"new x")
+    staged.with_suffix(".p01.hdf").write_bytes(b"verified")
+    with pytest.raises(WorkspaceConsolidationError, match="geometry"):
+        wm.consolidate(1, plan)
+    assert snapshot_tree(prj.parent) == before
+    wm.cleanup(1)
+    wm.close()
+
+
+@pytest.mark.parametrize("mode", list(OutputMode))
+@pytest.mark.parametrize("original_xfile", [True, False])
+def test_blocked_geometry_pair_publication_restores_previous_products(
+    tmp_path: Path, mode: OutputMode, original_xfile: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from .test_geom_dedup import _write_compiled_7x_hdf
+
+    prj = _build_sample_project(tmp_path / "src")
+    prj.with_suffix(".c01").unlink()
+    _write_compiled_7x_hdf(prj.with_suffix(".g01.hdf"), include_xsec_tables=False)
+    if original_xfile:
+        prj.with_suffix(".x01").write_bytes(b"previous run geometry")
+    wm = WorkspaceManager(_make_config(
+        prj, tmp_path / "scratch", output_mode=mode, in_place_confirmed=True,
+    ))
+    wm.prepare()
+    plan = PlanDescriptor("01", geometry_number="01")
+    staged = wm.stage(1, plan)
+    _write_compiled_7x_hdf(staged.with_suffix(".g01.hdf"))
+    staged.with_suffix(".x01").write_bytes(b"compiled run geometry")
+    staged.with_suffix(".p01.hdf").write_bytes(b"verified")
+    before = snapshot_tree(wm.destination)
+    rename = os.replace
+    geometry = {wm.destination / f"Coastal.{suffix}" for suffix in ("g01.hdf", "x01")}
+    first = None
+
+    def block_second_product(src, dst):
+        nonlocal first
+        if dst in geometry:
+            if first and first != dst:
+                raise PermissionError("blocked geometry product")
+            first = dst
+        rename(src, dst)
+
+    monkeypatch.setattr(os, "replace", block_second_product)
+    with pytest.raises(WorkspaceConsolidationError, match="blocked geometry product"):
+        wm.consolidate(1, plan)
+    assert snapshot_tree(wm.destination) == before
+    wm.cleanup(1)
+    wm.close()
+    (recovery,) = (wm.run_dir / "_pending_copyback").iterdir()
+    assert (recovery / "Coastal.x01").read_bytes() == b"compiled run geometry"
+    assert (recovery / "Coastal.g01.hdf").is_file()
+    assert (recovery / "Coastal.p01.hdf").read_bytes() == b"verified"

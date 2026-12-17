@@ -6,7 +6,7 @@ import logging
 import math
 import re
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, NamedTuple
 
 import h5py
@@ -16,7 +16,12 @@ from ras_commander.hdf import HdfResultsPlan
 from ras_commander.results import ResultsParser
 
 from ras_parallel_runner.models import BatchConfig, PlanQaMetrics, PlanState
-from ras_parallel_runner.models.plan import format_wsel_number, metric_needs_review
+from ras_parallel_runner.models.plan import (
+    format_error_warning,
+    format_volume_error,
+    format_wsel_number,
+    metric_needs_review,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +29,18 @@ __all__ = ["DEFAULT_TAIL_LINES", "inspect_hdf", "classify_qa"]
 
 DEFAULT_TAIL_LINES = 40
 _COMPUTE_MESSAGES_PATH = "Results/Summary/Compute Messages (text)"
+_PLAN_INFORMATION_PATH = "Plan Data/Plan Information"
+_PLAN_FILENAME_RE = re.compile(r".+\.p[0-9]{2}", re.IGNORECASE)
+_PLAN_HEADER_START_RE = re.compile(r"Plan:\s*'.*?'\s*\(", re.IGNORECASE)
+_VOLUME_ERROR_LABEL_RE = re.compile(
+    r"Overall\s+Volume\s+Accounting\s+Error\s+as\s+percentage\s*:\s*", re.IGNORECASE
+)
+_VOLUME_ERROR_NUMBER_RE = re.compile(
+    r"[+-]?(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[ed][+-]?[0-9]+)?|nan|inf(?:inity)?)",
+    re.IGNORECASE,
+)
+# Classify malformed text as non-finite while distinguishing it from a reported NaN.
+_MALFORMED_VOLUME_ERROR = float("nan")
 _MAX_WARNING_SNIPPET_CHARS = 160
 _WARNING_LABEL_RE = re.compile(r"^warning\s*:", re.IGNORECASE)
 _EXPECTED_OMP_AFFINITY_NOTICE = (
@@ -141,6 +158,74 @@ def _decode_text(value: Any) -> str:
     if isinstance(value, np.bytes_):
         return bytes(value).decode("utf-8", errors="ignore")
     return str(value)
+
+
+def _plan_basename(value: Any) -> str | None:
+    """Return the plan filename from a scalar Windows or POSIX path, if present."""
+    if isinstance(value, np.ndarray):
+        if value.size != 1:
+            return None
+        value = value.item()
+    if not isinstance(value, (str, bytes)):
+        return None
+    name = PureWindowsPath(_decode_text(value).strip(" \t\r\n\0\"")).name
+    if name.casefold().endswith(".hdf"):
+        name = name[:-4]
+    return name if _PLAN_FILENAME_RE.fullmatch(name) else None
+
+
+def _echoed_plan_basename(line: str) -> str | None:
+    """Parse an exact echoed plan header, including nested filename parentheses."""
+    line = line.strip()
+    if not line.endswith(")"):
+        return None
+    header = _PLAN_HEADER_START_RE.match(line)
+    if header is None:
+        return None
+    depth = 1
+    for index in range(header.end(), len(line)):
+        if line[index] == "(":
+            depth += 1
+        elif line[index] == ")":
+            depth -= 1
+            if depth == 0:
+                if index == len(line) - 1:
+                    return _plan_basename(line[header.end() : index])
+                return None
+    return None
+
+
+def _record_plan_mismatch(
+    expected: str | None,
+    actual: str | None,
+    source: str,
+    failure_reasons: list[str],
+) -> None:
+    if expected is None or actual is None or actual.casefold() == expected.casefold():
+        return
+    reason = _sanitize_single_line(
+        f"plan filename mismatch: {source} identifies {actual!r}, expected {expected!r}",
+        max_chars=240,
+    )
+    if reason not in failure_reasons:
+        failure_reasons.append(reason)
+
+
+def _check_compute_plan_headers(
+    messages: str, expected: str | None, failure_reasons: list[str]
+) -> str:
+    """Verify echoed filenames and keep valid headers out of the diagnostic parser."""
+    lines: list[str] = []
+    for line in messages.splitlines(keepends=True):
+        actual = _echoed_plan_basename(line)
+        if actual is None:
+            lines.append(line)
+            continue
+        _record_plan_mismatch(expected, actual, "compute header", failure_reasons)
+        # ras-commander 0.127 treats an echoed title as a diagnostic when its
+        # filename contains parentheses. Keep the original line in the QA tail.
+        lines.append("\n" if line.endswith(("\r", "\n")) else "")
+    return "".join(lines)
 
 
 def _read_compute_messages(
@@ -284,14 +369,15 @@ def _extract_runtime_from_compute_processes(hdf_path: Path) -> _Runtime:
 
 
 def _extract_runtime_and_vol_from_messages(messages: str) -> tuple[_Runtime, float | None]:
-    """Fallback parser using ``ResultsParser.parse_compute_messages_runtime``."""
+    """Parse legacy runtime and volume metrics from the compute log."""
     if not messages:
         return _Runtime(), None
+    volume_error_pct = _extract_volume_error_from_messages(messages)
     try:
         parsed = ResultsParser.parse_compute_messages_runtime(messages)
     except Exception as exc:
         logger.debug("parse_compute_messages_runtime failed: %s", exc)
-        return _Runtime(), None
+        return _Runtime(), volume_error_pct
 
     unsteady_seconds = _nonnegative_float(parsed.get("runtime_unsteady_compute_seconds"))
     solver_seconds = _nonnegative_float(parsed.get("runtime_complete_process_seconds"))
@@ -303,8 +389,22 @@ def _extract_runtime_and_vol_from_messages(messages: str) -> tuple[_Runtime, flo
     # preprocessed geometry is reused.
     geompre_seconds = _nonnegative_float(parsed.get("runtime_preprocessing_seconds"))
 
-    vol_error_pct = _parse_float(parsed.get("vol_error_percent"), preserve_nonfinite=True)
-    return _Runtime(solver_seconds, geompre_seconds, unsteady_seconds), vol_error_pct
+    return _Runtime(solver_seconds, geompre_seconds, unsteady_seconds), volume_error_pct
+
+
+def _extract_volume_error_from_messages(messages: str) -> float | None:
+    """Read the complete signed legacy value; reject partially numeric values."""
+    result = None
+    for line in messages.splitlines():
+        line = line.lstrip()
+        label = _VOLUME_ERROR_LABEL_RE.match(line)
+        if label is None:
+            continue
+        token = line[label.end() :].strip().removesuffix("%").rstrip()
+        if not _VOLUME_ERROR_NUMBER_RE.fullmatch(token):
+            return _MALFORMED_VOLUME_ERROR
+        result = float(token.lower().replace("d", "e"))
+    return result
 
 
 def _read_runtime(hdf_path: Path, messages: str) -> tuple[_Runtime, float | None]:
@@ -339,15 +439,6 @@ def _sanitize_single_line(text: str, *, max_chars: int = _MAX_WARNING_SNIPPET_CH
     if len(cleaned) <= max_chars:
         return cleaned
     return cleaned[: max_chars - 3].rstrip() + "..."
-
-
-def _format_pct(value: float) -> str:
-    """Format a percentage without rounding small non-zero values to ``0.00%``."""
-    if value == 0.0:
-        return "0.00%"
-    if abs(value) < 0.01:
-        return f"{value:.4g}%"
-    return f"{value:.2f}%"
 
 
 def _parse_optional_bool(value: Any) -> bool | None:
@@ -494,27 +585,18 @@ def _build_summary_message(
         return f"Compute messages reported {error_count} error(s){detail}"
 
     warning_reasons: list[str] = []
-    if volume_error_pct is not None and not math.isfinite(volume_error_pct):
-        warning_reasons.append("non-finite volume error")
-    elif volume_error_pct is not None and abs(volume_error_pct) > max_vol_error_pct_warn:
+    if volume_error_pct is _MALFORMED_VOLUME_ERROR:
+        warning_reasons.append("malformed volume error in compute messages")
+    elif metric_needs_review(volume_error_pct, max_vol_error_pct_warn):
         warning_reasons.append(
-            f"absolute volume error {_format_pct(abs(volume_error_pct))} > "
-            f"{_format_pct(max_vol_error_pct_warn)}"
+            format_error_warning(
+                "absolute volume error", volume_error_pct, max_vol_error_pct_warn, unit="%"
+            )
         )
-    if max_wsel_error is not None and not math.isfinite(max_wsel_error):
-        warning_reasons.append("non-finite max WSEL error")
-    elif max_wsel_error is not None and abs(max_wsel_error) > max_wsel_error_warn:
-        actual = abs(max_wsel_error)
-        limit = 0.0 if max_wsel_error_warn == 0.0 else max_wsel_error_warn
-        actual_text = f"{actual:.6g}"
-        limit_text = f"{limit:.6g}"
-        if actual_text == limit_text:
-            for digits in range(7, 18):
-                actual_text = f"{actual:.{digits}g}"
-                limit_text = f"{limit:.{digits}g}"
-                if actual_text != limit_text:
-                    break
-        warning_reasons.append(f"max WSEL error {actual_text} > {limit_text}")
+    if metric_needs_review(max_wsel_error, max_wsel_error_warn):
+        warning_reasons.append(
+            format_error_warning("max WSEL error", max_wsel_error, max_wsel_error_warn)
+        )
     if warning_count > 0:
         if first_warning_line:
             warning_reasons.append(
@@ -528,7 +610,7 @@ def _build_summary_message(
 
     parts = ["Verified Complete Process"]
     if volume_error_pct is not None:
-        parts.append(f"Vol Err: {_format_pct(volume_error_pct)}")
+        parts.append(f"Vol Err: {format_volume_error(volume_error_pct)}")
     if max_wsel_error is not None:
         parts.append(f"Max WSEL Err: {format_wsel_number(max_wsel_error)}")
     return " | ".join(parts)
@@ -582,6 +664,7 @@ def _inspect_hdf(
     # Read embedded messages (completion never depends on a sidecar text log)
     # and explicit HEC-RAS completion flags / unsteady Solution attributes.
     completion_failure_reasons: list[str] = []
+    expected_plan = _plan_basename(hdf_path.name) if hdf_path.suffix.lower() == ".hdf" else None
     raw_unsteady_solution: Any = None
     try:
         with h5py.File(hdf_path, "r") as handle:
@@ -594,6 +677,15 @@ def _inspect_hdf(
                     summary_message=(
                         f"Unreadable compute messages dataset in {hdf_path.name}: {exc}"
                     ),
+                )
+
+            plan_info = handle.get(_PLAN_INFORMATION_PATH)
+            if plan_info is not None:
+                _record_plan_mismatch(
+                    expected_plan,
+                    _plan_basename(plan_info.attrs.get("Plan Filename")),
+                    f"HDF '/{_PLAN_INFORMATION_PATH}/@Plan Filename'",
+                    completion_failure_reasons,
                 )
 
             for group_path, attr_name in _COMPLETION_FLAG_TARGETS:
@@ -614,9 +706,11 @@ def _inspect_hdf(
             summary_message=f"Unreadable HDF file ({hdf_path.name}): {exc}",
         )
 
-    parse_messages = messages
+    parse_messages = _check_compute_plan_headers(
+        messages, expected_plan, completion_failure_reasons
+    )
     if ignore_expected_omp_affinity_warning:
-        parse_messages, filtered_omp_count = _filter_expected_omp_affinity_notices(messages)
+        parse_messages, filtered_omp_count = _filter_expected_omp_affinity_notices(parse_messages)
         if filtered_omp_count:
             logger.info(
                 "Ignored %d expected OpenMP affinity override notice(s) in %s (OMP #182).",

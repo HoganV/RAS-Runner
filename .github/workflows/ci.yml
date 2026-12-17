@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: ["main", "feature/**", "fix/**"]
+    branches: ["main", "feature/**", "fix/**", "bugfix/**", "release/**", "[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
-    branches: ["main"]
+    # Include edits: retargeting a PR changes the merge commit under test.
+    types: [opened, reopened, synchronize, edited]
   workflow_dispatch:
 
 concurrency:
@@ -26,10 +27,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
 
@@ -42,10 +43,43 @@ jobs:
       - name: Lint with ruff
         run: uv run --no-sync ruff check src tests packaging
 
-      - name: Run unit tests (offscreen Qt)
+      - name: Run solver-free tests with branch coverage (offscreen Qt)
+        id: pytest
         env:
           QT_QPA_PLATFORM: offscreen
-        run: uv run --no-sync pytest -m "not integration"
+        shell: pwsh
+        run: >
+          uv run --no-sync pytest -m "not integration" --cov --cov-config=pyproject.toml
+          --junitxml=build/coverage/pytest.xml
+          --cov-report=term --cov-report=html:build/coverage/html
+          --cov-report=xml:build/coverage/coverage.xml
+          --cov-report=json:build/coverage/coverage.json
+          "--cov-report=markdown-append:$env:GITHUB_STEP_SUMMARY"
+
+      - name: Summarize tests and require Windows simulator scenarios
+        if: always() && steps.pytest.outcome != 'skipped'
+        shell: pwsh
+        run: |
+          [xml]$report = Get-Content -LiteralPath build/coverage/pytest.xml -Raw -Encoding utf8
+          $tests = $report.SelectNodes('//testcase')
+          $sim = $report.SelectNodes('//testcase[starts-with(@classname,"tests.simulated.")]')
+          $skips = $report.SelectNodes('//testcase[skipped]')
+          "### Pytest: $($tests.Count) cases, $($sim.Count) simulated, $($skips.Count) skipped" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($test in $skips) {
+            "- $($test.classname).$($test.name): $($test.skipped.message)" >> $env:GITHUB_STEP_SUMMARY
+          }
+          if ($sim.Count -eq 0 -or $sim.Where({ $_.SelectSingleNode('skipped') }).Count -gt 0) {
+            throw "The Windows solver simulator suite must run without skips."
+          }
+
+      - name: Upload coverage and pytest reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-windows-py${{ matrix.python-version }}
+          path: build/coverage/
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Run source self-test (offscreen Qt)
         shell: pwsh
@@ -65,14 +99,15 @@ jobs:
     name: Windows Frozen EXE Smoke (Python 3.14)
     runs-on: windows-latest
     timeout-minutes: 30
-    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
+    # All PRs and manual runs; on push only main, numeric versions and release/*.
+    if: github.event_name != 'push' || !contains(github.ref_name, '/') || startsWith(github.ref_name, 'release/')
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
 
@@ -82,11 +117,30 @@ jobs:
       - name: Build Windows one-folder bundle and run packaged --self-test
         shell: pwsh
         run: |
-          .\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean
+          $createZip = $env:GITHUB_EVENT_NAME -eq "workflow_dispatch"
+          .\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean -CreateZip:$createZip
+
+      - name: Upload portable Windows ZIP
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/RAS-Parallel-Runner-v*-win64.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload ZIP checksum
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/RAS-Parallel-Runner-v*-win64.zip.sha256
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload frozen self-test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: frozen-self-test-report
           path: build/self_test_frozen.json

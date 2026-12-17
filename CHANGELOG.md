@@ -4,6 +4,35 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-17
+
+This stable release includes the light and dark themes, result verification, Smart Skip and batch fixes documented under 0.1.2rc1 below.
+
+### Added
+
+- Windows CI now tests the production worker and RAS Commander with a simulated solver, including parallel runs, progress, cancellation, timeouts, invalid results and recovery from locked outputs. All pull requests and version branches receive the packaged EXE smoke check.
+
+### Fixed
+
+- In-place copy-back now detects Windows locks that permit writing but prevent file replacement. It checks for project-specific HEC-RAS and RAS Mapper use before computation and again before publishing each plan. Blocked launches offer **Retry**, **Use Working Copy**, or **Cancel**.
+- Run manifests and experiment reports now retry brief Windows access denials during replacement. Persistent failures leave the previous file intact and are still reported.
+- Volume and WSEL errors now use six decimal places in QA, experiment details, and Markdown reports. Values below the display precision appear as zero. Warning checks use full precision.
+
+## [0.1.2rc1] - 2026-12-16
+
+### Added
+
+- Switch between light and dark mode from the header or application menu. The runner remembers your choice across launches.
+
+### Fixed
+
+- The results banner now distinguishes skipped plans from completed plans, including when every plan was skipped.
+- Existing and newly computed HDFs are rejected if the embedded plan filename or compute header identifies another plan. QA reads signed and scientific-notation volume errors and flags malformed values.
+- Smart Skip checks prior-water-surface inputs, keeps skipped warnings visible in Issues and QA reports, and budgets disk space for the remaining work. An all-current batch writes only its manifest.
+- Workers retain required prior solutions and restart inputs. Local runs collect timestamped restart outputs and publish HEC-RAS 7 embedded geometry tables with their matching run geometry, preserving authored layer associations.
+- Plan cancellation and promotion work during startup. Open QA dialogs refresh when a plan finishes, and filtered logs drop expired entries.
+- Missing projects fail their own queue rows. Cancelling during cleanup preserves verified trials, and forced Docker and Slurm preprocessing keeps the authored geometry HDF.
+
 ## [0.1.1] - 2026-12-16
 
 This stable release includes the features and fixes documented under 1.0.0rc1 and 1.0.0rc2 below.

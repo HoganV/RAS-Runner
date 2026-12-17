@@ -9,10 +9,12 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtWidgets import QPushButton, QWidget
 
+from ras_parallel_runner.engine import experiments
 from ras_parallel_runner.engine.experiments import (
     BenchmarkTrial,
     ExperimentRunner,
@@ -24,16 +26,14 @@ from ras_parallel_runner.engine.experiments import (
 from ras_parallel_runner.engine.hardware import HardwareInfo
 from ras_parallel_runner.engine.manifest import retry_plans
 from ras_parallel_runner.engine.scheduler import BatchScheduler
+from ras_parallel_runner.engine.workspace import WorkspaceManager
 from ras_parallel_runner.models import BatchConfig, OutputMode, PlanDescriptor
 from ras_parallel_runner.ui.design import apply_design
 from ras_parallel_runner.ui.engine_adapter import EngineServices
 from ras_parallel_runner.ui.experiments import ExperimentsDialog
 
-from .test_batch_workflow import (
-    _create_synthetic_project,
-    _hash_directory_tree,
-    _write_synthetic_plan_hdf,
-)
+from ..synthetic import project_with_placeholder as _create_synthetic_project
+from ..synthetic import write_synthetic_plan_hdf as _write_synthetic_plan_hdf
 
 _THETA = "UNET D2 Theta"
 
@@ -43,7 +43,6 @@ class _Solver:
         self.started = threading.Event()
         self.block = False
         self.fail_workers: set[int] = set()
-        self.delays_by_cores: dict[int, float] = {}
         self.observed: list[tuple[int, bytes]] = []
         self.restart_input: str | None = None
 
@@ -61,8 +60,10 @@ class _Solver:
             assert (staged_prj.parent / self.restart_input).read_bytes() == b"restart input"
         self.observed.append((config.num_cores, path.read_bytes()))
         self.started.set()
-        timeout = 8 if self.block else self.delays_by_cores.get(config.num_cores, 0)
-        if cancel.wait(timeout) or self.block:
+        if self.block:
+            cancel.wait(8)
+            return
+        if cancel.is_set():
             return
         _write_synthetic_plan_hdf(
             path.with_suffix(path.suffix + ".hdf"),
@@ -131,12 +132,12 @@ def _add_theta(project: Path, plan: str, extra: bytes = b"") -> bytes:
     return contents
 
 
-def test_queue_runs_projects_in_order_and_converts_wsel_threshold(setup, tmp_path):
+def test_queue_runs_projects_in_order_and_converts_wsel_threshold(setup, tmp_path, watch_source):
     config, output, services = setup
     metric, _ = _create_synthetic_project(tmp_path / "second", ["03"], stem="Metric")
     metric.write_text(metric.read_text().replace("English Units", "SI Units"), encoding="utf-8")
-    sources = (config.project_prj.parent, metric.parent)
-    original = [_hash_directory_tree(source) for source in sources]
+    watch_source(config.project_prj.parent)
+    watch_source(metric.parent)
 
     report = ExperimentRunner(
         config,
@@ -161,7 +162,6 @@ def test_queue_runs_projects_in_order_and_converts_wsel_threshold(setup, tmp_pat
         and not cfg.project_prj.exists()
         for cfg in services.batches
     )
-    assert [_hash_directory_tree(source) for source in sources] == original
     assert results[0].manifest_path.is_file()
     assert results[1].manifest_path.is_file()
     assert retry_plans(results[0].manifest_path, results[0].output_dir / metric.name) == []
@@ -171,10 +171,16 @@ def test_queue_runs_projects_in_order_and_converts_wsel_threshold(setup, tmp_pat
     assert not list(report.directory.glob("inputs-*"))
 
 
-def test_benchmark_compares_verified_batches_and_uses_first_eligible_baseline(setup):
+def test_benchmark_compares_verified_batches_and_uses_first_eligible_baseline(setup, monkeypatch):
     config, output, services = setup
     services.solver.fail_workers.add(2)
-    services.solver.delays_by_cores[1] = 0.12
+
+    # Charge two synthetic core-seconds per plan. Only the experiment clock is
+    # virtual; worker waits, I/O and scheduler timeouts still use real time.
+    def elapsed():
+        return sum(2 / cores for cores, _ in services.solver.observed)
+
+    monkeypatch.setattr(experiments, "time", SimpleNamespace(monotonic=elapsed))
     report = ExperimentRunner(
         config,
         services=services,
@@ -194,9 +200,7 @@ def test_benchmark_compares_verified_batches_and_uses_first_eligible_baseline(se
     assert report.benchmark is not None
     assert report.benchmark.baseline_trial == 2
     assert report.benchmark.recommended_trial == 3
-    assert report.benchmark.speedups.keys() == {2, 3}
-    assert report.benchmark.speedups[2] == 1
-    assert report.benchmark.speedups[3] > 1
+    assert report.benchmark.speedups == {2: 1.0, 3: 2.0}
 
 
 def test_queue_preserves_restart_inputs_and_continues_after_invalid_plan(setup):
@@ -219,11 +223,43 @@ def test_queue_preserves_restart_inputs_and_continues_after_invalid_plan(setup):
     assert len(services.batches) == 1
 
 
-def test_sweep_reproducible_samples_and_exact_isolated_overrides(setup, tmp_path):
+@pytest.mark.parametrize("invalid_kind", ["missing", "directory", "link", "missing_base"])
+def test_queue_reports_invalid_project_between_valid_rows(setup, tmp_path, invalid_kind):
+    config, output, services = setup
+    valid = config.project_prj
+    invalid = tmp_path / "invalid.prj"
+    message = "Select a .prj file"
+    if invalid_kind == "directory":
+        invalid.mkdir()
+    elif invalid_kind == "link":
+        try:
+            invalid.symlink_to(valid)
+        except OSError as exc:
+            pytest.skip(f"Symlinks unavailable: {exc}")
+        message = "Refusing link"
+    elif invalid_kind == "missing_base":
+        config = replace(config, project_prj=invalid)
+
+    report = ExperimentRunner(
+        config,
+        services=services,
+        mode="queue",
+        output_parent=output,
+        queue=(QueueEntry(valid, ("01",)), QueueEntry(invalid, None), QueueEntry(valid, ("02",))),
+    ).run()
+
+    trials = json.loads(report.path.read_text())["trials"]
+    assert [row["state"] for row in trials] == ["verified", "failed", "verified"]
+    assert trials[1]["project_prj"] == str(invalid)
+    assert message in trials[1]["notes"][-1]
+    assert [batch.selected_plans for batch in services.batches] == [["01"], ["02"]]
+
+
+def test_sweep_reproducible_samples_and_exact_isolated_overrides(setup, tmp_path, watch_source):
     config, output, services = setup
     before = _add_theta(config.project_prj, "01")
     _add_theta(config.project_prj, "02")
-    source = _hash_directory_tree(config.project_prj.parent)
+    watch_source(config.project_prj.parent)
     template = SweepTemplate(162, 3, (SweepRange(_THETA, 0.65, 0.80),))
     path = tmp_path / "reusable.json"
     template.save(path)
@@ -240,7 +276,6 @@ def test_sweep_reproducible_samples_and_exact_isolated_overrides(setup, tmp_path
         sweep=loaded,
     ).run()
 
-    assert _hash_directory_tree(config.project_prj.parent) == source
     assert len({result.output_dir for result in report.trials}) == 3
     for idx, result in enumerate(report.trials):
         sample = loaded.sample()[idx][_THETA]
@@ -373,6 +408,28 @@ def test_output_inside_source_and_red_budget_are_blocked(setup):
     assert not services.batches
 
 
+@pytest.mark.parametrize("folder", ["output", "scratch"])
+def test_invalid_queue_entry_does_not_bypass_overlap_for_valid_source(setup, tmp_path, folder):
+    config, output, services = setup
+    second, _ = _create_synthetic_project(tmp_path / "second", ["01"])
+    unsafe = second.parent / folder
+    if folder == "output":
+        output = unsafe
+    else:
+        config = replace(config, scratch_root=unsafe)
+
+    with pytest.raises(ValueError, match="outside source"):
+        ExperimentRunner(
+            config,
+            services=services,
+            mode="queue",
+            output_parent=output,
+            queue=(QueueEntry(tmp_path / "missing.prj", None), QueueEntry(second, None)),
+        ).run()
+    assert not output.exists() and not unsafe.exists()
+    assert not services.batches
+
+
 def test_source_tree_link_and_external_model_path_fail_closed(setup, tmp_path):
     config, output, services = setup
     link = config.project_prj.parent / "Terrain" / "outside.tif"
@@ -424,6 +481,33 @@ def test_queue_cancel_stops_active_scheduler_and_marks_remaining_not_run(setup):
     report = reports[0]
     assert report.cancelled
     assert [r.state for r in report.trials] == ["cancelled", "not_run"]
+    assert len(services.batches) == 1
+
+
+def test_queue_cancel_during_scheduler_cleanup_keeps_verified_trial(setup, monkeypatch):
+    config, output, services = setup
+    runner = ExperimentRunner(
+        config,
+        services=services,
+        mode="queue",
+        output_parent=output,
+        queue=(QueueEntry(config.project_prj, ("01",)), QueueEntry(config.project_prj, ("02",))),
+    )
+    real_close = WorkspaceManager.close
+
+    def close(workspace):
+        runner.cancel()
+        real_close(workspace)
+
+    monkeypatch.setattr(WorkspaceManager, "close", close)
+    report = runner.run()
+
+    assert report.cancelled
+    assert [r.state for r in report.trials] == ["verified", "not_run"]
+    assert report.trials[0].verified_plans == 1
+    assert report.trials[0].benchmark_eligible
+    assert report.trials[0].manifest_path.is_file()
+    assert json.loads(report.path.read_text())["cancelled"]
     assert len(services.batches) == 1
 
 

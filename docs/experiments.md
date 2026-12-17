@@ -17,7 +17,8 @@ can add more `.prj` files at once. Edit a row's plan list, for example `01, 03`,
 or enter `*` to run all plans in that project. Use **Move up**, **Move down**,
 and **Remove** to set the batch order. Each row runs one batch, with the current
 worker/core settings. Its plans can run in parallel; projects run sequentially.
-A failed batch is reported and the queue proceeds to the next row. For a mixed-unit
+A missing or invalid project fails its own row. The queue records that failure
+in `experiment.json` and proceeds to the next project. For a mixed-unit
 queue, the current project's WSEL warning threshold is converted to each project's
 length units, and the report labels each project's QA metrics in its native units.
 
@@ -79,8 +80,9 @@ series, or binary inputs.
   snapshots use temporary storage in the output directory.
 - **Cancel run** stops the active scheduler and prevents later trials from
   starting. The window stays open while copying, solver cancellation, or
-  workspace cleanup finishes. The report preserves completed work and marks
-  later rows that did not run.
+  workspace cleanup finishes. A trial that already produced all verified results
+  and its manifest stays verified if you cancel during cleanup. Later rows are
+  marked `not_run`.
 - Use **Open output folder** for the experiment directory or **Open trial
   folder** for the selected trial's outputs and standard `run_manifest.json`.
   `experiment.json` is the aggregate report with per-plan verification, timing,

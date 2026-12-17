@@ -37,8 +37,13 @@ from ras_parallel_runner.engine.qa_details import (
     load_qa_details,
 )
 from ras_parallel_runner.models import PlanJob, PlanState
-from ras_parallel_runner.models.plan import metric_needs_review
-from ras_parallel_runner.ui.design import TOKENS, make_font
+from ras_parallel_runner.models.plan import (
+    format_error_warning,
+    format_limit,
+    format_volume_limit,
+    metric_needs_review,
+)
+from ras_parallel_runner.ui.design import make_font, tokens
 from ras_parallel_runner.ui.formatting import (
     existing_status_label,
     flow_component_tag,
@@ -119,13 +124,15 @@ class _MiddleElidingLabel(QLabel):
         painter.drawText(rect, int(self.alignment()) | Qt.TextFlag.TextSingleLine, elided)
 
 
-def _status_visuals(state: PlanState) -> tuple[str, str, str, str, str]:
+def _status_visuals(job: PlanJob) -> tuple[str, str, str, str, str]:
     """Return ``(human_label, icon_name, fg, bg, border)`` for a plan state."""
-    t = TOKENS
+    t = tokens()
+    state = job.state
     if state is PlanState.COMPLETED:
         return ("Completed cleanly", "circle-check", t.success_fg, t.success_bg, t.success_border)
-    if state is PlanState.COMPLETED_WITH_WARNINGS:
-        return ("Completed with warnings", "warning", t.notice_fg, t.notice_bg, t.notice_border)
+    if job.needs_review:
+        label = "Skipped with warnings" if state is PlanState.SKIPPED else "Completed with warnings"
+        return (label, "warning", t.notice_fg, t.notice_bg, t.notice_border)
     if state is PlanState.FAILED:
         return ("Failed", "warning", t.danger_fg, t.danger_bg, t.danger_border)
     if state is PlanState.SKIPPED:
@@ -163,24 +170,27 @@ def _human_summary_text(
     if explicit:
         return explicit
 
-    if job.state is PlanState.COMPLETED_WITH_WARNINGS:
+    if job.needs_review:
         reasons: list[str] = []
         if metric_needs_review(qa.volume_error_pct, max_vol_warn):
-            vol_str = format_volume_error(qa.volume_error_pct)
             reasons.append(
-                "non-finite volume error" if vol_str == "--"
-                else f"volume error {vol_str} exceeded {max_vol_warn:.2f}%"
+                format_error_warning(
+                    "absolute volume error", qa.volume_error_pct, max_vol_warn, unit="%"
+                )
             )
         if metric_needs_review(qa.max_wsel_error, max_wsel_warn):
-            unit = wsel_unit_label(is_metric)
-            wsel_str = format_wsel(qa.max_wsel_error, is_metric)
             reasons.append(
-                "non-finite max WSEL error" if wsel_str == "--"
-                else f"max WSEL error {wsel_str} exceeded {max_wsel_warn:.6g} {unit}"
+                format_error_warning(
+                    "max WSEL error", qa.max_wsel_error, max_wsel_warn,
+                    unit=wsel_unit_label(is_metric),
+                )
             )
         if qa.warning_count > 0:
             warning_word = "warning" if qa.warning_count == 1 else "warnings"
             reasons.append(f"{qa.warning_count} compute {warning_word}")
+        if job.state is PlanState.SKIPPED:
+            prefix = "Skipped because the source HDF was current, but its results have warnings"
+            return f"{prefix}: {'; '.join(reasons)}." if reasons else f"{prefix}."
         if reasons:
             return "Finished with warnings: " + "; ".join(reasons) + "."
         return "Completed with hydraulic warnings. Review QA metrics and compute messages below."
@@ -316,6 +326,15 @@ class PlanQaDialog(QDialog):
         self._layout.addLayout(footer)
         self._show_selected_plan(self.plan_combo.currentIndex())
 
+    def refresh_result(self, job: PlanJob, max_vol_warn: float, max_wsel_warn: float) -> None:
+        """Refresh a finished plan from the same project, keeping the current tab selection."""
+        entry = self._plans.get(job.plan_number)
+        if entry is None or entry[0] is not job:
+            return
+        self._plans[job.plan_number] = (job, max_vol_warn, max_wsel_warn)
+        if self.plan_combo.currentData() == job.plan_number:
+            self._show_selected_plan(self.plan_combo.currentIndex())
+
     @Slot(int)
     def _show_selected_plan(self, index: int) -> None:
         if index < 0:
@@ -355,13 +374,13 @@ class PlanQaDialog(QDialog):
         desc = job.descriptor
         qa = self._qa
         is_metric = self._is_metric
-        t = TOKENS
+        t = tokens()
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
         # Header row: plan title + compact metadata + status pill
-        status_label, status_icon_name, st_fg, st_bg, st_border = _status_visuals(job.state)
+        status_label, status_icon_name, st_fg, st_bg, st_border = _status_visuals(job)
 
         header_row = QHBoxLayout()
         header_row.setSpacing(12)
@@ -527,13 +546,13 @@ class PlanQaDialog(QDialog):
             (
                 "VOLUME ERROR",
                 format_volume_error(qa.volume_error_pct),
-                f"Limit ≤ {max_vol_warn:.2f}%",
+                f"Limit ≤ {format_volume_limit(max_vol_warn)}",
                 t.notice_fg if vol_warn else t.ink,
             ),
             (
                 "MAX WSEL ERROR",
                 format_wsel(qa.max_wsel_error, is_metric),
-                f"Limit ≤ {max_wsel_warn:.6g} {unit}",
+                f"Limit ≤ {format_limit(max_wsel_warn)} {unit}",
                 t.notice_fg if wsel_warn else t.ink,
             ),
             (
@@ -657,10 +676,6 @@ class PlanQaDialog(QDialog):
         self.messages_edit.setMinimumHeight(110)
         self.messages_edit.setStyleSheet(
             f"QPlainTextEdit#qaMessages {{"
-            f" background-color: {t.surface};"
-            f" color: {t.ink_secondary};"
-            f" border: 1px solid {t.border};"
-            f" border-radius: 8px;"
             f" padding: 8px 10px;"
             f" font-family: '{t.mono_family}', 'Consolas', monospace;"
             f" font-size: 12px;"
@@ -713,7 +728,8 @@ class PlanQaDialog(QDialog):
             | Qt.TextInteractionFlag.TextSelectableByKeyboard
         )
         # Notes have their own viewport so longer diagnostics cannot squeeze the results.
-        status_scroll.setFixedHeight(2 * self.details_status.fontMetrics().lineSpacing())
+        # Reserve two lines plus the scroll area's keyboard focus border.
+        status_scroll.setFixedHeight(2 * self.details_status.fontMetrics().lineSpacing() + 2)
         status_scroll.setWidget(self.details_status)
         layout.addWidget(status_scroll)
 
@@ -827,7 +843,7 @@ class PlanQaDialog(QDialog):
             self.cancel_details_btn.setEnabled(False)
 
     def done(self, result: int) -> None:
-        self._cancel_details()
+        self._stop_details_load()
         super().done(result)
 
     def _stop_details_load(self) -> None:
@@ -915,6 +931,7 @@ class PlanQaDialog(QDialog):
         hint: str,
         value_color: str,
     ) -> QWidget:
+        t = tokens()
         cell = QWidget(parent)
         vbox = QVBoxLayout(cell)
         vbox.setContentsMargins(0, 0, 0, 0)
@@ -923,7 +940,7 @@ class PlanQaDialog(QDialog):
         top = QLabel(eyebrow, cell)
         top.setObjectName("eyebrow")
         top.setTextFormat(Qt.TextFormat.PlainText)
-        top.setStyleSheet(f"color: {TOKENS.muted}; font-size: 11px; font-weight: 600;")
+        top.setStyleSheet(f"color: {t.muted}; font-size: 11px; font-weight: 600;")
         vbox.addWidget(top)
 
         val = QLabel(value, cell)
@@ -934,7 +951,7 @@ class PlanQaDialog(QDialog):
         sub = QLabel(hint, cell)
         sub.setObjectName("small")
         sub.setTextFormat(Qt.TextFormat.PlainText)
-        sub.setStyleSheet(f"color: {TOKENS.subtle}; font-size: 11px;")
+        sub.setStyleSheet(f"color: {t.subtle}; font-size: 11px;")
         vbox.addWidget(sub)
         return cell
 
@@ -947,7 +964,7 @@ class PlanQaDialog(QDialog):
         *,
         is_file_hint: bool,
     ) -> QWidget:
-        t = TOKENS
+        t = tokens()
         row_widget = QWidget(parent)
         row = QHBoxLayout(row_widget)
         row.setContentsMargins(0, 0, 0, 0)

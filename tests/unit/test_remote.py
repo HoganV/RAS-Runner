@@ -9,10 +9,12 @@ import time
 from dataclasses import replace
 from types import SimpleNamespace
 
+import h5py
 import pytest
 import ras_commander
 from ras_commander.remote import RasExecutionRequest, RasPortableDocker, RasSlurm, SlurmStatus
 from ras_commander.remote.ExecutionContract import sha256_file
+from ras_commander.remote.PortableExecution import _prepare_preprocessing
 
 from ras_parallel_runner.engine import remote
 from ras_parallel_runner.engine._worker_proc import WorkerRequest
@@ -182,6 +184,51 @@ def test_portable_execution_catches_windows_filename_case_before_dispatch(tmp_pa
     prj.with_suffix(".p01").rename(prj.with_suffix(".P01"))
     with pytest.raises(remote._DispatchError, match="exact filenames"):
         remote._execute(_dispatch(tmp_path, _DOCKER), request, lambda _: None)
+
+
+@pytest.mark.parametrize("profile", [_DOCKER, _SLURM], ids=["docker", "slurm"])
+def test_portable_force_preprocessing_preserves_authored_geometry(
+    tmp_path, job, monkeypatch, profile,
+):
+    _, request = job
+    project = request.staged_prj
+    plan = project.with_suffix(".p01")
+    original_plan = b"Geom File=g01\r\nRun HTab= 0\r\nUNET Use Existing IB Tables= -1\r\n"
+    plan.write_bytes(original_plan)
+    project.with_suffix(".g01").write_bytes(b"authored geometry")
+    tables = project.with_suffix(".c01")
+    tables.write_bytes(b"existing compiled tables")
+    geometry = project.with_suffix(".g01.hdf")
+    with h5py.File(geometry, "w") as hdf:
+        hdf.attrs["Terrain Filename"] = "Terrain/dem.hdf"
+    assert all(
+        path.stat().st_mtime_ns >= project.with_suffix(".g01").stat().st_mtime_ns
+        for path in (tables, geometry)
+    )
+
+    def execute(_dispatch, path, *_args):
+        portable = RasExecutionRequest.read(path)
+        source, _ = portable.resolve_paths(path)
+        private_plan = source.with_suffix(".p01")
+        assert portable.preprocess_policy == "rebuild"
+        assert b"Run HTab= -1\r\nUNET Use Existing IB Tables= 0\r\n" in private_plan.read_bytes()
+        assert source.with_suffix(".c01").read_bytes() == tables.read_bytes()
+        # Exercise the installed ras-commander cleanup used by both backends.
+        evidence, _ = _prepare_preprocessing(portable.preprocess_policy, source, private_plan)
+        assert evidence["verified_absent_before_compute"] == ["model.c01"]
+        with h5py.File(source.with_suffix(".g01.hdf")) as hdf:
+            assert hdf.attrs["Terrain Filename"] == "Terrain/dem.hdf"
+        return path, _fake_receipt(path)
+
+    monkeypatch.setattr(remote, f"_run_{profile['backend']}", execute)
+    remote._execute(
+        _dispatch(tmp_path, profile), replace(request, force_geompre=True), lambda _: None
+    )
+
+    assert plan.read_bytes() == original_plan
+    assert tables.read_bytes() == b"existing compiled tables"
+    with h5py.File(geometry) as hdf:
+        assert hdf.attrs["Terrain Filename"] == "Terrain/dem.hdf"
 
 
 def test_slurm_rejects_legacy_scp_before_submission(monkeypatch):

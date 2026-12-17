@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ras_parallel_runner.ui.design import TOKENS
+from ras_parallel_runner.ui.design import tokens
 from ras_parallel_runner.ui.icons import icon, pixmap
 
 
@@ -42,7 +42,7 @@ class TcuStatusDialog(QDialog):
         self._recheck_fn = recheck_fn
         self.accepted_status = accepted
         self.status_message = message
-        t = TOKENS
+        t = tokens()
 
         self.setWindowTitle("HEC-RAS Terms & Conditions (TCU)")
         self.setMinimumWidth(500)
@@ -177,7 +177,7 @@ class TcuStatusDialog(QDialog):
             self.accept()
 
     def _render_status(self) -> None:
-        t = TOKENS
+        t = tokens()
         if self.accepted_status:
             fg, bg, border, icon_name = t.success_fg, t.success_bg, t.success_border, "circle-check"
             self.status_label.setText(f"ACCEPTED — {self.status_message}")
@@ -202,3 +202,6 @@ class TcuStatusDialog(QDialog):
         self.status_label.setStyleSheet(
             f"color: {fg}; font-size: 13px; font-weight: 600; background: transparent;"
         )
+        # Re-check messages can wrap to a different number of lines.
+        if (layout := self.layout()) is not None:
+            self.setMinimumHeight(layout.totalHeightForWidth(self.minimumWidth()))

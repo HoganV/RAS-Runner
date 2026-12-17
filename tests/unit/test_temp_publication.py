@@ -109,6 +109,31 @@ def test_publication_waits_out_sharing_lock(tmp_path, monkeypatch, delays, publi
     assert not list(tmp_path.glob("*.tmp"))
 
 
+@pytest.mark.parametrize("persistent", [False, True], ids=["transient", "persistent"])
+def test_manifest_replacement_access_denied(tmp_path, monkeypatch, delays, persistent):
+    target = tmp_path / "run_manifest.json"
+    previous = '{"plans": []}\n'
+    updated = '{"plans": [{"state": "completed"}]}\n'
+    target.write_text(previous, encoding="utf-8")
+    replace = os.replace
+
+    def replace_when_available(src, dst):
+        assert target.read_text(encoding="utf-8") == previous
+        if persistent or not delays:
+            raise _win_error(target, 5)
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace_when_available)
+    if persistent:
+        with pytest.raises(PermissionError):
+            _atomic_write_text(target, updated)
+        assert target.read_text(encoding="utf-8") == previous
+    else:
+        _atomic_write_text(target, updated)
+        assert target.read_text(encoding="utf-8") == updated
+    assert not list(tmp_path.glob("*.tmp"))
+
+
 @pytest.mark.parametrize("locked", [False, True], ids=["read-only", "locked"])
 def test_failed_copy_cleans_owned_temp_or_warns(tmp_path, monkeypatch, delays, caplog, locked):
     src, target = tmp_path / "source", tmp_path / "target"
@@ -240,6 +265,36 @@ def test_in_place_recovers_after_edit_during_lock(tmp_path, monkeypatch, delays)
         manager.close()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+def test_late_hdf_lock_blocks_whole_plan_before_first_publication(tmp_path, delays):
+    project = _build_sample_project(tmp_path / "src")
+    manager = WorkspaceManager(
+        _make_config(
+            project, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE, in_place_confirmed=True
+        )
+    )
+    manager.prepare()
+    try:
+        plan = PlanDescriptor("01")
+        staged = manager.stage(1, plan)
+        staged.with_suffix(".bco01").write_bytes(b"new auxiliary")
+        staged.with_suffix(".p01.hdf").write_bytes(b"new result")
+        target = project.with_suffix(".p01.hdf")
+        with target.open("rb"):  # Windows CRT shares read/write but denies delete.
+            with pytest.raises(WorkspaceConsolidationError, match="Recovery folder") as failure:
+                manager.consolidate(1, plan)
+        assert target.name in str(failure.value)
+        assert delays
+        assert project.with_suffix(".bco01").read_bytes() == b"stale bco"
+        assert target.read_bytes() == b"STALE-P01-HDF"
+        (saved,) = (manager.run_dir / "_pending_copyback").iterdir()
+        assert (saved / "Coastal.bco01").read_bytes() == b"new auxiliary"
+        assert (saved / target.name).read_bytes() == b"new result"
+    finally:
+        manager.cleanup(1)
+        manager.close()
+
+
 _EXTERNAL_REFERENCE = b"DSS File=../Data/flow.dss\n"
 
 
@@ -256,6 +311,21 @@ def _external_copy(tmp_path, *names):
     return inputs, shutil.copytree(root, tmp_path / "Copy")
 
 
+def test_external_import_survives_transient_rename_access_denied(tmp_path, monkeypatch, delays):
+    inputs, dest = _external_copy(tmp_path, "Demo.u01")
+    target = dest / "Demo.u01"
+    replace = os.replace
+
+    def transient_denial(src, dst):
+        if dst == target and not delays:
+            raise _win_error(target, 5)
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", transient_denial)
+    inputs.seed(dest)
+    assert delays and inputs.folder_name.encode() in target.read_bytes()
+
+
 def test_external_rollback_keeps_assets_if_target_changes_after_lock(tmp_path, monkeypatch, delays):
     inputs, dest = _external_copy(tmp_path, "Demo.u01", "Demo.u02")
     first, second = dest / "Demo.u01", dest / "Demo.u02"
@@ -264,7 +334,9 @@ def test_external_rollback_keeps_assets_if_target_changes_after_lock(tmp_path, m
     def fail_publish_and_lock_rollback(src, dst):
         if dst == second:
             raise _win_error(second, 5)
-        if dst == first and first.read_bytes() != _EXTERNAL_REFERENCE and not delays:
+        # Inject the edit on the first rollback attempt, independent of how
+        # many times publishing the second file was retried.
+        if dst == first and inputs.folder_name.encode() in first.read_bytes():
             first.write_bytes(b"edited during rollback")
             raise _win_error(first)
         replace(src, dst)

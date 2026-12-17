@@ -35,7 +35,6 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
-    QLinearGradient,
     QMouseEvent,
     QPainter,
     QPainterPath,
@@ -54,8 +53,10 @@ from PySide6.QtWidgets import (
 )
 
 from ras_parallel_runner.models import ExistingResultStatus, PlanJob, PlanState
+from ras_parallel_runner.ui.design import DesignTokens, tokens
 from ras_parallel_runner.ui.engine_adapter import PAUSE_STAGES, PAUSED_STAGE, RESUMING_STAGE
 from ras_parallel_runner.ui.formatting import (
+    existing_result_color,
     format_duration,
     is_active_state,
     state_display_label,
@@ -63,45 +64,8 @@ from ras_parallel_runner.ui.formatting import (
 from ras_parallel_runner.ui.plan_table_model import PROGRESS_DATA_ROLE, PlanTableModel
 
 # ---------------------------------------------------------------------------
-# Palette & geometry constants (aligned with ui.design light canvas tokens)
+# Geometry constants
 # ---------------------------------------------------------------------------
-_SURFACE: Final[str] = "#FFFFFF"
-_HEADER_BG: Final[str] = "#F8FAFC"
-_HEADER_HOVER_BG: Final[str] = "#EEF3F7"
-_SELECTED_BG: Final[str] = "#E5F5F2"
-_SELECTED_INACTIVE_BG: Final[str] = "#EEF6F5"
-_SELECTED_INACTIVE_BAR: Final[str] = "#8FC5C0"
-_SELECTED_DIVIDER: Final[str] = "#CBEBE6"
-
-_BORDER: Final[str] = "#DCE5EB"
-_DIVIDER: Final[str] = "#E6EDF2"
-_CHECKBOX_BORDER: Final[str] = "#B3C5D2"
-_CHECKBOX_DISABLED_BG: Final[str] = "#EDF2F6"
-_CHECKBOX_DISABLED_BORDER: Final[str] = "#D2DFE7"
-_CHECKBOX_DISABLED_FILL: Final[str] = "#B4CECB"
-
-_INK: Final[str] = "#142D43"
-_INK_SECONDARY: Final[str] = "#2A455B"
-_INK_UNSELECTED: Final[str] = "#3D5566"
-_MUTED: Final[str] = "#526B7B"
-_SUBTLE: Final[str] = "#7A91A0"
-
-_TEAL: Final[str] = "#00766F"
-_TEAL_HOVER: Final[str] = "#00635D"
-_TEAL_INK: Final[str] = "#005A54"
-_TEAL_HALO: Final[str] = "#CBEBE6"
-_TEAL_SOFT: Final[str] = "#6AB8B2"
-_TRACK_BG: Final[str] = "#E3ECEF"
-
-_SUCCESS_FG: Final[str] = "#0A6B49"
-_SUCCESS_DOT: Final[str] = "#12805C"
-_WARN_FG: Final[str] = "#8A5200"
-_WARN_DOT: Final[str] = "#D9820B"
-_DANGER_FG: Final[str] = "#B42318"
-_DANGER_DOT: Final[str] = "#D92D20"
-_NEUTRAL_DOT: Final[str] = "#94A7B5"
-_HOLLOW_DOT: Final[str] = "#9BB0BE"
-
 _FONT_FAMILY: Final[str] = "Segoe UI"
 _MONO_FAMILY: Final[str] = "Consolas"
 
@@ -114,30 +78,6 @@ _DOT_SIZE: Final[float] = 7.0
 
 _VALID_STAGES: Final[frozenset[str]] = frozenset({"plans", "monitor", "results"})
 _STAGE_PROP: Final[str] = "_plan_view_stage"
-
-_TABLE_QSS: Final[str] = f"""
-QTableView {{
-    background-color: {_SURFACE};
-    color: {_INK};
-    border: 1px solid {_BORDER};
-    border-radius: 8px;
-    selection-background-color: {_SELECTED_BG};
-    selection-color: {_INK};
-    outline: 0;
-}}
-QTableView::item {{
-    border: none;
-    padding: 0px;
-}}
-QTableView::item:selected {{
-    background-color: {_SELECTED_BG};
-    color: {_INK};
-}}
-QTableView::item:selected:!active {{
-    background-color: {_SELECTED_INACTIVE_BG};
-    color: {_INK};
-}}
-"""
 
 
 @dataclass(frozen=True)
@@ -187,21 +127,21 @@ _HEADER_LABELS: Final[dict[int, str]] = {
     PlanTableModel.COL_QA: "QA Details",
 }
 
-_EXISTING_FRIENDLY_BY_TEXT: Final[dict[str, tuple[str, str, str, bool]]] = {
-    "missing": ("No results", _MUTED, _HOLLOW_DOT, True),
-    "no results": ("No results", _MUTED, _HOLLOW_DOT, True),
-    "complete": ("Current", _SUCCESS_FG, _SUCCESS_DOT, False),
-    "current": ("Current", _SUCCESS_FG, _SUCCESS_DOT, False),
-    "stale": ("Outdated", _WARN_FG, _WARN_DOT, False),
-    "outdated": ("Outdated", _WARN_FG, _WARN_DOT, False),
-    "incomplete": ("Incomplete", _WARN_FG, _WARN_DOT, False),
+_EXISTING_STATUS_BY_TEXT: Final[dict[str, ExistingResultStatus]] = {
+    "missing": ExistingResultStatus.MISSING,
+    "no results": ExistingResultStatus.MISSING,
+    "complete": ExistingResultStatus.COMPLETE,
+    "current": ExistingResultStatus.COMPLETE,
+    "stale": ExistingResultStatus.STALE,
+    "outdated": ExistingResultStatus.STALE,
+    "incomplete": ExistingResultStatus.INCOMPLETE,
 }
 
-_EXISTING_FRIENDLY_BY_ENUM: Final[dict[ExistingResultStatus, tuple[str, str, str, bool]]] = {
-    ExistingResultStatus.MISSING: ("No results", _MUTED, _HOLLOW_DOT, True),
-    ExistingResultStatus.COMPLETE: ("Current", _SUCCESS_FG, _SUCCESS_DOT, False),
-    ExistingResultStatus.STALE: ("Outdated", _WARN_FG, _WARN_DOT, False),
-    ExistingResultStatus.INCOMPLETE: ("Incomplete", _WARN_FG, _WARN_DOT, False),
+_EXISTING_LABELS: Final[dict[ExistingResultStatus, str]] = {
+    ExistingResultStatus.MISSING: "No results",
+    ExistingResultStatus.COMPLETE: "Current",
+    ExistingResultStatus.STALE: "Outdated",
+    ExistingResultStatus.INCOMPLETE: "Incomplete",
 }
 
 
@@ -241,18 +181,23 @@ def _paint_cell_frame(
     painter: QPainter,
     option: QStyleOptionViewItem,
     index: QModelIndex | QPersistentModelIndex,
+    t: DesignTokens,
 ) -> None:
-    """Paint crisp white/selected row fill, optional left focus bar, and bottom hairline."""
+    """Paint the row fill, selection marker and bottom divider."""
     rect = option.rect
     selected = bool(option.state & QStyle.StateFlag.State_Selected)
     active = bool(option.state & QStyle.StateFlag.State_Active)
 
     if selected:
-        bg = QColor(_SELECTED_BG if active else _SELECTED_INACTIVE_BG)
+        bg = t.accent_soft if active else t.inactive_selection
+    elif option.state & QStyle.StateFlag.State_MouseOver:
+        bg = t.surface_hover
+    elif option.features & QStyleOptionViewItem.ViewItemFeature.Alternate:
+        bg = t.surface_subtle
     else:
-        bg = QColor(_SURFACE)
+        bg = t.surface
 
-    painter.fillRect(rect, bg)
+    painter.fillRect(rect, QColor(bg))
 
     # Soft left accent bar on the leftmost visible column for selected rows
     if selected and index.column() == PlanTableModel.COL_PLAN:
@@ -260,13 +205,20 @@ def _paint_cell_frame(
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         bar = QRectF(rect.left() + 1.0, rect.top() + 3.0, 3.0, max(0.0, rect.height() - 7.0))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(QColor(_TEAL if active else _SELECTED_INACTIVE_BAR)))
+        painter.setBrush(QBrush(QColor(t.accent if active else t.muted)))
         painter.drawRoundedRect(bar, 1.5, 1.5)
         painter.restore()
 
     # Subtle hairline horizontal row divider (no vertical grid lines)
-    divider_color = _SELECTED_DIVIDER if (selected and active) else _DIVIDER
+    divider_color = t.accent_selection if selected and active else t.divider
     painter.fillRect(QRect(rect.left(), rect.bottom(), rect.width(), 1), QColor(divider_color))
+
+
+def _paint_cell_focus(painter: QPainter, option: QStyleOptionViewItem, t: DesignTokens) -> None:
+    if option.state & QStyle.StateFlag.State_HasFocus:
+        painter.setPen(QPen(QColor(t.accent), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(option.rect.adjusted(5, 1, -2, -2), 4, 4)
 
 
 def _draw_status_dot(
@@ -290,7 +242,7 @@ def _draw_status_dot(
 
     if hollow:
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(color_hex), 1.4))
+        painter.setPen(QPen(QColor(color_hex), 1.8))
         painter.drawEllipse(center, radius - 0.5, radius - 0.5)
     else:
         painter.setPen(Qt.PenStyle.NoPen)
@@ -302,6 +254,7 @@ def _draw_status_dot(
 def _draw_checkbox(
     painter: QPainter,
     box_rect: QRect,
+    t: DesignTokens,
     *,
     checked: bool,
     enabled: bool,
@@ -316,18 +269,18 @@ def _draw_checkbox(
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-    if checked:
-        if not enabled:
-            fill = QColor(_CHECKBOX_DISABLED_FILL)
-        elif hovered:
-            fill = QColor(_TEAL_HOVER)
-        else:
-            fill = QColor(_TEAL)
-        painter.setBrush(QBrush(fill))
-        painter.setPen(QPen(fill, 1.2))
-        painter.drawRoundedRect(box, 4.0, 4.0)
+    if checked and enabled:
+        fill = border = t.accent_hover if hovered else t.accent
+    else:
+        fill = t.surface if enabled else t.disabled_bg
+        border = t.accent if enabled and hovered else t.control_border
 
-        mark_pen = QPen(QColor(_SURFACE), 2.0)
+    painter.setBrush(QBrush(QColor(fill)))
+    painter.setPen(QPen(QColor(border), 1.5))
+    painter.drawRoundedRect(box, 4.0, 4.0)
+
+    if checked:
+        mark_pen = QPen(QColor(t.on_accent if enabled else t.muted), 2.0)
         mark_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         mark_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(mark_pen)
@@ -338,18 +291,6 @@ def _draw_checkbox(
         path.lineTo(box.left() + box.width() * 0.43, box.top() + box.height() * 0.74)
         path.lineTo(box.left() + box.width() * 0.78, box.top() + box.height() * 0.30)
         painter.drawPath(path)
-    else:
-        fill = QColor(_SURFACE if enabled else _CHECKBOX_DISABLED_BG)
-        if not enabled:
-            border = QColor(_CHECKBOX_DISABLED_BORDER)
-        elif hovered:
-            border = QColor(_TEAL)
-        else:
-            border = QColor(_CHECKBOX_BORDER)
-        painter.setBrush(QBrush(fill))
-        painter.setPen(QPen(border, 1.3))
-        painter.drawRoundedRect(box, 4.0, 4.0)
-
     painter.restore()
 
 
@@ -364,28 +305,30 @@ def _coerce_plan_state(value: object) -> PlanState | None:
     return None
 
 
-def _state_visuals(state: PlanState) -> tuple[str, str, bool, str | None, QFont.Weight]:
+def _state_visuals(
+    state: PlanState, t: DesignTokens, *, needs_review: bool
+) -> tuple[str, str, bool, str | None, QFont.Weight]:
     """Return (text_color, dot_color, hollow, halo_color, font_weight) for a PlanState."""
     if is_active_state(state):
-        return (_TEAL_INK, _TEAL, False, _TEAL_HALO, QFont.Weight.DemiBold)
+        return (t.accent_ink, t.accent, False, t.accent_soft, QFont.Weight.DemiBold)
     if state == PlanState.COMPLETED:
-        return (_SUCCESS_FG, _SUCCESS_DOT, False, None, QFont.Weight.Medium)
-    if state == PlanState.COMPLETED_WITH_WARNINGS:
-        return (_WARN_FG, _WARN_DOT, False, None, QFont.Weight.Medium)
+        return (t.success_fg, t.success_fg, False, None, QFont.Weight.Medium)
+    if needs_review:
+        return (t.notice_fg, t.notice_fg, False, None, QFont.Weight.Medium)
     if state == PlanState.FAILED:
-        return (_DANGER_FG, _DANGER_DOT, False, None, QFont.Weight.DemiBold)
+        return (t.danger_fg, t.danger_fg, False, None, QFont.Weight.DemiBold)
     if state == PlanState.SKIPPED:
-        return (_MUTED, _SUCCESS_DOT, True, None, QFont.Weight.Normal)
+        return (t.muted, t.success_fg, True, None, QFont.Weight.Normal)
     if state in {PlanState.QUEUED, PlanState.CANCELLED}:
-        return (_MUTED, _NEUTRAL_DOT, False, None, QFont.Weight.Normal)
-    return (_SUBTLE, _HOLLOW_DOT, True, None, QFont.Weight.Normal)
+        return (t.muted, t.muted, False, None, QFont.Weight.Normal)
+    return (t.muted, t.muted, True, None, QFont.Weight.Normal)
 
 
 # ---------------------------------------------------------------------------
 # Custom header view (meaningful labels, matching alignment, clean sort arrows)
 # ---------------------------------------------------------------------------
 class _PlanHeaderView(QHeaderView):
-    """Flat, light-themed table header with column-matched alignment and teal sort arrows."""
+    """Flat table header with column-matched alignment and accent sort arrows."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(Qt.Orientation.Horizontal, parent)
@@ -427,9 +370,10 @@ class _PlanHeaderView(QHeaderView):
             self.isSortIndicatorShown() and self.sortIndicatorSection() == logical_index
         )
 
+        t = tokens()
         painter.save()
-        painter.fillRect(rect, QColor(_HEADER_HOVER_BG if hovered else _HEADER_BG))
-        painter.fillRect(QRect(rect.left(), rect.bottom(), rect.width(), 1), QColor(_BORDER))
+        painter.fillRect(rect, QColor(t.quiet_hover if hovered else t.surface_subtle))
+        painter.fillRect(QRect(rect.left(), rect.bottom(), rect.width(), 1), QColor(t.border))
 
         label = _HEADER_LABELS.get(logical_index)
         if label is None and self.model() is not None:
@@ -441,7 +385,7 @@ class _PlanHeaderView(QHeaderView):
 
         painter.setFont(self._header_font)
         fm = QFontMetrics(self._header_font)
-        text_color = _INK if (hovered or sorted_here) else _MUTED
+        text_color = t.ink if (hovered or sorted_here) else t.muted
         painter.setPen(QColor(text_color))
 
         right_align = logical_index == PlanTableModel.COL_ELAPSED
@@ -483,17 +427,17 @@ class _PlanHeaderView(QHeaderView):
         if sorted_here and rect.width() >= left_pad + right_pad + 16:
             arrow_cy = rect.top() + (rect.height() - 1) / 2.0
             ascending = self.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
-            self._draw_sort_chevron(painter, arrow_cx, arrow_cy, ascending)
+            self._draw_sort_chevron(painter, arrow_cx, arrow_cy, ascending, t.accent)
 
         painter.restore()
 
     @staticmethod
     def _draw_sort_chevron(
-        painter: QPainter, cx: float, cy: float, ascending: bool
+        painter: QPainter, cx: float, cy: float, ascending: bool, color: str
     ) -> None:
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(QColor(_TEAL), 1.6)
+        pen = QPen(QColor(color), 1.6)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
@@ -517,7 +461,7 @@ class _PlanHeaderView(QHeaderView):
 # Primary cell delegate (Plan, Title, Geom, Flow, Type, Existing, State, Elapsed, QA)
 # ---------------------------------------------------------------------------
 class _PlanCellDelegate(QStyledItemDelegate):
-    """Paints clean, stage-aware cells while overriding noisy hardcoded model brushes."""
+    """Paints stage-aware cells with flat row backgrounds and semantic status labels."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -601,32 +545,34 @@ class _PlanCellDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         index: QModelIndex | QPersistentModelIndex,
     ) -> None:
+        t = tokens()
         painter.save()
-        _paint_cell_frame(painter, option, index)
+        _paint_cell_frame(painter, option, index, t)
 
         col = index.column()
         job = _job_for_index(index)
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
 
         if col == PlanTableModel.COL_PLAN:
-            self._paint_plan(painter, option, index, text)
+            self._paint_plan(painter, option, index, text, t)
         elif col == PlanTableModel.COL_TITLE:
-            self._paint_title(painter, option, job, text)
+            self._paint_title(painter, option, job, text, t)
         elif col in {PlanTableModel.COL_GEOM, PlanTableModel.COL_FLOW}:
-            self._paint_code_tag(painter, option, text)
+            self._paint_code_tag(painter, option, text, t.muted)
         elif col == PlanTableModel.COL_TYPE:
-            self._paint_simple_text(painter, option, text, self._font_body, _MUTED)
+            self._paint_simple_text(painter, option, text, self._font_body, t.muted)
         elif col == PlanTableModel.COL_EXISTING:
-            self._paint_existing(painter, option, job, text)
+            self._paint_existing(painter, option, job, text, t)
         elif col == PlanTableModel.COL_STATUS:
-            self._paint_state(painter, option, job, text)
+            self._paint_state(painter, option, job, text, t)
         elif col == PlanTableModel.COL_ELAPSED:
-            self._paint_elapsed(painter, option, text)
+            self._paint_elapsed(painter, option, text, t)
         elif col == PlanTableModel.COL_QA:
-            self._paint_qa(painter, option, job, text)
+            self._paint_qa(painter, option, job, text, t)
         else:
-            self._paint_simple_text(painter, option, text, self._font_body, _INK)
+            self._paint_simple_text(painter, option, text, self._font_body, t.ink)
 
+        _paint_cell_focus(painter, option, t)
         painter.restore()
 
     def _paint_plan(
@@ -635,6 +581,7 @@ class _PlanCellDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         index: QModelIndex | QPersistentModelIndex,
         text: str,
+        t: DesignTokens,
     ) -> None:
         rect = option.rect
         text_left = rect.left() + _FIRST_COL_PAD
@@ -649,14 +596,14 @@ class _PlanCellDelegate(QStyledItemDelegate):
                 and (flags & Qt.ItemFlag.ItemIsUserCheckable)
             )
             hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-            _draw_checkbox(painter, box, checked=checked, enabled=enabled, hovered=hovered)
+            _draw_checkbox(painter, box, t, checked=checked, enabled=enabled, hovered=hovered)
             text_left = box.right() + 10
 
         text_rect = QRect(
             text_left, rect.top(), max(0, rect.right() - text_left - 8), rect.height()
         )
         painter.setFont(self._font_plan)
-        painter.setPen(QColor(_INK))
+        painter.setPen(QColor(t.ink))
         fm = QFontMetrics(self._font_plan)
         elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(0, text_rect.width()))
         painter.drawText(
@@ -669,17 +616,18 @@ class _PlanCellDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         job: PlanJob | None,
         text: str,
+        t: DesignTokens,
     ) -> None:
         if self._stage == "plans" and job is not None and not job.selected:
-            font, color = self._font_title_muted, _INK_UNSELECTED
+            font, color = self._font_title_muted, t.ink_secondary
         elif (
             self._stage != "plans"
             and job is not None
             and job.state in {PlanState.SKIPPED, PlanState.PENDING}
         ):
-            font, color = self._font_title_muted, _MUTED
+            font, color = self._font_title_muted, t.muted
         else:
-            font, color = self._font_title_primary, _INK
+            font, color = self._font_title_primary, t.ink
         if (
             self._stage == "plans" and job is not None and not job.descriptor.is_steady
             and option.rect.width() > 208
@@ -687,7 +635,7 @@ class _PlanCellDelegate(QStyledItemDelegate):
             cores = job.descriptor.configured_cores
             label = f"{cores} cores" if cores else "All available"
             painter.setFont(self._font_body)
-            painter.setPen(QColor(_MUTED if cores else _WARN_FG))
+            painter.setPen(QColor(t.muted if cores else t.notice_fg))
             label_width = QFontMetrics(self._font_body).horizontalAdvance(label) + _CELL_PAD_X
             painter.drawText(
                 option.rect.adjusted(0, 0, -_CELL_PAD_X, 0),
@@ -703,10 +651,10 @@ class _PlanCellDelegate(QStyledItemDelegate):
         painter: QPainter,
         option: QStyleOptionViewItem,
         text: str,
+        color: str,
     ) -> None:
         is_placeholder = text in {"", "--"}
         font = self._font_body if is_placeholder else self._font_body_med
-        color = _SUBTLE if is_placeholder else _MUTED
         self._paint_simple_text(painter, option, text or "--", font, color)
 
     def _paint_existing(
@@ -715,22 +663,20 @@ class _PlanCellDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         job: PlanJob | None,
         raw_text: str,
+        t: DesignTokens,
     ) -> None:
-        if job is not None and job.descriptor.existing_status in _EXISTING_FRIENDLY_BY_ENUM:
-            label, fg, dot_color, hollow = _EXISTING_FRIENDLY_BY_ENUM[
-                job.descriptor.existing_status
-            ]
-        else:
-            label, fg, dot_color, hollow = _EXISTING_FRIENDLY_BY_TEXT.get(
-                raw_text.strip().lower(),
-                (raw_text or "No results", _MUTED, _HOLLOW_DOT, True),
-            )
+        status = job.descriptor.existing_status if job is not None else None
+        if status not in _EXISTING_LABELS:
+            status = _EXISTING_STATUS_BY_TEXT.get(raw_text.strip().lower())
+        label = _EXISTING_LABELS[status] if status is not None else raw_text or "No results"
+        hollow = status in {None, ExistingResultStatus.MISSING}
+        fg = existing_result_color(status, t)
         self._paint_dot_label(
             painter,
             option.rect,
             label,
             fg=fg,
-            dot_color=dot_color,
+            dot_color=fg,
             hollow=hollow,
             halo_color=None,
             font=self._font_body_med if not hollow else self._font_body,
@@ -742,15 +688,18 @@ class _PlanCellDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         job: PlanJob | None,
         raw_text: str,
+        t: DesignTokens,
     ) -> None:
         rect = option.rect
         if job is not None:
-            fg, dot_color, hollow, halo_color, weight = _state_visuals(job.state)
-            main_label = state_display_label(job.state)
+            fg, dot_color, hollow, halo_color, weight = _state_visuals(
+                job.state, t, needs_review=job.needs_review
+            )
+            main_label = state_display_label(job.state, needs_review=job.needs_review)
             if job.state is PlanState.RUNNING and job.stage in {PAUSED_STAGE, RESUMING_STAGE}:
                 main_label = job.stage
                 if job.stage == PAUSED_STAGE:
-                    fg, dot_color, halo_color = _WARN_FG, _WARN_DOT, None
+                    fg, dot_color, halo_color = t.notice_fg, t.notice_fg, None
             worker_suffix = (
                 f" · W{job.worker_id}"
                 if job.worker_id is not None and is_active_state(job.state)
@@ -758,8 +707,8 @@ class _PlanCellDelegate(QStyledItemDelegate):
             )
         else:
             fg, dot_color, hollow, halo_color, weight = (
-                _MUTED,
-                _NEUTRAL_DOT,
+                t.muted,
+                t.muted,
                 False,
                 None,
                 QFont.Weight.Normal,
@@ -796,7 +745,7 @@ class _PlanCellDelegate(QStyledItemDelegate):
                     main_label,
                 )
                 painter.setFont(self._font_body)
-                painter.setPen(QColor(_MUTED))
+                painter.setPen(QColor(t.muted))
                 painter.drawText(
                     QRect(text_left + main_w, rect.top(), avail_w - main_w, rect.height()),
                     int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
@@ -821,11 +770,12 @@ class _PlanCellDelegate(QStyledItemDelegate):
         painter: QPainter,
         option: QStyleOptionViewItem,
         text: str,
+        t: DesignTokens,
     ) -> None:
         rect = option.rect.adjusted(_CELL_PAD_X, 0, -_FIRST_COL_PAD, 0)
         is_placeholder = text in {"", "--", "--:--"}
         painter.setFont(self._font_mono)
-        painter.setPen(QColor(_SUBTLE if is_placeholder else _INK_SECONDARY))
+        painter.setPen(QColor(t.muted if is_placeholder else t.ink_secondary))
         fm = QFontMetrics(self._font_mono)
         elided = fm.elidedText(text or "--:--", Qt.TextElideMode.ElideRight, max(0, rect.width()))
         painter.drawText(
@@ -838,26 +788,27 @@ class _PlanCellDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         job: PlanJob | None,
         text: str,
+        t: DesignTokens,
     ) -> None:
         state = job.state if job is not None else None
         if state == PlanState.COMPLETED:
-            font, color = self._font_body_med, _SUCCESS_FG
-        elif state == PlanState.COMPLETED_WITH_WARNINGS:
-            font, color = self._font_body_med, _WARN_FG
+            font, color = self._font_body_med, t.success_fg
+        elif job is not None and job.needs_review:
+            font, color = self._font_body_med, t.notice_fg
         elif state == PlanState.FAILED:
-            font, color = self._font_body_semi, _DANGER_FG
+            font, color = self._font_body_semi, t.danger_fg
         elif state in {PlanState.SKIPPED, PlanState.CANCELLED}:
-            font, color = self._font_body, _MUTED
+            font, color = self._font_body, t.muted
         else:
             lower = text.strip().lower()
             if lower == "ok":
-                font, color = self._font_body_med, _SUCCESS_FG
+                font, color = self._font_body_med, t.success_fg
             elif lower.startswith("failed"):
-                font, color = self._font_body_semi, _DANGER_FG
+                font, color = self._font_body_semi, t.danger_fg
             elif lower and lower != "--":
-                font, color = self._font_body_med, _WARN_FG
+                font, color = self._font_body_med, t.notice_fg
             else:
-                font, color = self._font_body, _SUBTLE
+                font, color = self._font_body, t.muted
         self._paint_simple_text(painter, option, text or "--", font, color)
 
     @staticmethod
@@ -992,13 +943,15 @@ class _ProgressDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         index: QModelIndex | QPersistentModelIndex,
     ) -> None:
+        t = tokens()
         painter.save()
-        _paint_cell_frame(painter, option, index)
+        _paint_cell_frame(painter, option, index, t)
+        _paint_cell_focus(painter, option, t)
 
         payload = index.data(PROGRESS_DATA_ROLE)
         if not isinstance(payload, dict):
             fallback = str(index.data(Qt.ItemDataRole.DisplayRole) or "--")
-            self._paint_centered_label(painter, option.rect, fallback, _SUBTLE)
+            self._paint_centered_label(painter, option.rect, fallback, t.muted)
             painter.restore()
             return
 
@@ -1017,12 +970,13 @@ class _ProgressDelegate(QStyledItemDelegate):
             self._paint_bar_layout(
                 painter,
                 option.rect,
+                t,
                 left_text=stage_text,
                 right_text="" if percent is None else f"{int(round(clamped))}%",
-                left_color=_WARN_FG,
+                left_color=t.notice_fg,
                 left_font=self._font_medium,
                 fill_fraction=clamped / 100.0,
-                fill_color=_WARN_DOT,
+                fill_color=t.notice_fg,
             )
         elif state is not None and is_active_state(state) and percent is None:
             label = stage_text or f"{state_display_label(state)}..."
@@ -1031,12 +985,13 @@ class _ProgressDelegate(QStyledItemDelegate):
             self._paint_bar_layout(
                 painter,
                 option.rect,
+                t,
                 left_text=label,
                 right_text=eta_label,
-                left_color=_TEAL_INK,
+                left_color=t.accent_ink,
                 left_font=self._font_medium,
                 fill_fraction=0.0,
-                fill_color=_TEAL,
+                fill_color=t.accent,
                 indeterminate=True,
             )
             viewport = self._table.viewport()
@@ -1051,42 +1006,42 @@ class _ProgressDelegate(QStyledItemDelegate):
                 self._animation_timer.start()
         elif state is None:
             fallback = str(index.data(Qt.ItemDataRole.DisplayRole) or "--")
-            self._paint_centered_label(painter, option.rect, fallback, _MUTED)
+            self._paint_centered_label(painter, option.rect, fallback, t.muted)
         elif state == PlanState.PENDING:
-            self._paint_centered_label(painter, option.rect, "--", _SUBTLE)
+            self._paint_centered_label(painter, option.rect, "--", t.muted)
         elif state == PlanState.QUEUED:
-            self._paint_centered_label(painter, option.rect, "Queued", _SUBTLE)
+            self._paint_centered_label(painter, option.rect, "Queued", t.muted)
         elif state == PlanState.SKIPPED:
-            self._paint_centered_label(painter, option.rect, "Current", _MUTED)
+            self._paint_centered_label(painter, option.rect, "Current", t.muted)
         elif state in {PlanState.COMPLETED, PlanState.COMPLETED_WITH_WARNINGS}:
             is_clean = state == PlanState.COMPLETED
-            color = _SUCCESS_FG if is_clean else _WARN_FG
-            bar_color = _SUCCESS_DOT if is_clean else _WARN_DOT
+            color = t.success_fg if is_clean else t.notice_fg
             self._paint_bar_layout(
                 painter,
                 option.rect,
+                t,
                 left_text="100%",
                 right_text="",
                 left_color=color,
                 left_font=self._font_medium,
                 fill_fraction=1.0,
-                fill_color=bar_color,
+                fill_color=color,
             )
         elif state in {PlanState.FAILED, PlanState.CANCELLED}:
             is_failed = state == PlanState.FAILED
-            fg = _DANGER_FG if is_failed else _MUTED
-            bar_color = _DANGER_DOT if is_failed else _NEUTRAL_DOT
+            fg = t.danger_fg if is_failed else t.muted
             if percent is not None and percent > 0:
                 clamped = max(0.0, min(100.0, float(percent)))
                 self._paint_bar_layout(
                     painter,
                     option.rect,
+                    t,
                     left_text=f"{int(round(clamped))}%",
                     right_text="Stopped" if is_failed else "Cancelled",
                     left_color=fg,
                     left_font=self._font_medium,
                     fill_fraction=clamped / 100.0,
-                    fill_color=bar_color,
+                    fill_color=fg,
                 )
             else:
                 self._paint_centered_label(
@@ -1106,16 +1061,17 @@ class _ProgressDelegate(QStyledItemDelegate):
             self._paint_bar_layout(
                 painter,
                 option.rect,
+                t,
                 left_text=f"{'Geometry ' if is_geometry else ''}{int(round(clamped))}%",
                 right_text=eta_label if is_geometry else eta_label or extra_stage,
-                left_color=_INK,
+                left_color=t.ink,
                 left_font=self._font_primary,
                 fill_fraction=clamped / 100.0,
-                fill_color=_TEAL,
+                fill_color=t.accent,
             )
         else:
             fallback = str(index.data(Qt.ItemDataRole.DisplayRole) or "--")
-            self._paint_centered_label(painter, option.rect, fallback, _MUTED)
+            self._paint_centered_label(painter, option.rect, fallback, t.muted)
 
         painter.restore()
 
@@ -1135,6 +1091,7 @@ class _ProgressDelegate(QStyledItemDelegate):
         self,
         painter: QPainter,
         rect: QRect,
+        t: DesignTokens,
         *,
         left_text: str,
         right_text: str,
@@ -1176,14 +1133,14 @@ class _ProgressDelegate(QStyledItemDelegate):
 
         if right_drawn:
             painter.setFont(self._font_secondary)
-            painter.setPen(QColor(_MUTED))
+            painter.setPen(QColor(t.muted))
             painter.drawText(
                 QRect(inner_left + inner_w - right_w, text_top, right_w, text_h),
                 int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
                 right_drawn,
             )
 
-        # Thin 4px progress track
+        # Use a contrasting outline so even an empty track is visible on each row fill.
         track_h = 4.0
         track_y = float(rect.bottom() - 11)
         track = QRectF(float(inner_left), track_y, float(inner_w), track_h)
@@ -1191,25 +1148,21 @@ class _ProgressDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(QColor(_TRACK_BG)))
+        painter.setBrush(QBrush(QColor(t.control_border)))
+        painter.drawRoundedRect(track.adjusted(-1, -1, 1, 1), 3.0, 3.0)
+        painter.setBrush(QBrush(QColor(t.track)))
         painter.drawRoundedRect(track, 2.0, 2.0)
 
+        painter.setBrush(QBrush(QColor(fill_color)))
         if indeterminate:
             seg_w = min(inner_w, max(24.0, inner_w * 0.34))
             phase = monotonic() % 2.4 / 1.2
             seg_x = float(inner_left) + (inner_w - seg_w) * (1.0 - abs(phase - 1.0))
             seg = QRectF(seg_x, track_y, seg_w, track_h)
-            grad = QLinearGradient(seg.left(), track_y, seg.right(), track_y)
-            grad.setColorAt(0.0, QColor(_TEAL_SOFT))
-            grad.setColorAt(0.25, QColor(_TEAL))
-            grad.setColorAt(0.75, QColor(_TEAL))
-            grad.setColorAt(1.0, QColor(_TEAL_SOFT))
-            painter.setBrush(QBrush(grad))
             painter.drawRoundedRect(seg, 2.0, 2.0)
         elif fill_fraction > 0.0:
             fill_w = max(4.0, min(float(inner_w), float(inner_w) * fill_fraction))
             fill_rect = QRectF(float(inner_left), track_y, fill_w, track_h)
-            painter.setBrush(QBrush(QColor(fill_color)))
             painter.drawRoundedRect(fill_rect, 2.0, 2.0)
 
         painter.restore()
@@ -1218,11 +1171,51 @@ class _ProgressDelegate(QStyledItemDelegate):
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+def refresh_plan_table_theme(table: QTableView) -> None:
+    """Apply the current design to the table chrome and repaint its existing delegates."""
+    t = tokens()
+    stylesheet = f"""
+QTableView {{
+    background-color: {t.surface};
+    alternate-background-color: {t.surface_subtle};
+    color: {t.ink};
+    border: 1px solid {t.border};
+    border-radius: 8px;
+    selection-background-color: {t.accent_soft};
+    selection-color: {t.ink};
+    outline: 0;
+}}
+QTableView::item {{
+    border: none;
+    padding: 0px;
+}}
+QTableView::item:hover {{
+    background-color: {t.surface_hover};
+}}
+QTableView::item:selected {{
+    background-color: {t.accent_soft};
+    color: {t.ink};
+}}
+QTableView::item:selected:!active {{
+    background-color: {t.inactive_selection};
+    color: {t.ink};
+}}
+QTableView QHeaderView, QTableView QTableCornerButton::section {{
+    background-color: {t.surface_subtle};
+    border: none;
+}}
+"""
+    if table.styleSheet() != stylesheet:
+        table.setStyleSheet(stylesheet)
+    table.horizontalHeader().viewport().update()
+    table.viewport().update()
+
+
 def configure_plan_table(table: QTableView, stage: str) -> None:
     """Configure a plan ``QTableView`` for the given workflow stage.
 
-    Idempotently applies column subset, adaptive widths, row geometry, clean
-    light styling, and semantic delegates without modifying models, filters,
+    Idempotently applies column subset, adaptive widths, row geometry,
+    theme styling, and semantic delegates without modifying models, filters,
     or host signal connections.
 
     Parameters
@@ -1248,7 +1241,6 @@ def configure_plan_table(table: QTableView, stage: str) -> None:
     # View geometry & interaction defaults (preserve existing sorting/model/signals).
     table.setFrameShape(QFrame.Shape.NoFrame)
     table.setShowGrid(False)
-    table.setAlternatingRowColors(False)
     table.setWordWrap(False)
     table.setTextElideMode(Qt.TextElideMode.ElideRight)
     table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -1256,9 +1248,6 @@ def configure_plan_table(table: QTableView, stage: str) -> None:
     table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
     table.setMouseTracking(True)
     table.viewport().setMouseTracking(True)
-
-    if table.styleSheet() != _TABLE_QSS:
-        table.setStyleSheet(_TABLE_QSS)
 
     # Consistent generous ~43px row height.
     v_header = table.verticalHeader()
@@ -1324,8 +1313,7 @@ def configure_plan_table(table: QTableView, stage: str) -> None:
             table.setColumnWidth(col, spec.width)
 
     table.setProperty(_STAGE_PROP, normalized)
-    h_header.viewport().update()
-    table.viewport().update()
+    refresh_plan_table_theme(table)
 
 
-__all__ = ["configure_plan_table"]
+__all__ = ["configure_plan_table", "refresh_plan_table_theme"]

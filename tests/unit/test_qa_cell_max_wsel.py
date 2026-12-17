@@ -128,8 +128,8 @@ def test_load_qa_details_extracts_2d_cell_max_across_areas_excluding_ghosts_and_
 
     details = _load(hdf)
     diag = dict(details.diagnostics)
-    assert diag["Maximum WSEL Error"] == "0.0"
-    assert diag[_CELL_MAX_WSEL_ERROR_KEY] == "0.00999765 ft"
+    assert diag["Maximum WSEL Error"] == "0.000000"
+    assert diag[_CELL_MAX_WSEL_ERROR_KEY] == "0.009998 ft"
     assert diag[_CELL_MAX_WSEL_ERROR_LOCATION_KEY] == "Area B · cell 1 · 2024-01-01 12:00:00"
     assert details.notes == ()
 
@@ -137,13 +137,13 @@ def test_load_qa_details_extracts_2d_cell_max_across_areas_excluding_ghosts_and_
 @pytest.mark.parametrize(
     ("ds_unit", "units_system", "expected_value"),
     [
-        ("m", None, "0.0123457 m"),
-        (None, "SI Units", "0.0123457 m"),
-        (None, "US Customary", "0.0123457 ft"),
-        (None, None, "0.0123457"),
+        ("m", None, "0.012346 m"),
+        (None, "SI Units", "0.012346 m"),
+        (None, "US Customary", "0.012346 ft"),
+        (None, None, "0.012346"),
     ],
 )
-def test_load_qa_details_handles_units_and_6_sig_figs(
+def test_load_qa_details_handles_units_and_six_decimal_places(
     tmp_path: Path,
     ds_unit: str | None,
     units_system: str | None,
@@ -177,7 +177,7 @@ def test_load_qa_details_handles_1d_only_hdf_without_2d_summary(tmp_path: Path) 
 
     details = _load(hdf)
     diag = dict(details.diagnostics)
-    assert diag["Maximum WSEL Error"] == "0.025"
+    assert diag["Maximum WSEL Error"] == "0.025000"
     assert _CELL_MAX_WSEL_ERROR_KEY not in diag
     assert _CELL_MAX_WSEL_ERROR_LOCATION_KEY not in diag
     assert details.notes == ()
@@ -203,7 +203,7 @@ def test_load_qa_details_handles_1d_summary_dataset_and_missing_start_time(
 
     details_1d_ds = _load(hdf_1d_ds)
     diag_1d_ds = dict(details_1d_ds.diagnostics)
-    assert diag_1d_ds[_CELL_MAX_WSEL_ERROR_KEY] == "0.00765432 ft"
+    assert diag_1d_ds[_CELL_MAX_WSEL_ERROR_KEY] == "0.007654 ft"
     assert diag_1d_ds[_CELL_MAX_WSEL_ERROR_LOCATION_KEY] == "Mesh1 · cell 2"
     assert details_1d_ds.notes == ()
 
@@ -224,7 +224,7 @@ def test_load_qa_details_handles_1d_summary_dataset_and_missing_start_time(
 
     details_no_start = _load(hdf_no_start)
     diag_no_start = dict(details_no_start.diagnostics)
-    assert diag_no_start[_CELL_MAX_WSEL_ERROR_KEY] == "0.00876543 m"
+    assert diag_no_start[_CELL_MAX_WSEL_ERROR_KEY] == "0.008765 m"
     assert diag_no_start[_CELL_MAX_WSEL_ERROR_LOCATION_KEY] == "MeshNoStart · cell 1"
     assert details_no_start.notes == ()
 
@@ -267,7 +267,7 @@ def test_load_qa_details_records_note_on_malformed_2d_dataset_without_breaking_o
 
     details = _load(hdf)
     diag = dict(details.diagnostics)
-    assert diag["Maximum WSEL Error"] == "0.05"
+    assert diag["Maximum WSEL Error"] == "0.050000"
     assert _CELL_MAX_WSEL_ERROR_KEY not in diag
     assert details.messages == "Complete Process\n"
     assert any("Could not read 2D cell max WSEL error" in note for note in details.notes)
@@ -302,7 +302,7 @@ def test_chunked_fallback_matches_ras_commander_and_respects_hours_and_cancellat
 
     details = _load(hdf)
     diag = dict(details.diagnostics)
-    assert diag[_CELL_MAX_WSEL_ERROR_KEY] == "0.00999765 ft"
+    assert diag[_CELL_MAX_WSEL_ERROR_KEY] == "0.009998 ft"
     assert diag[_CELL_MAX_WSEL_ERROR_LOCATION_KEY] == "LargeMesh · cell 3 · 2024-01-01 06:00:00"
 
     cancel = Event()
@@ -357,9 +357,9 @@ def test_qa_dialog_displays_2d_cell_max_distinct_from_plan_max_with_tooltip(
         _wait_for(dlg.load_details_btn.isEnabled)
 
         assert not dlg.cell_max_wsel_label.isHidden()
-        assert dlg.cell_max_wsel_label.text() == "2D cell max: 0.00999765 ft"
+        assert dlg.cell_max_wsel_label.text() == "2D cell max: 0.009998 ft"
         tooltip = dlg.cell_max_wsel_label.toolTip()
-        assert "0.00999765 ft" in tooltip
+        assert "0.009998 ft" in tooltip
         assert "Basin 2D" in tooltip
         assert "cell 1" in tooltip
         assert "2024-01-01 12:00:00" in tooltip
@@ -369,8 +369,8 @@ def test_qa_dialog_displays_2d_cell_max_distinct_from_plan_max_with_tooltip(
             dlg.runtime_table.item(i, 0).text(): dlg.runtime_table.item(i, 1).text()
             for i in range(dlg.runtime_table.rowCount())
         }
-        assert runtime["Maximum WSEL Error"] == "0.0"
-        assert runtime[_CELL_MAX_WSEL_ERROR_KEY] == "0.00999765 ft"
+        assert runtime["Maximum WSEL Error"] == "0.000000"
+        assert runtime[_CELL_MAX_WSEL_ERROR_KEY] == "0.009998 ft"
         assert runtime[_CELL_MAX_WSEL_ERROR_LOCATION_KEY] == (
             "Basin 2D · cell 1 · 2024-01-01 12:00:00"
         )
@@ -425,13 +425,13 @@ def test_qa_dialog_keeps_2d_cell_max_hidden_for_1d_and_respects_metric_units(
         dlg_m.load_details_btn.click()
         _wait_for(dlg_m.load_details_btn.isEnabled)
         assert not dlg_m.cell_max_wsel_label.isHidden()
-        assert dlg_m.cell_max_wsel_label.text() == "2D cell max: 0.00543211 m"
+        assert dlg_m.cell_max_wsel_label.text() == "2D cell max: 0.005432 m"
     finally:
         dlg_m.close()
 
 
 @pytest.mark.gui
-def test_2d_cell_max_preserves_plan_wsel_and_qa_classification_with_4_decimal_formatting(
+def test_2d_cell_max_preserves_plan_wsel_and_qa_classification_with_fixed_decimals(
     qapp, tmp_path: Path
 ) -> None:
     hdf = tmp_path / "NoQaChange.p01.hdf"
@@ -475,15 +475,15 @@ def test_2d_cell_max_preserves_plan_wsel_and_qa_classification_with_4_decimal_fo
         _wait_for(dlg.load_details_btn.isEnabled)
         label_cls = type(dlg.cell_max_wsel_label)
         assert any(
-            lbl.text() == "0.0000 ft" for lbl in dlg._wsel_metric_cell.findChildren(label_cls)
+            lbl.text() == "0.000000 ft" for lbl in dlg._wsel_metric_cell.findChildren(label_cls)
         )
-        assert dlg.cell_max_wsel_label.text() == "2D cell max: 0.5000 ft"
+        assert dlg.cell_max_wsel_label.text() == "2D cell max: 0.500000 ft"
         runtime = {
             dlg.runtime_table.item(i, 0).text(): dlg.runtime_table.item(i, 1).text()
             for i in range(dlg.runtime_table.rowCount())
         }
-        assert runtime["Maximum WSEL Error"] == "0.0"
-        assert runtime[_CELL_MAX_WSEL_ERROR_KEY] == "0.5000 ft"
+        assert runtime["Maximum WSEL Error"] == "0.000000"
+        assert runtime[_CELL_MAX_WSEL_ERROR_KEY] == "0.500000 ft"
         assert runtime[_CELL_MAX_WSEL_ERROR_LOCATION_KEY] == (
             "Basin 2D · cell 1 · 2024-01-01 12:00:00"
         )
@@ -497,4 +497,4 @@ def test_2d_cell_max_preserves_plan_wsel_and_qa_classification_with_4_decimal_fo
             [("ZeroMesh", 2, np.array([[0.0, -0.0], [0.0, 0.25]], dtype="f8"), "m", ("m", "days"))],
         )
     zero_diag = dict(_load(hdf_zero).diagnostics)
-    assert zero_diag[_CELL_MAX_WSEL_ERROR_KEY] == "0.0000 m"
+    assert zero_diag[_CELL_MAX_WSEL_ERROR_KEY] == "0.000000 m"

@@ -9,7 +9,12 @@ from datetime import datetime
 from pathlib import Path
 
 from ras_parallel_runner.models import ExistingResultStatus, PlanDescriptor, PlanJob, PlanState
-from ras_parallel_runner.models.plan import format_wsel_number, metric_needs_review
+from ras_parallel_runner.models.plan import (
+    format_volume_error,
+    format_wsel_number,
+    metric_needs_review,
+)
+from ras_parallel_runner.ui.design import DARK_TOKENS, LIGHT_TOKENS, DesignTokens, tokens
 
 DEFAULT_VOL_ERROR_PCT_WARN = 1.0
 DEFAULT_WSEL_ERROR_WARN_US = 0.10
@@ -81,22 +86,11 @@ def flow_component_tag(desc: PlanDescriptor) -> str:
 
 
 def format_wsel(value: float | None, is_metric: bool) -> str:
-    """Format a WSEL error value with native units and at least 4 fractional places."""
+    """Format a WSEL error with native units at the shared QA display precision."""
     text = format_wsel_number(value)
     if text == "--":
         return "--"
     return f"{text} {wsel_unit_label(is_metric)}"
-
-
-def format_volume_error(value: float | None) -> str:
-    """Format volume accounting error percentage without rounding small non-zero values to 0.00%."""
-    if value is None or not math.isfinite(value):
-        return "--"
-    if value == 0.0:
-        return "0.00%"
-    if abs(value) < 0.01:
-        return f"{value:.4g}%"
-    return f"{value:.2f}%"
 
 
 def suggest_sibling_dest(
@@ -163,8 +157,19 @@ def existing_status_label(status: ExistingResultStatus) -> str:
     return mapping.get(status, str(status))
 
 
-def state_display_label(state: PlanState) -> str:
+def existing_result_color(status: ExistingResultStatus | None, t: DesignTokens) -> str:
+    """Return the table foreground for the state of an existing result."""
+    if status is ExistingResultStatus.COMPLETE:
+        return t.success_fg
+    if status in {ExistingResultStatus.STALE, ExistingResultStatus.INCOMPLETE}:
+        return t.notice_fg
+    return t.muted
+
+
+def state_display_label(state: PlanState, *, needs_review: bool = False) -> str:
     """Human-readable label for a PlanState."""
+    if state is PlanState.SKIPPED and needs_review:
+        return "Skipped (Warn)"
     mapping = {
         PlanState.PENDING: "Pending",
         PlanState.SKIPPED: "Skipped",
@@ -206,41 +211,16 @@ def is_terminal_state(state: PlanState) -> bool:
 
 def state_palette(state: PlanState, *, dark: bool | None = None) -> tuple[str, str]:
     """Return accessible (foreground_hex, background_hex) colors for a PlanState."""
-    from ras_parallel_runner.ui.theme import current_theme
-
-    theme = current_theme(dark=dark)
-    if theme.dark:
-        if state is PlanState.COMPLETED:
-            return ("#bbf7d0", "#143622")
-        if state is PlanState.COMPLETED_WITH_WARNINGS:
-            return ("#fde68a", "#3b2809")
-        if state is PlanState.FAILED:
-            return ("#fecaca", "#451a1a")
-        if state is PlanState.CANCELLED:
-            return ("#cbd5e1", "#334155")
-        if state is PlanState.SKIPPED:
-            return ("#bfdbfe", "#1e3a5f")
-        if is_active_state(state):
-            return ("#bae6fd", "#0c3547")
-        if state is PlanState.QUEUED:
-            return ("#e2e8f0", "#2d3748")
-        return ("#cbd5e1", "#252b36")
-
+    t = tokens() if dark is None else (DARK_TOKENS if dark else LIGHT_TOKENS)
     if state is PlanState.COMPLETED:
-        return ("#14532d", "#dcfce7")
+        return (t.success_fg, t.success_bg)
     if state is PlanState.COMPLETED_WITH_WARNINGS:
-        return ("#78350f", "#fef3c7")
+        return (t.notice_fg, t.notice_bg)
     if state is PlanState.FAILED:
-        return ("#7f1d1d", "#fee2e2")
-    if state is PlanState.CANCELLED:
-        return ("#475569", "#e2e8f0")
-    if state is PlanState.SKIPPED:
-        return ("#1e3a8a", "#dbeafe")
+        return (t.danger_fg, t.danger_bg)
     if is_active_state(state):
-        return ("#0c4a6e", "#e0f2fe")
-    if state is PlanState.QUEUED:
-        return ("#334155", "#f1f5f9")
-    return ("#475569", "#ffffff")
+        return (t.accent_ink, t.accent_soft)
+    return (t.muted, t.surface if state is PlanState.PENDING else t.soft_surface)
 
 
 def format_qa_cell(
@@ -254,8 +234,6 @@ def format_qa_cell(
     qa = job.qa
     state = job.state
 
-    if state is PlanState.SKIPPED:
-        return "Current"
     if state is PlanState.CANCELLED:
         return "Cancelled"
     if state is PlanState.FAILED:
@@ -264,7 +242,7 @@ def format_qa_cell(
         return "Failed"
     if state is PlanState.COMPLETED:
         return "OK"
-    if state is PlanState.COMPLETED_WITH_WARNINGS:
+    if job.needs_review:
         reasons: list[str] = []
         if metric_needs_review(qa.volume_error_pct, max_vol_warn):
             vol = format_volume_error(qa.volume_error_pct)
@@ -274,5 +252,8 @@ def format_qa_cell(
             reasons.append("WSEL invalid" if wsel == "--" else f"WSEL {wsel}")
         if qa.warning_count > 0:
             reasons.append(f"{qa.warning_count} warn")
-        return ", ".join(reasons) if reasons else "Warn"
+        summary = ", ".join(reasons) if reasons else "Warn"
+        return f"Current · {summary}" if state is PlanState.SKIPPED else summary
+    if state is PlanState.SKIPPED:
+        return "Current"
     return "--"

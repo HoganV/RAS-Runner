@@ -1,7 +1,7 @@
 """Crisp vector icon library rendered via QPainter in a 24x24 stroke grid.
 
 Zero external asset files, zero emoji, zero QtSvg dependency. Every icon uses
-rounded 1.8-unit strokes in a 24x24 viewBox and renders native 1x and 2x HiDPI
+rounded strokes in a 24x24 viewBox and renders native 1x and 2x HiDPI
 pixmaps (plus muted disabled states) for sharp display on Windows and offscreen.
 """
 
@@ -12,6 +12,7 @@ from collections.abc import Callable
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
+    QAction,
     QBrush,
     QColor,
     QGuiApplication,
@@ -22,11 +23,13 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
 )
+from PySide6.QtWidgets import QLineEdit
 
-DEFAULT_ICON_COLOR = "#526B7B"
+from ras_parallel_runner.ui.design import tokens
+
 DEFAULT_ICON_SIZE = 18
 _VIEWBOX = 24.0
-_STROKE_WIDTH = 1.8
+_STROKE_WIDTH = 2.2
 
 _DrawFn = Callable[[QPainter, QColor], None]
 
@@ -157,6 +160,11 @@ def _draw_arrow_left(p: QPainter, _c: QColor) -> None:
     p.drawPath(_poly([(10.6, 6.4), (5.0, 12.0), (10.6, 17.6)]))
 
 
+def _draw_arrow_up(p: QPainter, _c: QColor) -> None:
+    p.drawLine(QPointF(12.0, 19.4), QPointF(12.0, 5.0))
+    p.drawPath(_poly([(6.4, 10.6), (12.0, 5.0), (17.6, 10.6)]))
+
+
 def _draw_chevron_down(p: QPainter, _c: QColor) -> None:
     p.drawPath(_poly([(6.2, 9.2), (12.0, 15.0), (17.8, 9.2)]))
 
@@ -186,9 +194,26 @@ def _draw_settings(p: QPainter, _c: QColor) -> None:
 
 
 def _draw_more(p: QPainter, c: QColor) -> None:
-    _dot(p, c, 5.5, 12.0, 1.45)
-    _dot(p, c, 12.0, 12.0, 1.45)
-    _dot(p, c, 18.5, 12.0, 1.45)
+    for x in (5.0, 12.0, 19.0):
+        _dot(p, c, x, 12.0, 2.3)
+
+
+def _draw_moon(p: QPainter, _c: QColor) -> None:
+    crescent = QPainterPath(QPointF(20.8, 13.6))
+    crescent.cubicTo(19.9, 18.6, 15.1, 21.8, 10.2, 20.8)
+    crescent.cubicTo(5.3, 19.8, 2.1, 15.1, 3.2, 10.2)
+    crescent.cubicTo(4.0, 6.5, 6.9, 3.8, 10.5, 3.2)
+    crescent.cubicTo(7.4, 10.1, 13.9, 16.6, 20.8, 13.6)
+    p.drawPath(crescent)
+
+
+def _draw_sun(p: QPainter, _c: QColor) -> None:
+    center = QPointF(12, 12)
+    p.drawEllipse(center, 4.1, 4.1)
+    for i in range(8):
+        angle = i * math.pi / 4
+        direction = QPointF(math.cos(angle), math.sin(angle))
+        p.drawLine(center + direction * 7, center + direction * 10)
 
 
 def _draw_refresh(p: QPainter, _c: QColor) -> None:
@@ -365,6 +390,7 @@ def _draw_filter(p: QPainter, _c: QColor) -> None:
 _REGISTRY: dict[str, _DrawFn] = {
     "arrow-left": _draw_arrow_left,
     "arrow-right": _draw_arrow_right,
+    "arrow-up": _draw_arrow_up,
     "check": _draw_check,
     "chevron-down": _draw_chevron_down,
     "chevron-right": _draw_chevron_right,
@@ -384,6 +410,7 @@ _REGISTRY: dict[str, _DrawFn] = {
     "layers": _draw_layers,
     "log": _draw_log,
     "menu": _draw_menu,
+    "moon": _draw_moon,
     "more": _draw_more,
     "pause": _draw_pause,
     "play": _draw_play,
@@ -394,6 +421,7 @@ _REGISTRY: dict[str, _DrawFn] = {
     "shield": _draw_shield,
     "stop": _draw_stop,
     "summary": _draw_summary,
+    "sun": _draw_sun,
     "trash": _draw_trash,
     "upload": _draw_upload,
     "warning": _draw_warning,
@@ -401,7 +429,13 @@ _REGISTRY: dict[str, _DrawFn] = {
 
 ICON_NAMES: tuple[str, ...] = tuple(sorted(_REGISTRY))
 
-_ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
+# Thin, isolated strokes can fall entirely between pixels on a 1× display.
+_SIMPLE_STROKES = {
+    _draw_arrow_left, _draw_arrow_right, _draw_arrow_up, _draw_chevron_down, _draw_chevron_right,
+    _draw_pause, _draw_plus,
+}
+
+_ICON_CACHE: dict[tuple[str, str, int, str], QIcon] = {}
 
 
 def _normalize_name(name: str) -> str:
@@ -421,7 +455,10 @@ def _render_pixmap(draw_fn: _DrawFn, color: QColor, size: int, dpr: float) -> QP
         painter.scale(scale, scale)
 
         pen = QPen(color)
-        pen.setWidthF(_STROKE_WIDTH)
+        width = _STROKE_WIDTH
+        if draw_fn in _SIMPLE_STROKES:
+            width = max(width, 1.8 / scale)
+        pen.setWidthF(width)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
@@ -438,7 +475,7 @@ def _render_pixmap(draw_fn: _DrawFn, color: QColor, size: int, dpr: float) -> QP
 
 def pixmap(
     name: str,
-    color: str = DEFAULT_ICON_COLOR,
+    color: str | None = None,
     size: int = DEFAULT_ICON_SIZE,
     dpr: float = 2.0,
 ) -> QPixmap:
@@ -451,15 +488,15 @@ def pixmap(
     draw_fn = _REGISTRY.get(_normalize_name(name))
     if draw_fn is None:
         return QPixmap()
-    qcolor = QColor(color)
+    qcolor = QColor(color or tokens().muted)
     if not qcolor.isValid():
-        qcolor = QColor(DEFAULT_ICON_COLOR)
+        qcolor = QColor(tokens().muted)
     return _render_pixmap(draw_fn, qcolor, size, max(1.0, float(dpr)))
 
 
 def icon(
     name: str,
-    color: str = DEFAULT_ICON_COLOR,
+    color: str | None = None,
     size: int = DEFAULT_ICON_SIZE,
 ) -> QIcon:
     """Return a crisp 24x24 stroke-based QIcon at logical ``size``.
@@ -474,11 +511,11 @@ def icon(
     if draw_fn is None:
         return QIcon()
 
-    qcolor = QColor(color)
+    qcolor = QColor(color or tokens().muted)
     if not qcolor.isValid():
-        qcolor = QColor(DEFAULT_ICON_COLOR)
+        qcolor = QColor(tokens().muted)
 
-    key = (canonical, qcolor.name(QColor.NameFormat.HexArgb), int(size))
+    key = (canonical, qcolor.name(QColor.NameFormat.HexArgb), int(size), tokens().disabled_fg)
     cached = _ICON_CACHE.get(key)
     if cached is not None:
         return cached
@@ -487,8 +524,7 @@ def icon(
     for dpr in (1.0, 2.0):
         result.addPixmap(_render_pixmap(draw_fn, qcolor, size, dpr), QIcon.Mode.Normal)
 
-    disabled_color = QColor(qcolor)
-    disabled_color.setAlphaF(qcolor.alphaF() * 0.38)
+    disabled_color = QColor(tokens().disabled_fg)
     for dpr in (1.0, 2.0):
         result.addPixmap(
             _render_pixmap(draw_fn, disabled_color, size, dpr),
@@ -499,15 +535,25 @@ def icon(
     return result
 
 
+def add_clear_action(edit: QLineEdit, label: str) -> QAction:
+    """Give search and path fields a visible, named alternative to Qt's gray clear icon."""
+    action = edit.addAction(icon("close", size=15), QLineEdit.ActionPosition.TrailingPosition)
+    action.setText(label)
+    action.triggered.connect(edit.clear)
+    action.setVisible(bool(edit.text()))
+    edit.textChanged.connect(lambda text: action.setVisible(bool(text)))
+    return action
+
+
 def clear_icon_cache() -> None:
     """Clear the rendered icon cache (primarily for tests)."""
     _ICON_CACHE.clear()
 
 
 __all__ = [
-    "DEFAULT_ICON_COLOR",
     "DEFAULT_ICON_SIZE",
     "ICON_NAMES",
+    "add_clear_action",
     "clear_icon_cache",
     "icon",
     "pixmap",
