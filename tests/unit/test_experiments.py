@@ -9,10 +9,12 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtWidgets import QPushButton, QWidget
 
+from ras_parallel_runner.engine import experiments
 from ras_parallel_runner.engine.experiments import (
     BenchmarkTrial,
     ExperimentRunner,
@@ -30,7 +32,8 @@ from ras_parallel_runner.ui.design import apply_design
 from ras_parallel_runner.ui.engine_adapter import EngineServices
 from ras_parallel_runner.ui.experiments import ExperimentsDialog
 
-from .test_batch_workflow import _create_synthetic_project, _write_synthetic_plan_hdf
+from ..synthetic import project_with_placeholder as _create_synthetic_project
+from ..synthetic import write_synthetic_plan_hdf as _write_synthetic_plan_hdf
 
 _THETA = "UNET D2 Theta"
 
@@ -40,7 +43,6 @@ class _Solver:
         self.started = threading.Event()
         self.block = False
         self.fail_workers: set[int] = set()
-        self.delays_by_cores: dict[int, float] = {}
         self.observed: list[tuple[int, bytes]] = []
         self.restart_input: str | None = None
 
@@ -58,8 +60,10 @@ class _Solver:
             assert (staged_prj.parent / self.restart_input).read_bytes() == b"restart input"
         self.observed.append((config.num_cores, path.read_bytes()))
         self.started.set()
-        timeout = 8 if self.block else self.delays_by_cores.get(config.num_cores, 0)
-        if cancel.wait(timeout) or self.block:
+        if self.block:
+            cancel.wait(8)
+            return
+        if cancel.is_set():
             return
         _write_synthetic_plan_hdf(
             path.with_suffix(path.suffix + ".hdf"),
@@ -167,10 +171,16 @@ def test_queue_runs_projects_in_order_and_converts_wsel_threshold(setup, tmp_pat
     assert not list(report.directory.glob("inputs-*"))
 
 
-def test_benchmark_compares_verified_batches_and_uses_first_eligible_baseline(setup):
+def test_benchmark_compares_verified_batches_and_uses_first_eligible_baseline(setup, monkeypatch):
     config, output, services = setup
     services.solver.fail_workers.add(2)
-    services.solver.delays_by_cores[1] = 0.12
+
+    # Charge two synthetic core-seconds per plan. Only the experiment clock is
+    # virtual; worker waits, I/O and scheduler timeouts still use real time.
+    def elapsed():
+        return sum(2 / cores for cores, _ in services.solver.observed)
+
+    monkeypatch.setattr(experiments, "time", SimpleNamespace(monotonic=elapsed))
     report = ExperimentRunner(
         config,
         services=services,
@@ -190,9 +200,7 @@ def test_benchmark_compares_verified_batches_and_uses_first_eligible_baseline(se
     assert report.benchmark is not None
     assert report.benchmark.baseline_trial == 2
     assert report.benchmark.recommended_trial == 3
-    assert report.benchmark.speedups.keys() == {2, 3}
-    assert report.benchmark.speedups[2] == 1
-    assert report.benchmark.speedups[3] > 1
+    assert report.benchmark.speedups == {2: 1.0, 3: 2.0}
 
 
 def test_queue_preserves_restart_inputs_and_continues_after_invalid_plan(setup):

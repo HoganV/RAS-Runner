@@ -46,9 +46,12 @@ All automated checks below run without a HEC-RAS installation:
 # Lint (matches CI)
 .\.venv\Scripts\ruff.exe check src tests packaging
 
-# Offscreen unit & GUI tests (tests/conftest.py defaults QT_QPA_PLATFORM=offscreen)
+# Offscreen unit, GUI and simulated solver tests
 $env:QT_QPA_PLATFORM = "offscreen"
 .\.venv\Scripts\python.exe -m pytest -m "not integration"
+
+# Just the Windows process and publication scenarios
+.\.venv\Scripts\python.exe -m pytest -m simulated_ras -v
 
 # Source self-test (offscreen)
 New-Item -ItemType Directory -Path build -Force | Out-Null
@@ -75,8 +78,9 @@ this measurement. There is no minimum coverage gate.
 
 Both Windows CI jobs publish a per-file table in the job summary and a
 `coverage-windows-py<version>` artifact for 14 days. Extract the archive and open
-`html/index.html` to explore missed lines and branches. XML and JSON are included
-for tooling. Compare runs on the same OS and Python version.
+`html/index.html` to explore missed lines and branches. The archive also contains
+`pytest.xml` (JUnit results), `coverage.xml` and `coverage.json`. Compare runs on
+the same OS and Python version.
 
 Hypothesis generates CPU topologies, plan selections, workspace reuse sequences,
 simulation dates and solver timestamps. If it finds a failure, rerun the reported
@@ -98,7 +102,28 @@ run only in tests and add no hashing overhead to normal simulations.
 
 ### Continuous integration and solver validation
 
-**CI never runs a real HEC-RAS solver.** `.github/workflows/ci.yml` runs Windows unit tests (`ruff`, offscreen `pytest -m "not integration"`, and source `--self-test`) on Python 3.12 and 3.14, plus a Windows frozen EXE smoke build on Python 3.14 (`.\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean`) for PRs/pushes to `main` and manual `workflow_dispatch`.
+**CI runs without a HEC-RAS installation.** Every PR, manual dispatch and push to
+`main`, a numeric version branch (e.g. `0.1.2`) or `release/**` gets all three
+Windows checks. Pushes to `feature/**`, `fix/**` and `bugfix/**` run the two
+Python jobs. Both run lint, offscreen `pytest -m "not integration"` and the source
+`--self-test`. CI fails if no simulator cases run or any of them skip.
+
+`tests/simulated/` builds `RprSim.exe` once per pytest session in a temporary
+directory. It receives the staged `-c` command from the production worker via
+RAS Commander. Tests use synthetic projects, progress files and HDFs, and wait
+for live progress before releasing or cancelling concurrent plans. They exercise
+Windows Job Object cleanup and real file sharing. The distinct executable name
+keeps the fixture separate from installed versions. It does not test hydraulic
+accuracy, native dialogs or cooperative cancellation specific to `Ras.exe`.
+
+**Merge protection is a separate GitHub setting.** Once the workflow is present
+on a candidate branch, include that branch in the repository's **Main Windows CI**
+ruleset (Settings → Rules → Rulesets). Require the branch to be up to date and
+select these checks from GitHub Actions:
+
+- `Windows Unit Tests (Python 3.12)`
+- `Windows Unit Tests (Python 3.14)`
+- `Windows Frozen EXE Smoke (Python 3.14)`
 
 For opt-in local tests against a real HEC-RAS installation (`tests/integration/test_parallel_real_ras.py` and `tests/integration/test_real_ras_windows_scenarios.py`), see [Windows validation](docs/windows-validation.md). Keep all local validation outputs under git-ignored `_scratch/`.
 
@@ -123,10 +148,10 @@ After all three Windows jobs pass, download the portable ZIP and its `.sha256` f
 
 ## Pull Requests
 
-1. Branch from an up-to-date `main` (e.g., `feature/<topic>` or `fix/<topic>`).
+1. Branch from an up-to-date `main` or the active release candidate (e.g., `feature/<topic>` or `fix/<topic>`).
 2. Keep changes focused and update tests and documentation alongside code changes.
 3. Run `ruff check src tests packaging` and offscreen `pytest -m "not integration"` locally before pushing.
-4. Open a pull request against `main` and wait for CI checks and review.
+4. Open a pull request against the branch you started from and wait for all three CI checks and review.
 5. Never commit local machine paths, usernames, proprietary models, credentials, or scratch/test outputs.
 
 ## Releases & Rollback (Maintainers)
