@@ -170,7 +170,9 @@ def _atomic_write_text(target: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        _replace_temp_file(tmp_path, target)
+        # A short-lived reader can also cause WinError 5 on replacement,
+        # which doesn't qualify for the longer sharing-violation backoff.
+        _replace_temp_file(tmp_path, target, default_retries=3)
         tmp_path = None
     finally:
         if tmp_path is not None:

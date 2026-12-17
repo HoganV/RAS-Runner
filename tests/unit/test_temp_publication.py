@@ -109,6 +109,31 @@ def test_publication_waits_out_sharing_lock(tmp_path, monkeypatch, delays, publi
     assert not list(tmp_path.glob("*.tmp"))
 
 
+@pytest.mark.parametrize("persistent", [False, True], ids=["transient", "persistent"])
+def test_manifest_replacement_access_denied(tmp_path, monkeypatch, delays, persistent):
+    target = tmp_path / "run_manifest.json"
+    previous = '{"plans": []}\n'
+    updated = '{"plans": [{"state": "completed"}]}\n'
+    target.write_text(previous, encoding="utf-8")
+    replace = os.replace
+
+    def replace_when_available(src, dst):
+        assert target.read_text(encoding="utf-8") == previous
+        if persistent or not delays:
+            raise _win_error(target, 5)
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace_when_available)
+    if persistent:
+        with pytest.raises(PermissionError):
+            _atomic_write_text(target, updated)
+        assert target.read_text(encoding="utf-8") == previous
+    else:
+        _atomic_write_text(target, updated)
+        assert target.read_text(encoding="utf-8") == updated
+    assert not list(tmp_path.glob("*.tmp"))
+
+
 @pytest.mark.parametrize("locked", [False, True], ids=["read-only", "locked"])
 def test_failed_copy_cleans_owned_temp_or_warns(tmp_path, monkeypatch, delays, caplog, locked):
     src, target = tmp_path / "source", tmp_path / "target"

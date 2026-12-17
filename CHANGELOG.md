@@ -15,6 +15,7 @@ This stable release includes the light and dark themes, result verification, Sma
 ### Fixed
 
 - In-place copy-back now detects Windows locks that permit writing but prevent file replacement. It checks for project-specific HEC-RAS and RAS Mapper use before computation and again before publishing each plan. Blocked launches offer **Retry**, **Use Working Copy**, or **Cancel**.
+- Run manifests and experiment reports now retry brief Windows access denials during replacement. Persistent failures leave the previous file intact and are still reported.
 - Volume and WSEL errors now use six decimal places in QA, experiment details, and Markdown reports. Values below the display precision appear as zero. Warning checks use full precision.
 
 ## [0.1.2rc1] - 2026-12-16
