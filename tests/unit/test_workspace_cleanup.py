@@ -215,7 +215,7 @@ def test_close_retries_lingering_empty_parked_slot_even_with_protected_evidence(
     assert untracked.is_dir()
 
 
-def test_close_warns_with_paths_for_seed_parked_and_run_dir_and_scheduler_forwards(
+def test_close_warns_for_seed_and_parked_slot_and_scheduler_forwards(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -229,6 +229,9 @@ def test_close_warns_with_paths_for_seed_parked_and_run_dir_and_scheduler_forwar
     plan1 = PlanDescriptor(plan_number="01", geometry_number="01")
     slot1 = wm.stage(1, plan1).parent
     wm.reset_slot(1)
+    # Without junctions a parked slot is empty and the fallback rmdir succeeds.
+    # Leave a file behind so the simulated lock prevents cleanup on every host.
+    (slot1 / "locked.tmp").write_bytes(b"locked")
     seed_dir = wm.run_dir / "_model_seed"
 
     def _fail_all(_target: Path, **_kwargs: Any) -> None:

@@ -1292,21 +1292,23 @@ def test_win32_backend_send_wm_gettext_timeout_uses_bounded_ctypes_buffer() -> N
             if hwnd == 999:
                 # Simulate timeout / hung window.
                 return 0
-            text = "    .9039583" if hwnd == 1 else ""
-            raw = text.encode("utf-16-le") + b"\x00\x00"
-            ctypes.memmove(lparam.value, raw, len(raw))
+            # Match create_unicode_buffer's native wchar_t width on each host.
+            text = "    .9039583"[: wparam - 1] if hwnd == 1 else ""
+            ctypes.cast(lparam, ctypes.POINTER(ctypes.c_wchar * wparam)).contents.value = text
             result_ptr._obj.value = len(text)
             return 1
 
     backend = wp._Win32Backend(_FakeUser32(), lambda fn: fn)
 
     assert backend.send_wm_gettext_timeout(1, timeout_ms=30, max_chars=128) == "    .9039583"
+    assert backend.send_wm_gettext_timeout(1, timeout_ms=30, max_chars=7) == "    .9"
     assert backend.send_wm_gettext_timeout(2, timeout_ms=25, max_chars=64) == ""
     assert backend.send_wm_gettext_timeout(999, timeout_ms=30, max_chars=128) is None
     assert backend.send_wm_gettext_timeout(1, timeout_ms=0, max_chars=128) is None
 
     assert recorded == [
         (1, wp._WM_GETTEXT, 128, wp._SMTO_FLAGS, 30),
+        (1, wp._WM_GETTEXT, 7, wp._SMTO_FLAGS, 30),
         (2, wp._WM_GETTEXT, 64, wp._SMTO_FLAGS, 25),
         (999, wp._WM_GETTEXT, 128, wp._SMTO_FLAGS, 30),
     ]
