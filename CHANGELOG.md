@@ -4,6 +4,10 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+### Fixed
+
+- Clicking empty space or labels no longer outlines the entire worker strip or other scrollable panels. The focus outline still appears when you Tab to a panel.
+
 ## [0.1.3]
 
 ### Changed

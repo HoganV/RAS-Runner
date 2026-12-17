@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QTextCursor
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMainWindow
 
 from ras_parallel_runner.models import PlanDescriptor, PlanProgressEvent, WorkerStatusEvent
@@ -129,6 +131,33 @@ def test_restyling_keeps_resource_controls_and_current_advisory(qapp, host):
         assert not panel.dest_edit.isVisible()
         assert not panel.workers_spin.isEnabled()
         assert scrollbar.value() == scroll_position > 0
+
+
+@pytest.mark.parametrize("dark", [False, True], ids=["light", "dark"])
+def test_worker_strip_focus_border_is_for_keyboard_navigation(qapp, host, dark):
+    apply_design(host, dark=dark)
+    strip = WorkerStrip()
+    strip.set_worker_count(8)
+    host.setCentralWidget(strip)
+    host.show()
+    qapp.processEvents()
+
+    first, second = strip._cards[1], strip._cards[2]
+    QTest.mouseClick(first.status_label, Qt.MouseButton.LeftButton)
+    assert first.hasFocus()
+    assert "Filtering W1" in strip.summary_label.text()
+
+    gap = (first.geometry().topRight() + second.geometry().bottomLeft()) / 2
+    QTest.mouseClick(strip._container, Qt.MouseButton.LeftButton, pos=gap)
+    assert first.hasFocus()
+    area = strip._scroll
+    assert area.grab().toImage().pixelColor(5, 0) != QColor(tokens().accent)
+
+    QTest.keyClick(first, Qt.Key.Key_Backtab)
+    assert area.hasFocus()
+    assert area.grab().toImage().pixelColor(5, 0) == QColor(tokens().accent)
+    QTest.keyClick(area, Qt.Key.Key_Right)
+    assert area.horizontalScrollBar().value() > 0
 
 
 def test_restyling_keeps_paused_worker_selection_and_scroll(qapp, host):
