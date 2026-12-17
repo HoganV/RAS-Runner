@@ -48,7 +48,12 @@ def verify_launcher(executable: Path, report: Path, timeout: int) -> None:
         exe = exe.rename(relocated / "Runner ①.exe")
         launch("--self-test", str(report), "--log-file", "relative log ①.txt")
         data = json.loads(report.read_bytes())
-        assert Path(data["environment"]["executable"]) == runtime / executable.name
+        # Windows may expand %TEMP%'s short username in the child process.
+        actual = Path(data["environment"]["executable"])
+        expected = runtime / executable.name
+        assert actual.samefile(expected), f"Ran {actual}, expected {expected}"
+        detected = data["environment"]["runtime"]
+        assert detected and Path(detected).samefile(runtime), f"Unrecognized runtime: {detected}"
         assert (base / "relative log ①.txt").is_file(), "Lost arguments or working directory"
         assert guide.stat().st_mtime == 1_600_000_000, "Warm launch replaced runtime"
         assert list(relocated.iterdir()) == [exe]

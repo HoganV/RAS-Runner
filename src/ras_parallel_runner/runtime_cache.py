@@ -53,20 +53,31 @@ def _inventory(folder: Path) -> dict[str, str] | None:
     return None
 
 
+def _runtime_root() -> Path | None:
+    root = app_data_dir() / "runtime"
+    if not root.is_dir() or _is_link(root.parent) or _is_link(root):
+        return None
+    return root
+
+
 def current_runtime() -> Path | None:
     """Source runs and old extracted ZIPs do not own a runtime cache."""
     if not getattr(sys, "frozen", False):
         return None
     folder = Path(sys.executable).parent
-    if folder.parent != app_data_dir() / "runtime" or _is_link(folder.parent):
+    root = _runtime_root()
+    if root is None or not folder.parent.samefile(root):
         return None
-    return folder if _inventory(folder) else None
+    # PyInstaller can expand a Windows 8.3 user path. Use the spelling from
+    # cached_versions() so cleanup always excludes our own directory.
+    current = root / folder.name
+    return current if _inventory(current) else None
 
 
 def cached_versions() -> list[Path]:
     """Return known builds by last launch, including release candidates and rebuilds."""
-    root = app_data_dir() / "runtime"
-    if not root.is_dir() or _is_link(root):
+    root = _runtime_root()
+    if root is None:
         return []
     builds = [path for path in root.iterdir() if _inventory(path)]
     return sorted(builds, key=lambda path: (path / _MARKER).stat().st_mtime_ns, reverse=True)

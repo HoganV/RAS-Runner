@@ -91,6 +91,19 @@ def test_old_portable_and_source_runs_have_no_cleanup_authority(root, monkeypatc
     assert managed.is_dir()
 
 
+def test_runtime_identity_survives_different_executable_path_spelling(root, monkeypatch):
+    active = _build(root, "0.1.3", 200)
+    alias = root.parent.parent / "alternate"
+    try:
+        alias.symlink_to(root, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Symlinks unavailable: {exc}")
+    _launch(monkeypatch, alias / active.name)
+    assert cache.current_runtime() == active
+    assert cache.remove_unused_versions() == 0
+    assert active.is_dir()
+
+
 def test_links_inside_an_old_runtime_prevent_removal(root, monkeypatch):
     active = _build(root, "0.1.3", 300)
     _launch(monkeypatch, active)

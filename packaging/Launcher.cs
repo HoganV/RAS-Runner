@@ -18,9 +18,9 @@ using System.Windows.Forms;
 [DataContract]
 internal sealed class Manifest
 {
-    [DataMember(Name = "schema")] public int Schema;
-    [DataMember(Name = "version")] public string Version;
-    [DataMember(Name = "files")] public Dictionary<string, string> Files;
+    [DataMember(Name = "schema")] public int Schema { get; set; }
+    [DataMember(Name = "version")] public string Version { get; set; }
+    [DataMember(Name = "files")] public Dictionary<string, string> Files { get; set; }
 }
 
 internal static class Launcher

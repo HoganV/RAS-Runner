@@ -22,6 +22,7 @@ from typing import Any
 
 from ras_parallel_runner import __version__
 from ras_parallel_runner.logging_config import ensure_standard_streams
+from ras_parallel_runner.runtime_cache import current_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -546,6 +547,7 @@ def run_self_test(
     }
 
     all_passed = all(result.get("ok") is True for result in checks.values())
+    runtime = current_runtime()
     report: dict[str, Any] = {
         "status": "passed" if all_passed else "failed",
         "version": __version__,
@@ -554,6 +556,7 @@ def run_self_test(
             "frozen": bool(getattr(sys, "frozen", False)),
             "meipass": getattr(sys, "_MEIPASS", None),
             "executable": sys.executable,
+            "runtime": str(runtime) if runtime is not None else None,
             "python_version": platform.python_version(),
             "platform": platform.platform(),
             "qt_qpa_platform": os.environ.get("QT_QPA_PLATFORM"),
