@@ -1,5 +1,7 @@
 # RAS Parallel Runner
 
+![RAS Parallel Runner — Run HEC-RAS plans in parallel](.github/social-preview.jpg)
+
 [![Latest release](https://img.shields.io/github/v/release/HoganV/RAS-Runner)](https://github.com/HoganV/RAS-Runner/releases/latest)
 [![Windows CI](https://github.com/HoganV/RAS-Runner/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HoganV/RAS-Runner/actions/workflows/ci.yml)
 [![Release downloads](https://img.shields.io/github/downloads/HoganV/RAS-Runner/total)](https://github.com/HoganV/RAS-Runner/releases)
