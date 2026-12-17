@@ -3,12 +3,31 @@
 from __future__ import annotations
 
 import os
+import sys
+from types import ModuleType
 
 import pytest
 
 # Default to offscreen Qt rendering during test runs so tests run cleanly in CI
 # and headless terminals without popping up windows.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems() -> None:
+    if "hypothesis" not in sys.modules:
+        return
+
+    # Hypothesis scans sys.modules for local source files. In ras-commander
+    # 0.127 these deprecated aliases are proxies without a file. Asking their
+    # __getattr__ for __file__ imports optional downloaders (requests, tqdm).
+    # Register them now even if a focused run imports RAS Commander later.
+    import ras_commander
+
+    for name in ("BcoMonitor", "validation_base", "M3Model", "ebfe_models"):
+        alias = sys.modules.get(f"{ras_commander.__name__}.{name}")
+        if alias is not None and not isinstance(alias, ModuleType):
+            vars(alias).setdefault("__file__", None)
 
 
 @pytest.fixture(scope="session")
