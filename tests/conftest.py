@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
+from pathlib import Path
 from types import ModuleType
 
 import pytest
+
+from .source_integrity import assert_source_unchanged, snapshot_tree
 
 # Default to offscreen Qt rendering during test runs so tests run cleanly in CI
 # and headless terminals without popping up windows.
@@ -36,3 +40,14 @@ def qapp():
     from ras_parallel_runner.app import create_application
 
     return create_application([])
+
+
+@pytest.fixture
+def watch_source(request: pytest.FixtureRequest) -> Callable[[Path], None]:
+    """Check each registered source directory at teardown, even if the test fails."""
+
+    def watch(root: Path) -> None:
+        before = snapshot_tree(root)
+        request.addfinalizer(lambda: assert_source_unchanged(root, before))
+
+    return watch

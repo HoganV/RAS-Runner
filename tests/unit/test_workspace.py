@@ -15,7 +15,6 @@ import pytest
 
 from ras_parallel_runner.engine import workspace as ws_mod
 from ras_parallel_runner.engine._workspace_fs import (
-    file_digest,
     is_junction,
     is_link_or_junction,
     normalized_real_path,
@@ -30,6 +29,7 @@ from ras_parallel_runner.engine.workspace import (
 from ras_parallel_runner.models.config import BatchConfig, OutputMode
 from ras_parallel_runner.models.plan import PlanDescriptor
 
+from ..source_integrity import snapshot_tree
 from .fs_helpers import create_directory_link
 
 _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
@@ -147,14 +147,6 @@ def _make_config(
     )
 
 
-def _tree_digests(root: Path) -> dict[str, str]:
-    digests: dict[str, str] = {}
-    for p in sorted(root.rglob("*")):
-        if p.is_file():
-            digests[p.relative_to(root).as_posix()] = file_digest(p)
-    return digests
-
-
 def _assert_static_asset(slot: Path, destination: Path) -> None:
     if os.name == "nt":
         assert is_junction(slot)
@@ -162,7 +154,7 @@ def _assert_static_asset(slot: Path, destination: Path) -> None:
     else:
         assert slot.is_dir() and not is_link_or_junction(slot)
         assert not slot.samefile(destination)
-        assert _tree_digests(slot) == _tree_digests(destination)
+        assert snapshot_tree(slot) == snapshot_tree(destination)
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +360,7 @@ def test_prepare_rejects_unsafe_model_file_paths(
 def test_stage_uses_dest_junctions_private_dss_and_scoped_geom_cache(tmp_path: Path) -> None:
     src = tmp_path / "src"
     prj = _build_sample_project(src)
-    src_before = _tree_digests(src)
+    src_before = snapshot_tree(src)
 
     dest = tmp_path / "dest"
     scratch = tmp_path / "scratch"
@@ -431,7 +423,7 @@ def test_stage_uses_dest_junctions_private_dss_and_scoped_geom_cache(tmp_path: P
     wm.close()
     assert not wm.run_dir.exists()
     assert dest.is_dir()
-    assert _tree_digests(src) == src_before
+    assert snapshot_tree(src) == src_before
 
 
 def test_local_terrain_cannot_read_raster_outside_private_workspace(tmp_path: Path) -> None:
@@ -649,9 +641,11 @@ def test_consolidate_atomic_failure_preserves_prior_dest_and_worker_slot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
+    watch_source,
 ) -> None:
     src = tmp_path / "src"
     prj = _build_sample_project(src)
+    watch_source(src)
     dest = tmp_path / "dest"
     wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest, compute_sha256=True))
     wm.prepare()
@@ -773,7 +767,7 @@ def test_close_leaves_orphan_worker_slot_intact(tmp_path: Path) -> None:
 def test_concurrent_workers_stage_consolidate_and_cleanup(tmp_path: Path) -> None:
     src = tmp_path / "src"
     prj = _build_sample_project(src)
-    src_before = _tree_digests(src)
+    src_before = snapshot_tree(src)
     dest = tmp_path / "dest"
 
     plan_nums = [f"{i:02d}" for i in range(1, 7)]
@@ -828,7 +822,7 @@ def test_concurrent_workers_stage_consolidate_and_cleanup(tmp_path: Path) -> Non
             assert (dest / f"Coastal.bco{pnum}").read_text(encoding="utf-8") == f"bco {pnum}"
 
     assert (dest / "Boundary.dss").read_bytes() == b"BOUNDARY-DSS-ORIGINAL"
-    assert _tree_digests(src) == src_before
+    assert snapshot_tree(src) == src_before
 
 
 def test_shapefile_prj_in_gis_dir_stays_pure_static_and_empty_dest_allowed(tmp_path: Path) -> None:
@@ -906,7 +900,7 @@ def test_prepare_warns_on_inert_georas_metadata_in_geometry_only(tmp_path: Path)
         "GIS Cross Section Layer=C:\\GIS_data\\Muncie\\muncie.mdb\\XSCutLines\n",
         encoding="utf-8",
     )
-    src_before = _tree_digests(src)
+    src_before = snapshot_tree(src)
 
     dest = tmp_path / "dest"
     wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest))
@@ -920,7 +914,7 @@ def test_prepare_warns_on_inert_georas_metadata_in_geometry_only(tmp_path: Path)
 
     staged = wm.stage(1, PlanDescriptor(plan_number="01", geometry_number="01"))
     assert staged.is_file()
-    assert _tree_digests(src) == src_before
+    assert snapshot_tree(src) == src_before
     wm.cleanup(1)
     wm.close()
 
@@ -954,7 +948,7 @@ def test_prepare_quarantines_external_dxf_filename_in_working_copy_only(tmp_path
         b"DXF OffsetX= 0 \r\n"
     )
     prj.write_bytes(orig_prj_bytes)
-    src_before = _tree_digests(src)
+    src_before = snapshot_tree(src)
 
     dest = tmp_path / "dest"
     wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest))
@@ -967,7 +961,7 @@ def test_prepare_quarantines_external_dxf_filename_in_working_copy_only(tmp_path
 
     # Source .prj MUST remain byte-for-byte identical.
     assert prj.read_bytes() == orig_prj_bytes
-    assert _tree_digests(src) == src_before
+    assert snapshot_tree(src) == src_before
 
     # Working-copy dest and staged worker .prj must clear DXF Filename while preserving CRLF.
     expected_quarantined = orig_prj_bytes.replace(
@@ -1109,7 +1103,7 @@ def test_stage_rerun_from_completed_destination_excludes_prior_outputs(tmp_path:
         (dest1 / artifact).write_bytes(b"PRIOR-OUTPUT")
 
     (dest1 / "run_manifest.json").write_text("{}", encoding="utf-8")
-    dest1_before = _tree_digests(dest1)
+    dest1_before = snapshot_tree(dest1)
     dest2 = tmp_path / "dest2"
     wm2 = WorkspaceManager(_make_config(dest1 / "Coastal.prj", tmp_path / "scratch2", dest2))
     wm2.prepare()
@@ -1149,7 +1143,7 @@ def test_stage_rerun_from_completed_destination_excludes_prior_outputs(tmp_path:
     wm2.cleanup(1)
     wm2.cleanup(2)
     wm2.close()
-    assert _tree_digests(dest1) == dest1_before
+    assert snapshot_tree(dest1) == dest1_before
 
 
 def test_close_retries_already_emptied_orphan_slot_and_removes_run_dir(
@@ -1264,7 +1258,7 @@ def test_close_preserves_nonempty_orphan_slot_and_untracked_or_retained_dirs(
 def test_in_place_publishes_selected_results_and_preserves_the_model(tmp_path: Path) -> None:
     prj = _build_sample_project(tmp_path / "src")
     (prj.parent / "Coastal.g01.hdf").unlink()
-    model = _tree_digests(prj.parent)
+    model = snapshot_tree(prj.parent)
     wm = WorkspaceManager(
         _make_config(
             prj,
@@ -1303,7 +1297,7 @@ def test_in_place_publishes_selected_results_and_preserves_the_model(tmp_path: P
         assert (prj.parent / name).read_bytes() == (slot / name).read_bytes()
     assert not (prj.parent / "Coastal.p02.hdf").exists()
     assert {
-        name: digest for name, digest in _tree_digests(prj.parent).items() if name not in outputs
+        name: digest for name, digest in snapshot_tree(prj.parent).items() if name not in outputs
     } == {name: digest for name, digest in model.items() if name not in outputs}
 
     wm.reset_slot(1)
@@ -1570,7 +1564,7 @@ def test_in_place_rejects_changed_external_boundary_and_keeps_results(tmp_path: 
     external = tmp_path / "boundary.dss"
     external.write_bytes(b"original")
     prj.with_suffix(".u01").write_bytes(b"Use DSS=True\nDSS File=..\\boundary.dss\n")
-    original = _tree_digests(prj.parent)
+    original = snapshot_tree(prj.parent)
     wm = WorkspaceManager(
         _make_config(
             prj, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE,
@@ -1586,7 +1580,7 @@ def test_in_place_rejects_changed_external_boundary_and_keeps_results(tmp_path: 
         wm.consolidate(1, plan)
     wm.cleanup(1)
     wm.close()
-    assert _tree_digests(prj.parent) == original
+    assert snapshot_tree(prj.parent) == original
     (pending,) = (wm.run_dir / "_pending_copyback").glob(f"*/{result.name}")
     assert pending.read_bytes() == b"verified"
 
@@ -1614,7 +1608,7 @@ def test_remote_profile_budgets_and_stages_private_static_copies(
     wm.prepare()
     slot = wm.stage(1, PlanDescriptor("01")).parent
     assert not is_link_or_junction(slot / "Terrain")
-    assert _tree_digests(slot / "Terrain") == _tree_digests(wm.destination / "Terrain")
+    assert snapshot_tree(slot / "Terrain") == snapshot_tree(wm.destination / "Terrain")
     wm.cleanup(1)
     wm.close()
 

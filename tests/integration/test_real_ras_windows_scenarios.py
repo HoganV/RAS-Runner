@@ -30,13 +30,12 @@ from ras_parallel_runner.models import (
     WorkerStatusEvent,
 )
 
+from ..source_integrity import assert_source_unchanged, snapshot_tree
 from .test_parallel_real_ras import (
     REPO_ROOT,
     IntegrationParams,
     _assert_scratch_empty,
-    _diff_tree_snapshots,
     _extract_manifest_records,
-    _hash_directory_tree,
     _load_integration_params,
 )
 
@@ -71,11 +70,7 @@ def scenario_params() -> Iterator[IntegrationParams]:
     assert params.test_root.is_relative_to(scratch), f"{ROOT_VAR} escaped _scratch."
 
     source = params.project_prj.parent
-    for directory, subdirs, files in os.walk(source):
-        for name in (*subdirs, *files):
-            entry = Path(directory) / name
-            assert not is_link_or_junction(entry), f"Sample project contains a link: {entry}"
-    source_before = _hash_directory_tree(source)
+    source_before = snapshot_tree(source)
 
     # Reserve the empty root so a second process cannot use it at the same time.
     params.test_root.mkdir(parents=True, exist_ok=True)
@@ -84,10 +79,7 @@ def scenario_params() -> Iterator[IntegrationParams]:
     try:
         yield replace(params, test_root=runs)
     finally:
-        source_after = _hash_directory_tree(source)
-        assert source_after == source_before, (
-            "Original sample project changed:\n" + _diff_tree_snapshots(source_before, source_after)
-        )
+        assert_source_unchanged(source, source_before)
 
 
 def _load_sample(params: IntegrationParams, project: Path) -> ProjectSnapshot:

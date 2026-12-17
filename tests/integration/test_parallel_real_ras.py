@@ -23,7 +23,6 @@ Results under ``RPR_TEST_ROOT`` are intentionally retained for post-run review.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -52,7 +51,6 @@ from ras_parallel_runner.models import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APPROVED_SCRATCH_ROOT = (REPO_ROOT / "_scratch").resolve()
 DEFAULT_MAX_RUNTIME_SECONDS = 600.0
-_HASH_CHUNK_BYTES = 1024 * 1024
 _GEOMETRY_STAGE = "Geometry Preprocessor"
 _LIVE_STARTUP_STAGES = {"Preparing", "Starting HEC-RAS", "Running HEC-RAS"}
 
@@ -227,45 +225,6 @@ def _load_integration_params(
         test_root=test_root,
         max_runtime_seconds=max_runtime_seconds,
     )
-
-
-def _hash_file(path: Path) -> tuple[int, str]:
-    """Return ``(byte_size, sha256_hex)`` for a single file via streaming reads."""
-    digest = hashlib.sha256()
-    total_size = 0
-    with path.open("rb") as handle:
-        while chunk := handle.read(_HASH_CHUNK_BYTES):
-            digest.update(chunk)
-            total_size += len(chunk)
-    return total_size, digest.hexdigest()
-
-
-def _hash_directory_tree(root: Path) -> dict[str, tuple[int, str]]:
-    """Hash every regular file beneath ``root`` keyed by relative POSIX path."""
-    snapshot: dict[str, tuple[int, str]] = {}
-    for entry in sorted(root.rglob("*")):
-        if entry.is_file():
-            rel = entry.relative_to(root).as_posix()
-            snapshot[rel] = _hash_file(entry)
-    return snapshot
-
-
-def _diff_tree_snapshots(
-    before: dict[str, tuple[int, str]],
-    after: dict[str, tuple[int, str]],
-) -> str:
-    """Format human-readable additions, removals, and content changes."""
-    added = sorted(set(after) - set(before))
-    removed = sorted(set(before) - set(after))
-    modified = sorted(k for k in (set(before) & set(after)) if before[k] != after[k])
-    lines: list[str] = []
-    if added:
-        lines.append(f"  Added ({len(added)}): {', '.join(added[:20])}")
-    if removed:
-        lines.append(f"  Removed ({len(removed)}): {', '.join(removed[:20])}")
-    if modified:
-        lines.append(f"  Modified ({len(modified)}): {', '.join(modified[:20])}")
-    return "\n".join(lines) if lines else "  (no differences)"
 
 
 def _format_failure_diagnostics(
@@ -453,7 +412,7 @@ def _assert_live_clock_progress(events: list[PlanProgressEvent], plan_file: Path
 
 
 @pytest.mark.integration
-def test_parallel_real_ras_acceptance() -> None:
+def test_parallel_real_ras_acceptance(watch_source) -> None:
     """Execute an explicit opt-in parallel batch against real HEC-RAS and verify QA/immutability."""
     if os.environ.get("RPR_RUN_INTEGRATION") != "1":
         pytest.skip(
@@ -472,8 +431,8 @@ def test_parallel_real_ras_acceptance() -> None:
         f"identify_installation returned an empty version for {params.ras_exe}"
     )
 
-    source_dir = params.project_prj.parent
-    source_hashes_before = _hash_directory_tree(source_dir)
+    # 1. Check source integrity at teardown even if loading or execution fails.
+    watch_source(params.project_prj.parent)
 
     snapshot = project_loader.load_project(params.project_prj, ras_exe=params.ras_exe)
     available_plan_numbers = {plan.plan_number for plan in snapshot.plans}
@@ -527,13 +486,6 @@ def test_parallel_real_ras_acceptance() -> None:
         progress_summary, running_unsteady = _collect_live_progress(events, params.selected_plans)
         progress_path = params.test_root / "live_progress.json"
         progress_path.write_text(json.dumps(progress_summary, indent=2) + "\n", encoding="utf-8")
-
-        # 1. Verify source project directory is strictly immutable.
-        source_hashes_after = _hash_directory_tree(source_dir)
-        assert source_hashes_after == source_hashes_before, (
-            "Source HEC-RAS project directory was modified during WORKING_COPY run:\n"
-            + _diff_tree_snapshots(source_hashes_before, source_hashes_after)
-        )
 
         # 2. Verify BatchFinishedEvent emission and manifest location.
         emitted_batch_events = [ev for ev in events if isinstance(ev, BatchFinishedEvent)]

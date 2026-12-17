@@ -78,9 +78,23 @@ Both Windows CI jobs publish a per-file table in the job summary and a
 `html/index.html` to explore missed lines and branches. XML and JSON are included
 for tooling. Compare runs on the same OS and Python version.
 
-Hypothesis generates CPU topologies, plan selections, simulation dates and solver
-timestamps. If it finds a failure, rerun the reported test and keep the smallest
-reproducing input as an `@example` when fixing the bug.
+Hypothesis generates CPU topologies, plan selections, workspace reuse sequences,
+simulation dates and solver timestamps. If it finds a failure, rerun the reported
+test and keep the smallest reproducing input as an `@example` when fixing the bug.
+
+### Source integrity
+
+In a working-copy test, call the `watch_source` fixture with the **directory** of
+the finished input project before loading or running it. Register external input
+directories separately. Pytest checks each tree at teardown, including on failure.
+The snapshot records relative paths, empty directories and streaming SHA-256
+digests. It rejects links and reports added, removed and modified paths. Renames
+appear as a removal and an addition. The check compares final contents, so it
+cannot detect temporary edits restored before teardown or metadata-only changes.
+
+For in-place tests, compare `snapshot_tree` results from `tests/source_integrity.py`
+and explicitly account for the selected outputs allowed to change. These helpers
+run only in tests and add no hashing overhead to normal simulations.
 
 ### Continuous integration and solver validation
 

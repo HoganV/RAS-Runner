@@ -115,8 +115,10 @@ def test_failed_reset_slot_removes_copied_terrain_and_does_not_reuse_slot(
 def test_failed_reset_slot_records_orphan_only_when_fallback_rmtree_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    watch_source,
 ) -> None:
     prj = _build_sample_project(tmp_path / "src")
+    watch_source(prj.parent)
     dest = tmp_path / "dest"
     _disable_junctions(monkeypatch)
     wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest))
@@ -219,8 +221,10 @@ def test_close_warns_for_seed_and_parked_slot_and_scheduler_forwards(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    watch_source,
 ) -> None:
     prj = _build_sample_project(tmp_path / "src")
+    watch_source(prj.parent)
     dest = tmp_path / "dest"
     cfg = _make_config(prj, tmp_path / "scratch", dest)
     wm = WorkspaceManager(cfg)
@@ -325,8 +329,10 @@ def test_in_place_retained_worker_preserves_seed_static_targets_and_cleans_priva
 def test_prepare_rollback_warns_with_leftover_path_and_cleans_siblings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    watch_source,
 ) -> None:
     prj = _build_sample_project(tmp_path / "src")
+    watch_source(prj.parent)
     dest = tmp_path / "dest"
     wm = WorkspaceManager(_make_config(prj, tmp_path / "scratch", dest))
 

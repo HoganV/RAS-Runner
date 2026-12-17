@@ -1,11 +1,11 @@
-"""Generated invariants for solver scheduling and live progress, without HEC-RAS."""
+"""Generated scheduling, workspace and progress invariants, without HEC-RAS."""
 
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from ras_parallel_runner.engine import hardware
@@ -15,7 +15,11 @@ from ras_parallel_runner.engine.progress_parser import (
     parse_simulation_date_line,
 )
 from ras_parallel_runner.engine.scheduler import BatchScheduler
+from ras_parallel_runner.engine.workspace import WorkspaceManager
 from ras_parallel_runner.models import BatchConfig, PlanDescriptor, PlanFinishedEvent, PlanState
+
+from ..source_integrity import assert_source_unchanged, snapshot_tree
+from .test_workspace import _build_sample_project, _make_config
 
 
 @given(
@@ -58,6 +62,50 @@ def test_cancel_before_launch_finalizes_each_selected_plan_once(selection):
     assert [event.plan_number for event in finished] == list(dict.fromkeys(selected))
     assert all(event.state is PlanState.CANCELLED for event in finished)
     assert result.summary["cancelled"] == result.summary["total"] == len(set(selected))
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    actions=st.lists(
+        st.tuples(st.integers(1, 2), st.sampled_from(["cleanup", "reset", "restage"])),
+        min_size=1,
+        max_size=5,
+    )
+)
+def test_reusing_one_worker_never_changes_another_or_the_source(tmp_path_factory, actions):
+    # Each generated sequence needs a new model, including during shrinking.
+    root = tmp_path_factory.mktemp("slots")
+    prj = _build_sample_project(root / "source")
+    before = snapshot_tree(prj.parent)
+    workspace = WorkspaceManager(_make_config(prj, root / "scratch", root / "out"))
+    workspace.prepare()
+    sentinel = root / "scratch" / "unrelated.txt"
+    sentinel.write_bytes(b"keep")
+
+    def stage(worker):
+        plan = PlanDescriptor(f"{worker:02d}", geometry_number=f"{worker:02d}")
+        boundary = workspace.stage(worker, plan).parent / "Boundary.dss"
+        assert boundary.read_bytes() == b"BOUNDARY-DSS-ORIGINAL"
+        boundary.write_bytes(f"worker {worker}".encode())
+        return boundary
+
+    slots = {worker: stage(worker) for worker in (1, 2)}
+    for worker, action in actions:
+        if action == "cleanup":
+            workspace.cleanup(worker)
+        elif action == "reset":
+            workspace.reset_slot(worker)
+        slots[worker] = stage(worker)
+        assert not slots[1].samefile(slots[2])
+        for owner, boundary in slots.items():
+            assert boundary.read_bytes() == f"worker {owner}".encode()
+
+    for worker in slots:
+        workspace.cleanup(worker)
+    workspace.close()
+    assert not workspace.run_dir.exists()
+    assert sentinel.read_bytes() == b"keep"
+    assert_source_unchanged(prj.parent, before)
 
 
 def _ras_date(day: date) -> str:
