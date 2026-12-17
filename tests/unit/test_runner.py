@@ -71,9 +71,10 @@ def _pid_is_alive(pid: int) -> bool:
         finally:
             k32.CloseHandle(handle)
     try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
+        # A container's PID 1 may leave exited descendants unreaped. Their PIDs
+        # still exist, but zombies can no longer run or write solver output.
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
         return False
 
 
@@ -1467,12 +1468,13 @@ def test_plan_runner_affinity_failure_leaves_start_gate_closed(
 
         return SimpleNamespace(cpu_affinity=cpu_affinity)
 
-    monkeypatch.setattr(runner_module.psutil, "Process", fake_process)
     runner = PlanRunner(worker_target=_fake_worker_writes_marker_after_gate)
     plan = PlanDescriptor(plan_number="01", is_steady=False)
     detail = "AccessDenied" if setter_denied else "the OS applied"
-    with pytest.raises(RuntimeError, match=f"aborted before launch: .*{detail}"):
-        runner.run(config, plan, staged, 2, lambda _: None, threading.Event())
+    with monkeypatch.context() as patch:
+        patch.setattr(runner_module.psutil, "Process", fake_process)
+        with pytest.raises(RuntimeError, match=f"aborted before launch: .*{detail}"):
+            runner.run(config, plan, staged, 2, lambda _: None, threading.Event())
     assert len(attempted_pids) == 1
     assert not (staged.parent / "gate_opened.marker").exists()
     assert not _pid_is_alive(attempted_pids[0])

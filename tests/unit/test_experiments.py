@@ -29,11 +29,7 @@ from ras_parallel_runner.ui.design import apply_design
 from ras_parallel_runner.ui.engine_adapter import EngineServices
 from ras_parallel_runner.ui.experiments import ExperimentsDialog
 
-from .test_batch_workflow import (
-    _create_synthetic_project,
-    _hash_directory_tree,
-    _write_synthetic_plan_hdf,
-)
+from .test_batch_workflow import _create_synthetic_project, _write_synthetic_plan_hdf
 
 _THETA = "UNET D2 Theta"
 
@@ -131,12 +127,12 @@ def _add_theta(project: Path, plan: str, extra: bytes = b"") -> bytes:
     return contents
 
 
-def test_queue_runs_projects_in_order_and_converts_wsel_threshold(setup, tmp_path):
+def test_queue_runs_projects_in_order_and_converts_wsel_threshold(setup, tmp_path, watch_source):
     config, output, services = setup
     metric, _ = _create_synthetic_project(tmp_path / "second", ["03"], stem="Metric")
     metric.write_text(metric.read_text().replace("English Units", "SI Units"), encoding="utf-8")
-    sources = (config.project_prj.parent, metric.parent)
-    original = [_hash_directory_tree(source) for source in sources]
+    watch_source(config.project_prj.parent)
+    watch_source(metric.parent)
 
     report = ExperimentRunner(
         config,
@@ -161,7 +157,6 @@ def test_queue_runs_projects_in_order_and_converts_wsel_threshold(setup, tmp_pat
         and not cfg.project_prj.exists()
         for cfg in services.batches
     )
-    assert [_hash_directory_tree(source) for source in sources] == original
     assert results[0].manifest_path.is_file()
     assert results[1].manifest_path.is_file()
     assert retry_plans(results[0].manifest_path, results[0].output_dir / metric.name) == []
@@ -219,11 +214,11 @@ def test_queue_preserves_restart_inputs_and_continues_after_invalid_plan(setup):
     assert len(services.batches) == 1
 
 
-def test_sweep_reproducible_samples_and_exact_isolated_overrides(setup, tmp_path):
+def test_sweep_reproducible_samples_and_exact_isolated_overrides(setup, tmp_path, watch_source):
     config, output, services = setup
     before = _add_theta(config.project_prj, "01")
     _add_theta(config.project_prj, "02")
-    source = _hash_directory_tree(config.project_prj.parent)
+    watch_source(config.project_prj.parent)
     template = SweepTemplate(162, 3, (SweepRange(_THETA, 0.65, 0.80),))
     path = tmp_path / "reusable.json"
     template.save(path)
@@ -240,7 +235,6 @@ def test_sweep_reproducible_samples_and_exact_isolated_overrides(setup, tmp_path
         sweep=loaded,
     ).run()
 
-    assert _hash_directory_tree(config.project_prj.parent) == source
     assert len({result.output_dir for result in report.trials}) == 3
     for idx, result in enumerate(report.trials):
         sample = loaded.sample()[idx][_THETA]

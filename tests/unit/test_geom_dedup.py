@@ -143,10 +143,10 @@ def fake_runner(monkeypatch, model):
     return calls
 
 
-def test_prepare_and_seed_preserve_source_and_hydraulic_flags(model, fake_runner):
+def test_prepare_and_seed_preserve_source_and_hydraulic_flags(model, fake_runner, watch_source):
     cfg, plans, staged, cache = model
     cfg = replace(cfg, force_geompre=True, clear_geompre=True)
-    source_before = {path: path.read_bytes() for path in cfg.project_prj.parent.iterdir()}
+    watch_source(cfg.project_prj.parent)
     events = []
     geom_dedup.prepare_geometry(cfg, plans[0], staged, cache, events.append, threading.Event())
     assert fake_runner == [(cfg, plans[0])]
@@ -174,7 +174,6 @@ def test_prepare_and_seed_preserve_source_and_hydraulic_flags(model, fake_runner
         assert prj.with_suffix(".c01").read_bytes() == b"new tables"
         assert prj.with_suffix(".g01.hdf").read_bytes() == (cache / "g01/test.g01.hdf").read_bytes()
     assert cfg.force_geompre and cfg.clear_geompre
-    assert all(path.read_bytes() == before for path, before in source_before.items())
 
 
 @pytest.mark.parametrize(

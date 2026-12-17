@@ -18,6 +18,8 @@ env/
 .ruff_cache/
 .mypy_cache/
 .coverage
+.coverage.*
+.hypothesis/
 htmlcov/
 
 # OS & IDEs
