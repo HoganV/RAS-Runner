@@ -24,6 +24,7 @@ from ras_parallel_runner.engine.experiments import (
 from ras_parallel_runner.engine.hardware import HardwareInfo
 from ras_parallel_runner.engine.manifest import retry_plans
 from ras_parallel_runner.engine.scheduler import BatchScheduler
+from ras_parallel_runner.engine.workspace import WorkspaceManager
 from ras_parallel_runner.models import BatchConfig, OutputMode, PlanDescriptor
 from ras_parallel_runner.ui.design import apply_design
 from ras_parallel_runner.ui.engine_adapter import EngineServices
@@ -214,6 +215,38 @@ def test_queue_preserves_restart_inputs_and_continues_after_invalid_plan(setup):
     assert len(services.batches) == 1
 
 
+@pytest.mark.parametrize("invalid_kind", ["missing", "directory", "link", "missing_base"])
+def test_queue_reports_invalid_project_between_valid_rows(setup, tmp_path, invalid_kind):
+    config, output, services = setup
+    valid = config.project_prj
+    invalid = tmp_path / "invalid.prj"
+    message = "Select a .prj file"
+    if invalid_kind == "directory":
+        invalid.mkdir()
+    elif invalid_kind == "link":
+        try:
+            invalid.symlink_to(valid)
+        except OSError as exc:
+            pytest.skip(f"Symlinks unavailable: {exc}")
+        message = "Refusing link"
+    elif invalid_kind == "missing_base":
+        config = replace(config, project_prj=invalid)
+
+    report = ExperimentRunner(
+        config,
+        services=services,
+        mode="queue",
+        output_parent=output,
+        queue=(QueueEntry(valid, ("01",)), QueueEntry(invalid, None), QueueEntry(valid, ("02",))),
+    ).run()
+
+    trials = json.loads(report.path.read_text())["trials"]
+    assert [row["state"] for row in trials] == ["verified", "failed", "verified"]
+    assert trials[1]["project_prj"] == str(invalid)
+    assert message in trials[1]["notes"][-1]
+    assert [batch.selected_plans for batch in services.batches] == [["01"], ["02"]]
+
+
 def test_sweep_reproducible_samples_and_exact_isolated_overrides(setup, tmp_path, watch_source):
     config, output, services = setup
     before = _add_theta(config.project_prj, "01")
@@ -367,6 +400,28 @@ def test_output_inside_source_and_red_budget_are_blocked(setup):
     assert not services.batches
 
 
+@pytest.mark.parametrize("folder", ["output", "scratch"])
+def test_invalid_queue_entry_does_not_bypass_overlap_for_valid_source(setup, tmp_path, folder):
+    config, output, services = setup
+    second, _ = _create_synthetic_project(tmp_path / "second", ["01"])
+    unsafe = second.parent / folder
+    if folder == "output":
+        output = unsafe
+    else:
+        config = replace(config, scratch_root=unsafe)
+
+    with pytest.raises(ValueError, match="outside source"):
+        ExperimentRunner(
+            config,
+            services=services,
+            mode="queue",
+            output_parent=output,
+            queue=(QueueEntry(tmp_path / "missing.prj", None), QueueEntry(second, None)),
+        ).run()
+    assert not output.exists() and not unsafe.exists()
+    assert not services.batches
+
+
 def test_source_tree_link_and_external_model_path_fail_closed(setup, tmp_path):
     config, output, services = setup
     link = config.project_prj.parent / "Terrain" / "outside.tif"
@@ -418,6 +473,33 @@ def test_queue_cancel_stops_active_scheduler_and_marks_remaining_not_run(setup):
     report = reports[0]
     assert report.cancelled
     assert [r.state for r in report.trials] == ["cancelled", "not_run"]
+    assert len(services.batches) == 1
+
+
+def test_queue_cancel_during_scheduler_cleanup_keeps_verified_trial(setup, monkeypatch):
+    config, output, services = setup
+    runner = ExperimentRunner(
+        config,
+        services=services,
+        mode="queue",
+        output_parent=output,
+        queue=(QueueEntry(config.project_prj, ("01",)), QueueEntry(config.project_prj, ("02",))),
+    )
+    real_close = WorkspaceManager.close
+
+    def close(workspace):
+        runner.cancel()
+        real_close(workspace)
+
+    monkeypatch.setattr(WorkspaceManager, "close", close)
+    report = runner.run()
+
+    assert report.cancelled
+    assert [r.state for r in report.trials] == ["verified", "not_run"]
+    assert report.trials[0].verified_plans == 1
+    assert report.trials[0].benchmark_eligible
+    assert report.trials[0].manifest_path.is_file()
+    assert json.loads(report.path.read_text())["cancelled"]
     assert len(services.batches) == 1
 
 

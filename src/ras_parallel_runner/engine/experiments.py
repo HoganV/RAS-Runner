@@ -270,7 +270,10 @@ def _validate_plans(plans: tuple[str, ...]) -> None:
 
 def _checked_path(path: Path) -> Path:
     """Check the lexical path before resolving anything; reject redirected ancestors."""
-    path = Path(path).expanduser()
+    try:
+        path = Path(path).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"Could not expand path: {path}") from exc
     if ".." in path.parts:
         raise ValueError(f"Parent traversal is not allowed: {path}")
     path = path.absolute()
@@ -292,6 +295,17 @@ def _checked_path(path: Path) -> Path:
         ):
             raise ValueError(f"Refusing link, reparse point, or special file: {entry}")
     return path
+
+
+def _checked_project(path: Path) -> Path:
+    project = _checked_path(path)
+    if (
+        project.suffix.casefold() != ".prj"
+        or not project.is_file()
+        or project.parent == project.parent.parent
+    ):
+        raise ValueError(f"Select a .prj file in a dedicated project folder: {project}")
+    return project
 
 
 def _write_json(path: Path, document: dict) -> None:
@@ -535,23 +549,22 @@ class ExperimentRunner:
         finally:
             self._cleanup_temp_dir(path, index=index)
 
-    def _allocate(self) -> tuple[Path, dict[Path, Path], Path]:
-        paths = {}
-        for trial in self._trials:
-            project = _checked_path(trial.entry.project_prj)
-            if (
-                project.suffix.casefold() != ".prj"
-                or not project.is_file()
-                or project.parent == project.parent.parent
-            ):
-                raise ValueError(f"Select a .prj file in a dedicated project folder: {project}")
-            paths[trial.entry.project_prj] = project
-        base_project = _checked_path(self._config.project_prj)
+    def _allocate(self) -> tuple[Path, dict[Path, Path | str], Path]:
+        projects: dict[Path, Path | str] = {}
+        for path in dict.fromkeys(
+            (self._config.project_prj, *(trial.entry.project_prj for trial in self._trials))
+        ):
+            try:
+                projects[path] = _checked_project(path)
+            except (OSError, ValueError) as exc:
+                if self._mode != "queue":
+                    raise
+                projects[path] = str(exc)
         output = _checked_path(self._output_parent)
         scratch = _checked_path(self._config.scratch_root)
         if output == output.parent or scratch == scratch.parent or paths_overlap(output, scratch):
             raise ValueError("Use separate, non-overlapping output and scratch folders.")
-        for project in {*paths.values(), base_project}:
+        for project in {path for path in projects.values() if isinstance(path, Path)}:
             if is_same_or_subpath(output, project.parent) or paths_overlap(scratch, project.parent):
                 raise ValueError(
                     f"Output and scratch folders must be outside source: {project.parent}"
@@ -561,7 +574,7 @@ class ExperimentRunner:
             self._check_budget(layout)
         output.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix=f"{self._mode}-", dir=output))
-        return directory, paths, scratch
+        return directory, projects, scratch
 
     def _check_budget(self, layout: BenchmarkTrial) -> str | None:
         level, message = self._services.assess_budget(
@@ -617,20 +630,29 @@ class ExperimentRunner:
             if self._started:
                 raise RuntimeError("An ExperimentRunner can only be run once.")
             self._started = True
-        directory, paths, scratch = self._allocate()
-        base_units = RasPrj.get_project_units(_checked_path(self._config.project_prj)) or "ft"
-        results = [
-            TrialResult(
-                index,
-                trial.label,
-                paths[trial.entry.project_prj],
-                trial.entry.plans or (),
-                trial.layout,
-                "not_run",
-                parameters=trial.parameters,
+        directory, projects, scratch = self._allocate()
+        base = projects[self._config.project_prj]
+        base_units = "ft"
+        if isinstance(base, Path):
+            try:
+                base_units = RasPrj.get_project_units(_checked_path(base)) or "ft"
+            except (OSError, ValueError):
+                if self._mode != "queue":
+                    raise
+        results = []
+        for index, trial in enumerate(self._trials, start=1):
+            project = projects[trial.entry.project_prj]
+            results.append(
+                TrialResult(
+                    index,
+                    trial.label,
+                    project if isinstance(project, Path) else trial.entry.project_prj,
+                    trial.entry.plans or (),
+                    trial.layout,
+                    "not_run",
+                    parameters=trial.parameters,
+                )
             )
-            for index, trial in enumerate(self._trials, start=1)
-        ]
         report = self._report(directory, results)
         self._progress(0, f"Output: {directory}")
         with self._temp_dir("inputs-", directory) as input_root:
@@ -641,7 +663,11 @@ class ExperimentRunner:
                 self._progress(result.index, f"{trial.label}: preparing isolated inputs…")
                 queue_model: Path | None = None
                 try:
+                    project = projects[trial.entry.project_prj]
+                    if isinstance(project, str):
+                        raise ValueError(project)
                     if reference is None or self._mode == "queue":
+                        project = _checked_project(project)
                         model = (
                             input_root / f"model-{result.index:04d}"
                             if self._mode == "queue"
@@ -650,7 +676,7 @@ class ExperimentRunner:
                         if self._mode == "queue":
                             queue_model = model
                         model.mkdir()
-                        reference = self._snapshot(result.project_prj, trial.entry, model)
+                        reference = self._snapshot(project, trial.entry, model)
                         if self._sweep is not None:
                             assert result.parameters is not None
                             _sweep_updates(
@@ -894,9 +920,10 @@ class _BatchEvents:
             )
         if self._retried:
             notes.append("A plan was retried; this run is excluded from benchmark comparisons.")
+        # A stop during scheduler cleanup still halts the experiment after this trial.
         return replace(
             trial,
-            state="cancelled" if cancelled else ("verified" if verified else "failed"),
+            state="verified" if verified else ("cancelled" if cancelled else "failed"),
             output_dir=dest if dest.is_dir() else None,
             manifest_path=manifest,
             plan_results=evidence,
@@ -904,7 +931,6 @@ class _BatchEvents:
             notes=tuple(dict.fromkeys(notes)),
             benchmark_eligible=(
                 verified
-                and not cancelled
                 and not self._retried
                 and elapsed > 0
                 and all(plan["error_count"] == 0 for plan in evidence)

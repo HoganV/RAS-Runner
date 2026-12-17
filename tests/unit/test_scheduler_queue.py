@@ -653,6 +653,87 @@ def test_smart_skip_bypassed_on_clear_geompre_and_no_workers_when_all_skipped(
     assert events2.of_type(WorkerStatusEvent) == []
 
 
+@pytest.mark.parametrize("in_place", [False, True])
+def test_all_current_writes_only_manifest_and_preserves_qa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_place: bool, watch_source,
+) -> None:
+    from ras_parallel_runner.engine import manifest, workspace
+
+    prj, exe, desc = make_project(
+        tmp_path, ["01"], existing_hdfs={"01": ExistingResultStatus.COMPLETE}
+    )
+    watch_source(prj.parent)
+    cfg = make_config(
+        prj, exe, ["01"], smart_skip=True,
+        dest_folder=prj.parent if in_place else tmp_path / "out",
+        output_mode=OutputMode.IN_PLACE if in_place else OutputMode.WORKING_COPY,
+        in_place_confirmed=in_place,
+    )
+    monkeypatch.setattr(
+        workspace.shutil, "disk_usage", lambda _: type("Usage", (), {"free": 1})()
+    )
+    runner = FakeRunner()
+    scheduler, events = make_scheduler(
+        cfg, desc, runner=runner, workspace_factory=workspace.WorkspaceManager,
+        manifest_factory=manifest.ManifestWriter,
+        hdf_inspector=make_inspector(
+            per_plan={"01": PlanQaMetrics(completion_verified=True, volume_error_pct=5.2)}
+        ),
+    )
+    result = scheduler.run()
+    assert_all_finalized_once(events, result, ["01"], PlanState.SKIPPED)
+    assert runner.started_order == []
+    assert result.manifest_path is not None
+    assert list(result.manifest_path.parent.iterdir()) == [result.manifest_path]
+    assert not (cfg.scratch_root / "_model_seed").exists()
+    assert scheduler.jobs[0].needs_review
+    assert scheduler.retryable_plans() == []
+    assert scheduler.retryable_plans(include_warnings=True) == ["01"]
+    assert manifest.retry_plans(result.manifest_path, prj) == []
+    assert manifest.retry_plans(result.manifest_path, prj, include_warnings=True) == ["01"]
+
+
+def test_cancel_and_promote_during_workspace_preparation(tmp_path: Path) -> None:
+    plans = ["01", "02", "03", "04"]
+    prj, exe, desc = make_project(tmp_path, plans, runtimes={"01": 100, "04": 1})
+    runner = FakeRunner()
+    actions = []
+
+    class PreparingWorkspace(FakeWorkspace):
+        def prepare(self):
+            actions.extend([batch.cancel_plan("02"), batch.move_to_top("04")])
+            return super().prepare()
+
+    batch, events = make_scheduler(
+        make_config(prj, exe, plans, max_workers=1, queue_order=QueueOrder.LONGEST_FIRST),
+        desc, runner=runner, workspace_factory=PreparingWorkspace,
+    )
+    assert batch.cancel_plan("03")
+    result = batch.run()
+    assert actions == [True, True]
+    assert runner.started_order == ["04", "01"]
+    assert_all_finalized_once(events, result, plans)
+    assert result.summary["cancelled"] == 2
+
+
+def test_cancel_wins_during_existing_hdf_inspection(tmp_path: Path) -> None:
+    prj, exe, desc = make_project(
+        tmp_path, ["01"], existing_hdfs={"01": ExistingResultStatus.COMPLETE}
+    )
+    accepted = []
+
+    def inspect(_path, **_kwargs):
+        accepted.append(batch.cancel_plan("01"))
+        return PlanQaMetrics(completion_verified=True)
+
+    batch, events = make_scheduler(
+        make_config(prj, exe, ["01"], smart_skip=True), desc, hdf_inspector=inspect,
+    )
+    result = batch.run()
+    assert accepted == [True]
+    assert_all_finalized_once(events, result, ["01"], PlanState.CANCELLED)
+
+
 def test_smart_skip_restats_audited_inputs_and_rejects_deleted_or_changed_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

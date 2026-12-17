@@ -4,8 +4,8 @@
 
 1. Validating paths, disk headroom, symlinks/junctions, and model-file path
    references during ``prepare()``.
-2. Seeding an independent model copy, excluding prior results. In-place runs
-   keep the seed entirely in scratch.
+2. Seeding an independent model copy, including prior results only when used
+   as inputs. In-place runs keep the seed entirely in scratch.
 3. Staging each scheduled plan into its own fresh worker slot under a unique
    scratch run directory, using private copies of model/geometry/DSS files and
    NTFS directory junctions to the staged copy of pure static geospatial
@@ -36,6 +36,7 @@ from ras_parallel_runner.engine._copyback import (
     ModelReferences,
     check_output_path,
     check_unlinked,
+    geometry_associations,
     relative_reference,
 )
 from ras_parallel_runner.engine._workspace_fs import (
@@ -80,11 +81,17 @@ _RUNNER_FILES = frozenset({"run_manifest.json", "run_manifest.csv", "run_summary
 _MODEL_TEXT_EXT_RE = re.compile(r"^\.(prj|rasmap|[pgufqs]\d{2})$", re.IGNORECASE)
 
 # Plan-specific output files skipped when seeding working copy / worker slots.
+_RESTART_OUTPUT_RE = re.compile(
+    r"(?P<stem>.+)\.p(?P<plan>[0-9]{2})"
+    r"(?:\.[0-9]{1,2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[0-9]{4} [0-9]{4})?"
+    r"\.rst",
+    re.IGNORECASE,
+)
 _PLAN_OUTPUT_FILE_RE = re.compile(
     r"(?:"
     r"\.p\d{2}\.hdf(?:\.[A-Za-z0-9_.-]+)?$"
     r"|\.p\d{2}\.tmp\.hdf$"
-    r"|\.p\d{2}\.(?:rst|log|blf|txt|tmp|err|out|comp_msgs\.txt|computemsgs\.txt)$"
+    r"|\.p\d{2}\.(?:log|blf|txt|tmp|err|out|comp_msgs\.txt|computemsgs\.txt)$"
     r"|\.bco\d{2}$"
     r"|\.ic\.o\d{2}$"
     r"|\.o\d{2}$"
@@ -113,7 +120,8 @@ _NON_STATIC_FILE_RE = re.compile(
     r"\.dss$"
     r"|\.rasmap$"
     r"|\.[pgufqs]\d{2}$"
-    r"|\.p\d{2}\.(?:hdf|rst)$"
+    r"|\.p\d{2}\.hdf$"
+    r"|\.rst$"
     r"|\.g\d{2}\.hdf$"
     r"|\.u\d{2}\.hdf$"
     r"|\.(?:c|x|bco|o|b|r|d)\d{2}$"
@@ -311,6 +319,13 @@ class _ActiveSlot:
 
 
 _FileState = tuple[int, int, int, int, int]
+_Artifact = tuple[Path, Path]  # Staged file and destination-relative path.
+
+
+@dataclass
+class _PlanOutputs:
+    auxiliary: list[_Artifact]
+    embedded_pair: tuple[_Artifact, _Artifact] | None = None
 
 
 def _file_state(st: os.stat_result) -> _FileState:
@@ -348,7 +363,7 @@ def _is_skipped_file_name(filename: str) -> bool:
         return True
     if any(name_cf.endswith(sfx) for sfx in _SKIP_TEMP_SUFFIXES):
         return True
-    return bool(_PLAN_OUTPUT_FILE_RE.search(name_cf))
+    return bool(_RESTART_OUTPUT_RE.fullmatch(name_cf) or _PLAN_OUTPUT_FILE_RE.search(name_cf))
 
 
 def _geom_cache_number(filename: str) -> str | None:
@@ -518,6 +533,16 @@ def _scan_key_value_model_file(
     suffix_cf = path.suffix.casefold()
     is_geom_file = bool(_GEOM_TEXT_EXT_RE.fullmatch(suffix_cf))
     is_prj_file = suffix_cf == ".prj"
+    prior = None
+    if re.fullmatch(r"\.u\d{2}", suffix_cf):
+        flow = project_loader._extract_dss_and_restart_refs(path)
+        # Active boundaries can implicitly use the project DSS.
+        for value in flow.active_dss:
+            references.record(path, "dss file", value)
+        if flow.prior_ws:
+            prior = relative_reference(path, project_root, flow.prior_ws)
+            if prior is not None:
+                references.prior_solutions[path] = project_loader.prior_ws_candidates(prior)
 
     warnings: list[str] = []
     quarantine_lines: list[int] = []
@@ -612,13 +637,15 @@ def _scan_key_value_model_file(
                 f"Unsafe path reference in {path.name}:{line_no} ({display_key}): {reason}"
             )
         _record_writable_dir(key_cf, value, path, project_root, private_dirs)
+        if (
+            key_cf == "prior ws filename" and prior is not None
+            and relative_reference(path, project_root, value) == prior
+            and re.search(r"\.(?:p\d{2}\.hdf|o\d{2})$", prior.name, re.IGNORECASE)
+        ):
+            # The immutable seed protects both direct and implicit prior results.
+            # Only in-place publication would replace the input in the source.
+            continue
         references.record(path, key_cf, value)
-
-    if re.fullmatch(r"\.u\d{2}", suffix_cf):
-        # HEC-RAS also supports implicitly using the project DSS for active boundaries.
-        dss_refs = project_loader._extract_dss_and_restart_refs(path)
-        for value in dss_refs.active_dss:
-            references.record(path, "dss file", value)
 
     return _TextFileScanResult(
         warnings=tuple(warnings),
@@ -729,6 +756,8 @@ class WorkspaceManager:
         self._references = ModelReferences(self._source_dir, self._project_stem)
         self.terrain_inputs: frozenset[Path] = frozenset()
         self.mapper_terrain: MapperTerrain | None = None
+        self.prior_inputs: dict[Path, frozenset[Path]] = {}
+        self._prior_result_names: set[str] = set()
 
         self._destination: Path | None = None
         self._run_dir: Path | None = None
@@ -737,6 +766,7 @@ class WorkspaceManager:
         self._source_names: dict[str, str] = {}
         self._excluded_dss: set[str] = set()
         self._dss_routes: dict[str, list[tuple[Path, Path]]] = {}
+        self._inventory: _SourceInventory | None = None
         self._prepared = False
         self._closed = False
         self._use_junctions = False
@@ -771,15 +801,15 @@ class WorkspaceManager:
     def manifest_dir(self) -> Path:
         return self.run_dir if self._in_place else self.destination
 
-    def prepare(self) -> list[str]:
-        """Run preflight checks, seed working-copy destination, and create scratch run dir."""
+    def inspect_source(self) -> None:
+        """Validate and inventory the source without allocating destination or scratch space."""
         with self._state_lock:
             if self._prepared:
                 raise WorkspaceError("WorkspaceManager.prepare() has already been called")
             if self._closed:
                 raise WorkspaceError("WorkspaceManager has already been closed")
-
-        warnings: list[str] = []
+            if self._inventory is not None:
+                return
 
         if self._in_place and self._config.in_place_confirmed is not True:
             raise WorkspacePreflightError(
@@ -799,8 +829,21 @@ class WorkspaceManager:
             raise WorkspacePreflightError(
                 f"Refusing filesystem root as source project directory: {self._source_dir}"
             )
+        self._inventory = self._scan_source_project()
 
-        # 3. Validate scratch root and destination path (before touching disk).
+    def prepare(self, runnable: frozenset[str] | None = None) -> list[str]:
+        """Materialize a validated snapshot for just the plans that will run."""
+        self.inspect_source()
+        assert self._inventory is not None
+        inventory = self._inventory
+        self._inventory = None
+        warnings = list(inventory.warnings)
+        if runnable is not None:
+            if not runnable.issubset(self._selected):
+                raise WorkspaceSafetyError("Runnable plans must belong to the selected batch.")
+            self._selected = runnable
+
+        # Validate scratch root and destination path before touching disk.
         scratch_root = Path(os.path.abspath(str(self._config.scratch_root)))
         try:
             check_unlinked(scratch_root)
@@ -862,9 +905,6 @@ class WorkspaceManager:
                 f"Destination ({dest_path}) and scratch_root ({scratch_root}) overlap."
             )
 
-        # 5. Inventory source, reject symlinks/junctions, and scan model files for unsafe paths.
-        inventory = self._scan_source_project()
-        warnings.extend(inventory.warnings)
         if self._in_place:
             self._preflight_copyback()
 
@@ -915,6 +955,17 @@ class WorkspaceManager:
                         f"Allocated destination ({dest_path}) overlaps "
                         f"scratch_root ({scratch_root})."
                     )
+
+            if not self._selected:
+                # Skipped plans point into the source. Only their manifest needs a home.
+                self._verify_source_unmodified(inventory.snapshot)
+                if self._in_place:
+                    created_run_dir = _make_unique_dir(scratch_root, f"{self._project_stem}_run")
+                with self._state_lock:
+                    self._destination = dest_path
+                    self._run_dir = created_run_dir
+                    self._prepared = True
+                return warnings
 
             created_run_dir = _make_unique_dir(scratch_root, f"{self._project_stem}_run")
             seed_dir = created_run_dir / "_model_seed"
@@ -1080,7 +1131,15 @@ class WorkspaceManager:
             if parked_slot is not None:
                 static_links = self._scrub_slot(parked_slot)
             # Copy root model files, target plan geometry HDF/cache, and private DSS copies.
+            own_results = {
+                f"{self._project_stem}.p{plan_num}.hdf".casefold(),
+                f"{self._project_stem}.o{plan_num}".casefold(),
+            }
             for filename in base_root_files:
+                # Another plan may consume these from the seed as a prior solution.
+                # The producing worker must never be verified against its old result.
+                if filename.casefold() in own_results:
+                    continue
                 file_geom = _geom_cache_number(filename)
                 if file_geom is not None and geom_num is not None and file_geom != geom_num:
                     continue
@@ -1181,8 +1240,6 @@ class WorkspaceManager:
 
         with self._state_lock:
             self._require_prepared()
-            assert self._destination is not None
-            dest_dir = self._destination
             slot = self._active_slots.get(worker_id)
 
         if slot is None:
@@ -1213,30 +1270,66 @@ class WorkspaceManager:
         contents = [(staged_hdf, hdf_relative)]
         with self._consolidate_lock:
             try:
-                contents[:0] = self._collect_plan_output_files(slot)
+                outputs = self._collect_plan_output_files(slot)
+                contents[:0] = [*outputs.auxiliary, *(outputs.embedded_pair or ())]
                 if self._in_place:
                     self._verify_source_unmodified(self._source_snapshot, publishing=True)
                 if self._references.is_protected(hdf_relative):
                     raise WorkspaceSafetyError(
                         f"Result HDF is referenced as a model input: {hdf_relative}"
                     )
-                for src, relative in contents:
-                    target = self._publication_target(dest_dir, relative)
-                    if self._in_place:
-                        self._publish_in_place(src, target)
-                        name = target.relative_to(dest_dir).as_posix()
-                        self._source_snapshot[name] = _file_state(target.lstat())
-                        self._source_names[name.casefold()] = name
-                    else:
-                        checksum = file_digest(src) if self._config.compute_sha256 else None
-                        atomic_copy_file(src, target, expected_sha256=checksum)
+                for src, relative in outputs.auxiliary:
+                    self._publish_artifact(src, relative)
+                if outputs.embedded_pair:
+                    self._publish_geometry_pair(*outputs.embedded_pair)
+                return self._publish_artifact(staged_hdf, hdf_relative)
             except (OSError, WorkspaceError) as exc:
                 recovery = self._save_pending_copyback(plan_num, contents)
                 raise WorkspaceConsolidationError(
                     f"Atomic consolidation failed for plan p{plan_num}: {exc}. {recovery}"
                 ) from exc
 
+    def _publish_artifact(self, src: Path, relative: Path) -> Path:
+        target = self._publication_target(self.destination, relative)
+        if self._in_place:
+            self._publish_in_place(src, target)
+            name = target.relative_to(self.destination).as_posix()
+            self._source_snapshot[name] = _file_state(target.lstat())
+            self._source_names[name.casefold()] = name
+        else:
+            checksum = file_digest(src) if self._config.compute_sha256 else None
+            atomic_copy_file(src, target, expected_sha256=checksum)
         return target
+
+    def _publish_geometry_pair(self, hdf: _Artifact, xfile: _Artifact) -> None:
+        """Install the disposable run geometry first, restoring it if the HDF is locked."""
+        assert self._seed_dir is not None
+        _, relative = xfile
+        previous = self._publication_target(self.destination, relative)
+        original = check_output_path(self._seed_dir, relative)
+        if previous.is_file() != original.is_file() or (
+            previous.is_file() and file_digest(previous) != file_digest(original)
+        ):
+            raise WorkspaceSafetyError(f"Run geometry changed during this run: {previous}")
+        target = self._publish_artifact(*xfile)
+        installed = _file_state(target.lstat())
+        try:
+            self._publish_artifact(*hdf)
+        except (OSError, WorkspaceError) as exc:
+            try:
+                check_unlinked(target)
+                if _file_state(target.lstat()) != installed:
+                    raise WorkspaceSafetyError(f"Run geometry was edited during rollback: {target}")
+                if original.is_file():
+                    self._publish_artifact(original, relative)
+                else:
+                    target.unlink()
+                    if self._in_place:
+                        self._source_snapshot.pop(target.name)
+                        self._source_names.pop(target.name.casefold())
+            except (OSError, WorkspaceError) as rollback:
+                raise WorkspaceSafetyError(f"{exc}; geometry rollback failed: {rollback}") from exc
+            raise
 
     def _publish_in_place(self, src: Path, target: Path) -> None:
         """Verify the copy, then recheck the model just before the final rename."""
@@ -1743,6 +1836,15 @@ class WorkspaceManager:
             raise WorkspaceSafetyError(
                 "Source contains case-colliding paths; cannot publish safely."
             )
+        for flow, candidates in self._references.prior_solutions.items():
+            names = {path.as_posix().casefold() for path in candidates}
+            existing = names.intersection(self._source_names)
+            self.prior_inputs[flow] = frozenset(
+                self._source_dir / self._source_names[name] for name in existing
+            )
+            self._prior_result_names.update(existing)
+        if self._in_place:
+            self._references.inputs.update(self._prior_result_names)
         self._dss_routes, self._excluded_dss, dss_warnings = self._references.dss_routes(
             self._selected, self._source_names
         )
@@ -1852,7 +1954,9 @@ class WorkspaceManager:
                             ):
                                 quarantine_files[rel_path] = scan_result.quarantine_lines
 
-                    if not _is_skipped_file_name(entry.name) or child.suffix.lower() == ".rst":
+                    if not _is_skipped_file_name(entry.name) or suffix_cf in {".rst", ".hdf"} or (
+                        re.fullmatch(r"\.o\d{2}", suffix_cf)
+                    ):
                         total_copied_bytes += st.st_size
 
         _walk(root_subdir, rel_prefix, depth)
@@ -1874,7 +1978,10 @@ class WorkspaceManager:
     ) -> list[str]:
         """Validate free space on destination and scratch volumes."""
         warnings: list[str] = []
-        plan_count = max(1, len(self._config.selected_plans))
+        plan_count = len(self._selected)
+        if not plan_count:
+            return warnings
+        workers = min(plan_count, self._config.max_workers)
 
         dest_needed = plan_count * inventory.estimated_output_hdf_bytes
         dest_needed += inventory.estimated_output_hdf_bytes  # atomic temp on publication volume
@@ -1883,18 +1990,18 @@ class WorkspaceManager:
         per_worker_copy = inventory.base_copied_bytes + (
             0 if use_junctions else inventory.static_dirs_bytes
         )
-        scratch_needed = self._config.max_workers * (
+        scratch_needed = workers * (
             per_worker_copy + inventory.estimated_output_hdf_bytes
         )
         if self._config.remote_profile is not None:
             # Portable requests use a private bundle alongside the staging slot.
-            scratch_needed += self._config.max_workers * (
+            scratch_needed += workers * (
                 per_worker_copy + inventory.estimated_output_hdf_bytes
             )
         elif self._config.dedup_geompre and plan_count > 1:
             # Cache and private overlay can coexist with live slot copies.
             scratch_needed += inventory.base_copied_bytes + (
-                self._config.max_workers * inventory.estimated_output_hdf_bytes
+                workers * inventory.estimated_output_hdf_bytes
             )
         if not seeded:
             scratch_needed += inventory.base_copied_bytes
@@ -1942,6 +2049,8 @@ class WorkspaceManager:
         key = relative.casefold()
         if key in self._excluded_dss:
             return True
+        if key in self._prior_result_names:
+            return False
         if key.endswith(".rst") and self._references.is_protected(Path(relative)):
             return False  # A prior restart may be an explicit input to another plan.
         return _is_skipped_file_name(Path(relative).name)
@@ -2045,7 +2154,9 @@ class WorkspaceManager:
                 "aborting to guarantee a consistent working copy."
             )
 
-    def _auxiliary_names(self, plan_num: str, geometry_number: str | None) -> set[str]:
+    def _auxiliary_names(
+        self, plan_num: str, geometry_number: str | None, filenames: tuple[str, ...]
+    ) -> set[str]:
         stem_cf = self._project_stem.casefold()
         names = {
             f"{stem_cf}.bco{plan_num}",
@@ -2053,8 +2164,11 @@ class WorkspaceManager:
             f"{stem_cf}.ic.o{plan_num}",
             f"{stem_cf}.c{plan_num}",
             f"{stem_cf}.x{plan_num}",
-            f"{stem_cf}.p{plan_num}.rst",
         }
+        for name in filenames:
+            match = _RESTART_OUTPUT_RE.fullmatch(name)
+            if match and match["stem"].casefold() == stem_cf and match["plan"] == plan_num:
+                names.add(name.casefold())
         if not self._in_place:
             names.update(
                 f"{stem_cf}.p{plan_num}.{suffix}"
@@ -2067,11 +2181,16 @@ class WorkspaceManager:
         return names
 
     def _preflight_copyback(self) -> None:
+        from ras_parallel_runner.engine.geom_dedup import _geometry_files, _needs_preprocessing
+
+        root_files = tuple(name for name in self._source_names if "/" not in name)
         try:
             for plan in sorted(self._selected):
                 if f"{self._project_stem}.p{plan}".casefold() not in self._source_names:
                     raise WorkspaceSafetyError(f"Selected plan p{plan} is missing from the model.")
-                names = self._auxiliary_names(plan, self._references.geometries.get(plan))
+                names = self._auxiliary_names(
+                    plan, self._references.geometries.get(plan), root_files,
+                )
                 hdf = f"{self._project_stem}.p{plan}.hdf".casefold()
                 if self._references.is_protected(Path(hdf)):
                     raise WorkspaceSafetyError(f"Result HDF is referenced as a model input: {hdf}")
@@ -2084,14 +2203,10 @@ class WorkspaceManager:
                         self._source_dir, Path(self._source_names.get(name, name))
                     )
                     if _GEOM_CACHE_RE.search(name) and name.endswith(".hdf") and target.is_file():
-                        geometry_name = self._source_names.get(name.removesuffix(".hdf"))
-                        if geometry_name is not None:
-                            geometry = self._source_dir / geometry_name
-                            if (
-                                target.stat().st_size > 0
-                                and target.stat().st_mtime_ns >= geometry.stat().st_mtime_ns
-                            ):
-                                continue  # A fresh geometry HDF is never published.
+                        tag = target.with_suffix("").suffix[1:]
+                        products = _geometry_files(self._source_prj, tag)
+                        if products[0].is_file() and not _needs_preprocessing(*products):
+                            continue
                     if name in self._source_names and project_loader._is_file_write_locked(target):
                         raise WorkspacePreflightError(f"Selected output is write-locked: {target}")
         except OSError as exc:
@@ -2106,34 +2221,49 @@ class WorkspaceManager:
             if len(str(preview / path.relative_to(copy_root))) > _STAGED_PATH_WARN_CHARS
         ]
 
-    def _collect_plan_output_files(self, slot: _ActiveSlot) -> list[tuple[Path, Path]]:
+    def _collect_plan_output_files(self, slot: _ActiveSlot) -> _PlanOutputs:
         """Select regular, generated artifacts and their publication paths."""
         assert self._seed_dir is not None
-        allowed = self._auxiliary_names(slot.plan_number, slot.geometry_number)
-        collected = []
-        for child in sorted(slot.slot_dir.iterdir(), key=lambda path: path.name.casefold()):
+        children = sorted(slot.slot_dir.iterdir(), key=lambda path: path.name.casefold())
+        allowed = self._auxiliary_names(
+            slot.plan_number, slot.geometry_number, tuple(child.name for child in children)
+        )
+        outputs = _PlanOutputs([])
+        geometry_changes = {}
+        for child in children:
             key = child.name.casefold()
-            if key not in allowed or self._references.is_protected(Path(child.name)):
+            if key not in allowed:
                 continue
+            protected = self._references.is_protected(Path(child.name))
+            if protected and not _GEOM_CACHE_RE.search(key):
+                continue
+            if key.endswith(".rst") and (
+                is_link_or_junction(child) or not child.is_file() or not child.stat().st_size
+            ):
+                raise WorkspaceSafetyError(f"Invalid restart output: {child.name}")
             if is_link_or_junction(child) or not child.is_file():
                 continue
             previous_name = self._source_names.get(key, child.name)
             baseline = self._seed_dir / previous_name
             if _GEOM_CACHE_RE.search(key):
-                if not child.stat().st_size:
+                if baseline.is_file() and (
+                    child.stat().st_mtime_ns == baseline.stat().st_mtime_ns
+                    and file_digest(child) == file_digest(baseline)
+                ):
                     continue
-                if baseline.is_file() and file_digest(child) == file_digest(baseline):
+                number = _geom_cache_number(key)
+                if number == slot.geometry_number:
+                    geometry_changes[child.suffix.casefold()] = (child, Path(previous_name))
                     continue
-                if key.endswith(".hdf"):
-                    previous = check_output_path(self.destination, Path(previous_name))
-                    if not self._geometry_hdf_needs_update(child, previous, baseline):
-                        continue
-                elif _geom_cache_number(key) != slot.geometry_number and (
-                    baseline.exists()
-                    or _geom_cache_number(key) in self._references.geometries.values()
+                if (
+                    protected or not child.stat().st_size or baseline.exists()
+                    or number in self._references.geometries.values()
                 ):
                     continue  # A cache for a different geometry was not ours to replace.
-            collected.append((child, Path(previous_name)))
+            outputs.auxiliary.append((child, Path(previous_name)))
+
+        if geometry_changes:
+            self._collect_geometry_outputs(slot, geometry_changes, outputs)
 
         for relative, destination in self._dss_routes.get(slot.plan_number, ()):
             if self._references.is_protected(destination):
@@ -2144,8 +2274,69 @@ class WorkspaceManager:
             baseline = self._seed_dir / relative
             if baseline.is_file() and file_digest(child) == file_digest(baseline):
                 continue
-            collected.append((child, destination))
-        return collected
+            outputs.auxiliary.append((child, destination))
+        return outputs
+
+    def _collect_geometry_outputs(
+        self, slot: _ActiveSlot, changes: dict[str, _Artifact], outputs: _PlanOutputs,
+    ) -> None:
+        """Keep or replace a matched embedded-table pair, never just its changed half."""
+        from ras_parallel_runner.engine.geom_dedup import (
+            _embedded_compiled_tables_status,
+            _geometry_files,
+            _is_fresh_file,
+            embedded_geometry_ready,
+        )
+
+        assert self._seed_dir is not None and slot.geometry_number is not None
+        tag = f"g{slot.geometry_number}"
+        geom, hdf, tables, xfile = _geometry_files(slot.slot_dir / self._source_prj.name, tag)
+        authored = self._seed_dir / geom.name
+        if not authored.is_file():
+            return
+        oldest = authored.stat().st_mtime_ns
+        # A standalone .c## indicates legacy preprocessing. In its absence a
+        # regenerated .x## or compiled 7.x HDF requires the matching other half.
+        if not _is_fresh_file(tables, oldest_ns=oldest) and (
+            xfile.suffix in changes or (
+                ".hdf" in changes and _embedded_compiled_tables_status(hdf)[0]
+            )
+        ):
+            previous, old_x = (
+                check_output_path(
+                    self.destination, Path(self._source_names.get(path.name.casefold(), path.name))
+                )
+                for path in (hdf, xfile)
+            )
+            if embedded_geometry_ready(previous, old_x, oldest_ns=oldest):
+                return  # Also covers a pair already published by a sibling worker.
+            if ".hdf" not in changes or xfile.suffix not in changes:
+                raise WorkspaceSafetyError(f"Missing refreshed geometry product for {tag}")
+            new_hdf, new_x = changes[".hdf"], changes[xfile.suffix]
+            if any(self._references.is_protected(rel) for _, rel in (new_hdf, new_x)):
+                raise WorkspaceSafetyError(f"Cannot replace protected geometry products for {tag}")
+            if not embedded_geometry_ready(new_hdf[0], new_x[0], oldest_ns=oldest):
+                raise WorkspaceSafetyError(f"Incomplete compiled geometry pair for {tag}")
+            self._verify_geometry_associations(previous, new_hdf[0])
+            outputs.embedded_pair = new_hdf, new_x
+            return
+
+        for child, relative in changes.values():
+            if self._references.is_protected(relative) or not child.stat().st_size:
+                continue
+            if child.suffix.casefold() == ".hdf":
+                previous = check_output_path(self.destination, relative)
+                if not self._geometry_hdf_needs_update(child, previous, self._seed_dir / relative):
+                    continue
+                self._verify_geometry_associations(previous, child)
+            outputs.auxiliary.append((child, relative))
+
+    @staticmethod
+    def _verify_geometry_associations(previous: Path, candidate: Path) -> None:
+        if previous.is_file() and previous.stat().st_size:
+            saved = geometry_associations(previous)
+            if saved and not saved.items() <= geometry_associations(candidate).items():
+                raise WorkspaceSafetyError(f"Authored geometry associations changed in {candidate}")
 
     def _geometry_hdf_needs_update(self, artifact: Path, previous: Path, baseline: Path) -> bool:
         import h5py

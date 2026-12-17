@@ -280,7 +280,17 @@ def test_phase0_shared_geometry(scenario_params: IntegrationParams) -> None:
 
     import h5py
 
+    from ras_parallel_runner.engine._copyback import geometry_associations
+    from ras_parallel_runner.engine.geom_dedup import _geometry_files, _needs_preprocessing
     from ras_parallel_runner.engine.hdf_qa import _read_compute_messages
+
+    # Validate the final working copy, not just the private preprocessor cache.
+    published = result.manifest.parent / project.name
+    geometry = _geometry_files(published, "g01")
+    assert not _needs_preprocessing(*geometry), f"Published geometry not reusable: {published}"
+    original = project.with_suffix(".g01.hdf")
+    if original.is_file():
+        assert geometry_associations(original).items() <= geometry_associations(geometry[1]).items()
 
     # Guard against silent native re-preprocessing on seeded plans via version-agnostic
     # preprocessor rows only; do not rely on the unrelated "Completing Geometry, Flow and Plan"

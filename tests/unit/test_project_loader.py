@@ -12,10 +12,12 @@ from pathlib import Path, PureWindowsPath
 
 import h5py
 import pytest
+from ras_commander import RasUnsteady
 from ras_commander import ras as global_ras
 
 import ras_parallel_runner.engine as engine_pkg
 from ras_parallel_runner.engine import project_loader
+from ras_parallel_runner.engine._workspace_fs import stale_input_reason
 from ras_parallel_runner.engine.project_loader import ProjectSnapshot, load_project
 from ras_parallel_runner.models.plan import ExistingResultStatus, PlanDescriptor, PlanQaMetrics
 
@@ -353,7 +355,6 @@ def test_load_project_hdf_qa_exception_marks_incomplete_and_no_silent_import_fal
         "Tiles/north.tif.aux.xml",
         "Boundary/rain.dss",
         "DemoModel.dss",
-        "Restart/prior.ws",
     ],
 )
 def test_load_project_stale_detection_covers_all_relevant_inputs(
@@ -370,7 +371,6 @@ def test_load_project_stale_detection_covers_all_relevant_inputs(
     (proj_dir / "DemoModel.g01.hdf").write_bytes(b"GEOM_HDF")
     (proj_dir / "DemoModel.u01.hdf").write_bytes(b"FLOW_HDF")
     (proj_dir / "DemoModel.dss").write_bytes(b"GATE SERIES")
-    (proj_dir / "Restart" / "prior.ws").write_bytes(b"WATER SURFACE")
     (proj_dir / "Boundary" / "rain.dss").write_bytes(b"RAIN")
     terrain = proj_dir / "Terrain"
     (terrain / "Terrain.tile.tif").write_bytes(b"elevation")
@@ -386,7 +386,6 @@ def test_load_project_stale_detection_covers_all_relevant_inputs(
     with (proj_dir / "DemoModel.u01").open("a", encoding="utf-8") as flow:
         flow.write(
             "BEGIN DESCRIPTION:\nDSS File=old-study.dss\nEND DESCRIPTION:\n"
-            "Use Prior WS=-1\nPrior WS Filename=.\\Restart\\prior.ws\n"
             "Boundary Location=River,Reach,800\n"
             "Use DSS=False\nDSS File=unused.dss\n"
             "Gate Use DSS=True\nGate DSS File=\n"
@@ -642,10 +641,105 @@ def test_load_project_dormant_restart_and_dss_do_not_invalidate_complete_result(
 
 
 @pytest.mark.parametrize(
+    ("flags", "prior_filename", "restart_filename", "active_prior", "active_restart", "unset"),
+    [
+        ("Use Restart=0\n", "Study.p02", "old.rst", "Study.p02", [], []),
+        ("Use Restart=-1\n", "Study.p02", "active.rst", "", ["active.rst"], []),
+        ("Use Restart=1\nUse Prior WS=-1\n", "Study.p02", "", "", [], ["Restart Filename"]),
+        ("Use Prior WS=-1\n", "prior.ws", "old.rst", "prior.ws", [], []),
+        ("Use Prior WS=-1\n", "None", "", "", [], ["Prior WS Filename"]),
+        ("Use Prior WS=0\n", "Study.p02", "", "", [], []),
+        ("Use Restart=0\n", "", "old.rst", "", [], []),
+        ("", "", "legacy.rst", "", ["legacy.rst"], []),
+    ],
+)
+def test_initial_condition_references_follow_mode_precedence(
+    tmp_path: Path,
+    flags: str,
+    prior_filename: str,
+    restart_filename: str,
+    active_prior: str,
+    active_restart: list[str],
+    unset: list[str],
+) -> None:
+    flow = tmp_path / "Study.u01"
+    flow.write_text(
+        f"{flags}Restart Filename={restart_filename}\n"
+        f"Prior WS Filename={prior_filename}\n"
+        "Prior WS Profile=PF 1\n"
+        "Initial Flow Loc=River,Reach,1000,200\n",
+        encoding="utf-8",
+    )
+
+    refs = project_loader._extract_dss_and_restart_refs(flow)
+    assert refs.prior_ws == active_prior
+    assert refs.active_restart == active_restart
+    assert refs.dormant_restart == (
+        [restart_filename] if restart_filename and not active_restart else []
+    )
+    assert refs.unset_inputs == unset
+
+
+def test_prior_water_surface_plan_and_existing_results_are_freshness_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prj = _write_synthetic_project(tmp_path / "study", stem="Study", include_rasmap=False)
+    flow = prj.with_suffix(".u01")
+    flow.write_text(
+        "Flow Title=Prior water surface\nProgram Version=6.60\n"
+        "Use Restart= 0\nRestart Filename=dormant.rst\n"
+        "Prior WS Filename=Study.p02\nPrior WS Profile=PF 1\n"
+        "Initial Flow Loc=River,Reach,1000,200\n",
+        encoding="utf-8",
+    )
+    assert RasUnsteady.get_initial_flow_method(flow)["method"] == "prior_ws"
+
+    prior_plan = prj.with_suffix(".p02")
+    prior_hdf = prj.with_suffix(".p02.hdf")
+    prior_binary = prj.with_suffix(".o02")
+    prior_hdf.write_bytes(b"PRIOR_HDF")
+    prior_binary.write_bytes(b"PRIOR_BINARY")
+    for path in prj.parent.rglob("*"):
+        if path.is_file():
+            _set_mtime(path, 1000)
+    hdf = prj.with_suffix(".p01.hdf")
+    hdf.write_bytes(b"VERIFIED_HDF")
+    _set_mtime(hdf, 2000)
+    _install_fake_hdf_qa(monkeypatch, lambda p: PlanQaMetrics(completion_verified=True))
+
+    snap = load_project(prj)
+    plan = snap.plans[0]
+    dependencies = {prior_plan, prior_hdf, prior_binary}
+    assert dependencies.issubset(plan.input_files)
+    assert hdf not in plan.input_files
+    assert snap.missing_files == []
+    assert plan.existing_status is ExistingResultStatus.COMPLETE
+
+    for path in dependencies:
+        _set_mtime(path, 3000)
+        reason = f"{path.name} is newer than {hdf.name}"
+        assert stale_input_reason(hdf, plan.input_files, plan.input_dirs) == reason
+        reloaded = load_project(prj).plans[0]
+        assert reloaded.existing_status is ExistingResultStatus.STALE
+        assert reloaded.stale_reason == reason
+        _set_mtime(path, 1000)
+
+    prior_hdf.unlink()
+    assert stale_input_reason(hdf, plan.input_files, plan.input_dirs) == (
+        "missing file or folder: Study.p02.hdf"
+    )
+
+    prior_plan.unlink()
+    missing = load_project(prj)
+    assert "Study.u01: Study.p02" in missing.missing_files
+    assert missing.plans[0].existing_status is ExistingResultStatus.STALE
+
+
+@pytest.mark.parametrize(
     "missing_kind",
     [
         "geometry", "flow", "dss", "restart", "sediment", "terrain", "directory", "rain",
-        "raster_folder", "gate", "unset_restart",
+        "raster_folder", "gate", "unset_restart", "prior_result", "unset_prior_ws",
     ],
 )
 def test_load_project_missing_required_inputs_prevent_complete_smart_skip(
@@ -670,12 +764,16 @@ def test_load_project_missing_required_inputs_prevent_complete_smart_skip(
         boundary = proj_dir / "Boundary" / "inflow.dss"
         boundary.unlink()
         boundary.mkdir()
-    elif missing_kind in {"rain", "raster_folder", "gate", "unset_restart"}:
+    elif missing_kind in {
+        "rain", "raster_folder", "gate", "unset_restart", "prior_result", "unset_prior_ws",
+    }:
         extra = {
             "rain": "Met BC=Precipitation|Gridded GDAL Filename=.\\missing.nc\n",
             "raster_folder": "Met BC=Precipitation|Gridded GDAL Folder=.\\missing\n",
             "gate": "Gate Use DSS=True\nGate DSS File=missing.dss\n",
             "unset_restart": "Use Restart=-1\nRestart Filename=\n",
+            "prior_result": "Use Restart=0\nPrior WS Filename=DemoModel.p02.hdf\n",
+            "unset_prior_ws": "Use Prior WS=-1\nPrior WS Filename=\n",
         }
         with (proj_dir / "DemoModel.u01").open("a", encoding="utf-8") as flow:
             if missing_kind in {"rain", "raster_folder"}:

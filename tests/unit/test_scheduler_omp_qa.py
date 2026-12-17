@@ -17,7 +17,6 @@ from ras_parallel_runner.models import (
     BatchConfig,
     ExistingResultStatus,
     PlanDescriptor,
-    PlanJob,
     PlanQaMetrics,
     PlanState,
 )
@@ -116,7 +115,9 @@ def test_verify_staged_hdf_custom_inspector_and_smart_skip_unchanged(tmp_path: P
     existing = prj2.with_name("Demo.p01.hdf")
     _write_unsteady_hdf(existing, messages=f"Unsteady\n{_OMP_182}\nComplete Process\n")
     os.utime(existing, (time.time() + 10.0, time.time() + 10.0))
-    job = PlanJob(descriptor=desc2)
-    assert skip_sched._try_smart_skip(job) is True
+    skipped = skip_sched._check_existing_results()
+    skip_sched._enqueue_jobs(skipped)
+    job = skip_sched.jobs[0]
+    assert job.descriptor is desc2 and job.needs_review
     assert job.state is PlanState.SKIPPED and job.qa.warning_count == 1
     assert _OMP_182 in job.qa.summary_message

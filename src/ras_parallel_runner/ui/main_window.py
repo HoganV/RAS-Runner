@@ -349,6 +349,7 @@ class MainWindow(QMainWindow):
         self._batch_plan_numbers: list[str] = []
         self._batch_completed_plans: set[str] = set()
         self._batch_failed_plans: set[str] = set()
+        self._qa_dialog: PlanQaDialog | None = None
         self._batch_finished_received: bool = False
         self._batch_had_error: bool = False
         self._last_manifest_path: Path | None = None
@@ -1708,6 +1709,8 @@ class MainWindow(QMainWindow):
 
     def open_qa_dialog(self, job: PlanJob) -> PlanQaDialog:
         """Open the modal QA & failure details dialog for a plan."""
+        if self._qa_dialog is not None:
+            return self._qa_dialog
         visible_plans: list[tuple[PlanJob, float, float]] = []
         for row in range(self.plan_proxy.rowCount()):
             source = self.plan_proxy.mapToSource(self.plan_proxy.index(row, 0))
@@ -1726,8 +1729,14 @@ class MainWindow(QMainWindow):
             parent=self,
             visible_plans=visible_plans,
         )
-        dialog.exec()
+        self._qa_dialog = dialog
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.finished.connect(self._on_qa_dialog_finished)
+        dialog.open()
         return dialog
+
+    def _on_qa_dialog_finished(self) -> None:
+        self._qa_dialog = None
 
     def _on_table_context_menu(self, pos: QPoint) -> None:
         proxy_index = self.plan_table.indexAt(pos)
@@ -2313,9 +2322,15 @@ class MainWindow(QMainWindow):
 
         if isinstance(event, PlanFinishedEvent):
             job = self.plan_model.job_for_plan(event.plan_number)
-            if job:
-                self.worker_strip.clear_plan(event.plan_number, job.worker_id)
-            self.plan_model.apply_finished_event(event)
+            previous_worker = job.worker_id if job else None
+            job = self.plan_model.apply_finished_event(event)
+            if job is None:
+                return
+            self.worker_strip.clear_plan(event.plan_number, previous_worker)
+            if self._qa_dialog is not None:
+                self._qa_dialog.refresh_result(
+                    job, *self.plan_model.qa_thresholds_for(job.plan_number),
+                )
             self._record_terminal_plan(event.plan_number, event.state)
             return
 
@@ -2504,7 +2519,7 @@ class MainWindow(QMainWindow):
         self.worker_strip.tick()
 
     def _refresh_results_summary(self) -> None:
-        completed = warnings = failed = cancelled = skipped = 0
+        completed = warnings = failed = cancelled = skipped = skipped_with_warnings = 0
         for plan_num in self._batch_plan_numbers:
             job = self.plan_model.job_for_plan(plan_num)
             if job is None:
@@ -2519,12 +2534,15 @@ class MainWindow(QMainWindow):
                 cancelled += 1
             elif job.state is PlanState.SKIPPED:
                 skipped += 1
+                if job.needs_review:
+                    skipped_with_warnings += 1
         self.table_page.set_results_summary(
             completed=completed,
             warnings=warnings,
             failed=failed,
             cancelled=cancelled,
             skipped=skipped,
+            skipped_with_warnings=skipped_with_warnings,
         )
         if self._last_manifest_path is not None and self._last_manifest_path.is_file():
             self._results_footer_status.setText(f"Manifest: {self._last_manifest_path.name}")

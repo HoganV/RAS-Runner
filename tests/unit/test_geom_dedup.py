@@ -176,6 +176,18 @@ def test_prepare_and_seed_preserve_source_and_hydraulic_flags(model, fake_runner
     assert cfg.force_geompre and cfg.clear_geompre
 
 
+def test_cache_rejects_lost_area_terrain_association(model, fake_runner):
+    cfg, plans, staged, cache = model
+    with h5py.File(staged.with_suffix(".g01.hdf"), "a") as geometry:
+        area = geometry.create_group("Geometry/2D Flow Areas/Basin")
+        area.attrs["Terrain Filename"] = r".\Terrain\basin.hdf"
+    with pytest.raises(RuntimeError, match="geometry associations"):
+        geom_dedup.prepare_geometry(
+            cfg, plans[0], staged, cache, lambda _: None, threading.Event(),
+        )
+    assert not (cache / "g01").exists()
+
+
 @pytest.mark.parametrize(
     "problem", ["native failure", "cancel", "tables", "stale hdf", "empty HDF"]
 )
@@ -495,9 +507,8 @@ def test_scheduler_shared_geometry_phases_and_cancellation(model, monkeypatch, c
     scheduler._workspace = SimpleNamespace(
         run_dir=staged.parent.parent, stage=stage, cleanup=cleanup
     )
-    scheduler._jobs, errors = scheduler._build_selected_jobs()
-    assert not errors
-    scheduler._classify_and_enqueue_jobs()
+    assert not scheduler._selection_errors
+    scheduler._enqueue_jobs(scheduler._check_existing_results())
     try:
         scheduler._prepare_shared_geometry()
     finally:
@@ -542,8 +553,7 @@ def test_scheduler_shared_geometry_phases_and_cancellation(model, monkeypatch, c
 def test_scheduler_clears_expired_geometry_without_erasing_hydraulic_percent(model):
     cfg, plans, _, _ = model
     scheduler = BatchScheduler(cfg, plans, lambda _: None)
-    jobs, _ = scheduler._build_selected_jobs()
-    job = jobs[0]
+    job = scheduler.jobs[0]
     emit = scheduler._make_runner_emitter(job)
     try:
         emit(PlanProgressEvent("01", 1, "Geometry Preprocessor", 42.5))

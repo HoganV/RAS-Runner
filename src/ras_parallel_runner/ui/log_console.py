@@ -59,7 +59,9 @@ class LogConsole(QWidget):
         self._buffer: deque[_LogRecord] = deque(maxlen=self._max_entries)
         self._known_workers: set[int] = set()
         self._known_plans: set[str] = set()
-        self._visible_count = 0
+        # Keep Qt document lengths so eviction can remove one entire rendered record,
+        # including multiline messages, without scanning or rebuilding the document.
+        self._rendered_lengths: deque[int] = deque()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -109,7 +111,7 @@ class LogConsole(QWidget):
         self.text_edit.setObjectName("logViewport")
         self.text_edit.setReadOnly(True)
         self.text_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.text_edit.setMaximumBlockCount(self._max_entries)
+        self.text_edit.setUndoRedoEnabled(False)
         self.text_edit.setAccessibleName("Log output console")
         self.text_edit.setFont(make_font(pixel_size=12, monospace=True))
         self.text_edit.setPlaceholderText(
@@ -220,7 +222,7 @@ class LogConsole(QWidget):
 
     @property
     def visible_count(self) -> int:
-        return self._visible_count
+        return len(self._rendered_lengths)
 
     def append_event(self, event: LogEvent) -> None:
         """Append a LogEvent into the bounded ring buffer and update the view."""
@@ -251,11 +253,16 @@ class LogConsole(QWidget):
         evicted = self._buffer[0] if len(self._buffer) == self._max_entries else None
         self._buffer.append(record)
         if evicted is not None and self._matches_filters(evicted):
-            self._visible_count = max(0, self._visible_count - 1)
+            length = self._rendered_lengths.popleft()
+            cursor = QTextCursor(self.text_edit.document())
+            # Include the separator only if another visible record follows.
+            cursor.setPosition(
+                length + bool(self._rendered_lengths), QTextCursor.MoveMode.KeepAnchor,
+            )
+            cursor.removeSelectedText()
 
         if self._matches_filters(record):
             self._append_formatted_line(record)
-            self._visible_count = min(self._visible_count + 1, self._max_entries)
         self._update_count_label()
 
     def append_info(
@@ -298,7 +305,7 @@ class LogConsole(QWidget):
     def clear(self) -> None:
         self._buffer.clear()
         self.text_edit.clear()
-        self._visible_count = 0
+        self._rendered_lengths.clear()
         self._update_count_label()
 
     def export_to_file(self, output_path: Path) -> None:
@@ -393,12 +400,10 @@ class LogConsole(QWidget):
         self.text_edit.setUpdatesEnabled(False)
         try:
             self.text_edit.clear()
-            visible = 0
+            self._rendered_lengths.clear()
             for rec in self._buffer:
                 if self._matches_filters(rec):
                     self._append_formatted_line(rec, scroll=False)
-                    visible += 1
-            self._visible_count = visible
         finally:
             self.text_edit.setUpdatesEnabled(True)
 
@@ -407,7 +412,7 @@ class LogConsole(QWidget):
         self._update_count_label()
 
     def _append_formatted_line(self, record: _LogRecord, *, scroll: bool = True) -> None:
-        cursor = self.text_edit.textCursor()
+        cursor = QTextCursor(self.text_edit.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
 
         if record.level in {"ERROR", "CRITICAL"}:
@@ -419,8 +424,10 @@ class LogConsole(QWidget):
         else:
             tag_fmt, body_fmt = self._fmt_muted, self._fmt_info_body
 
-        if self.text_edit.document().characterCount() > 1:
+        cursor.beginEditBlock()
+        if self._rendered_lengths:
             cursor.insertText("\n")
+        start = cursor.position()
 
         cursor.insertText(f"{record.timestamp} ", self._fmt_muted)
         cursor.insertText(f"[{record.level}]", tag_fmt)
@@ -436,6 +443,8 @@ class LogConsole(QWidget):
             cursor.insertText(f" [{p_tag}]", self._fmt_ctx)
 
         cursor.insertText(f" {record.text}", body_fmt)
+        self._rendered_lengths.append(cursor.position() - start)
+        cursor.endEditBlock()
 
         if scroll and self.follow_checkbox.isChecked():
             self._scroll_to_bottom()
@@ -446,7 +455,7 @@ class LogConsole(QWidget):
             scrollbar.setValue(scrollbar.maximum())
 
     def _update_count_label(self) -> None:
-        self.count_label.setText(f"{self._visible_count} / {len(self._buffer)}")
+        self.count_label.setText(f"{self.visible_count} / {len(self._buffer)}")
 
     def _prompt_save_log(self) -> None:
         path_str, _ = QFileDialog.getSaveFileName(

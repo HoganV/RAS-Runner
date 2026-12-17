@@ -466,6 +466,49 @@ def test_log_console_filtering_ring_buffer_and_export(qapp, tmp_path: Path) -> N
         console.close()
 
 
+def test_log_console_evicts_entire_multiline_records_under_active_filters(
+    qapp, tmp_path: Path
+) -> None:
+    console = LogConsole(max_entries=100)
+    output = tmp_path / "filtered.log"
+
+    def assert_render_matches_export() -> str:
+        rendered = console.text_edit.toPlainText()
+        console.export_to_file(output)
+        assert output.read_text(encoding="utf-8") == (f"{rendered}\n" if rendered else "")
+        return rendered
+
+    try:
+        console.level_combo.setCurrentText("WARNING")
+        console.append_event(LogEvent("10:00:00", "WARNING", "evict 😀\ncontinued\n"))
+        console.append_event(LogEvent("10:00:01", "WARNING", "keep\nanother line"))
+        for _ in range(98):
+            console.append_event(LogEvent("10:00:02", "INFO", "hidden"))
+        assert console.visible_count == 2
+        assert "continued" in assert_render_matches_export()
+
+        console.append_event(LogEvent("10:00:03", "INFO", "hidden"))
+        assert console.visible_count == 1
+        assert assert_render_matches_export() == "10:00:01 [WARNING] keep\nanother line"
+        console.level_combo.setCurrentIndex(0)
+        assert console.visible_count == 100
+        assert assert_render_matches_export().startswith("10:00:01 [WARNING] keep\nanother line\n")
+        console.search_edit.setText("another line")
+        assert console.visible_count == 1
+
+        console.append_event(LogEvent("10:00:04", "INFO", "hidden"))
+        assert console.visible_count == 0
+        assert assert_render_matches_export() == ""
+        console.append_event(LogEvent("10:00:05", "INFO", "new\nanother line\n"))
+        assert console.visible_count == 1
+        assert assert_render_matches_export() == "10:00:05 [INFO] new\nanother line\n"
+        console.clear()
+        assert console.visible_count == console.total_count == 0
+        assert assert_render_matches_export() == ""
+    finally:
+        console.close()
+
+
 def test_log_console_orders_filter_choices_and_keeps_selection(qapp) -> None:
     console = LogConsole()
     try:

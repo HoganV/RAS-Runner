@@ -1646,3 +1646,207 @@ def test_in_place_rerun_excludes_old_dss_exports_but_keeps_restart_inputs(tmp_pa
     assert restart.read_bytes() == b"input restart"
     wm.cleanup(1)
     wm.close()
+
+
+@pytest.mark.parametrize("mode", list(OutputMode))
+def test_timestamped_restarts_are_scoped_to_the_producing_plan(
+    tmp_path: Path, mode: OutputMode, watch_source,
+) -> None:
+    from ras_commander import RasPlan
+
+    prj = _build_sample_project(tmp_path / "src")
+    output = RasPlan._expected_restart_filename(prj.with_suffix(".p01"), "02JAN1900", "1200")
+    assert output == "Coastal.p01.02JAN1900 1200.rst"
+    protected = "Coastal.p01.01JAN1900 2400.rst"
+    with prj.with_suffix(".u01").open("a") as flow:
+        flow.write(f"Use Restart=-1\nRestart Filename={protected}\n")
+    (prj.parent / protected).write_bytes(b"initial condition")
+    (prj.parent / output).write_bytes(b"stale")
+    if mode is OutputMode.WORKING_COPY:
+        watch_source(prj.parent)
+    wm = WorkspaceManager(_make_config(
+        prj, tmp_path / "scratch", output_mode=mode, in_place_confirmed=True,
+    ))
+    wm.prepare()
+    plan = PlanDescriptor("01", geometry_number="01", input_files=(prj.parent / protected,))
+    slot = wm.stage(1, plan).parent
+    assert not (slot / output).exists()
+    assert (slot / protected).read_bytes() == b"initial condition"
+    (slot / protected).write_bytes(b"worker change")
+    (slot / output).write_bytes(b"replacement")
+    second = "Coastal.p01.03jan1900 0000.RST"
+    (slot / second).write_bytes(b"second output")
+    unrelated = ["Coastal.p02.02JAN1900 1200.rst", "Other.p01.02JAN1900 1200.rst",
+                 "Coastal.p01.user notes.rst"]
+    for filename in unrelated:
+        (slot / filename).write_bytes(b"unrelated")
+    (slot / "Coastal.p01.hdf").write_bytes(b"verified")
+    wm.consolidate(1, plan)
+    wm.reset_slot(1)
+    wm.close()
+    assert (wm.destination / output).read_bytes() == b"replacement"
+    assert (wm.destination / second).read_bytes() == b"second output"
+    assert (wm.destination / protected).read_bytes() == b"initial condition"
+    assert not any((wm.destination / name).exists() for name in unrelated)
+
+
+@pytest.mark.parametrize("mode", list(OutputMode))
+def test_prior_solution_results_are_available_in_private_slots(
+    tmp_path: Path, mode: OutputMode, watch_source,
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    prj.with_suffix(".u01").write_text(
+        "Use Restart= 0\nPrior WS Filename=Coastal.p02\nPrior WS Profile=PF 1\n"
+    )
+    upstream = [prj.with_suffix(".p02.hdf"), prj.with_suffix(".o02")]
+    for path in upstream:
+        path.write_bytes(b"upstream")
+    if mode is OutputMode.WORKING_COPY:
+        watch_source(prj.parent)
+    wm = WorkspaceManager(_make_config(
+        prj, tmp_path / "scratch", selected_plans=["01"], output_mode=mode, in_place_confirmed=True,
+    ))
+    wm.prepare()
+    plan = PlanDescriptor("01", input_files=tuple(upstream))
+    slot = wm.stage(1, plan).parent
+    for path in upstream:
+        assert (slot / path.name).read_bytes() == b"upstream"
+        (slot / path.name).write_bytes(b"private")
+    assert not (slot / "Coastal.p01.hdf").exists()
+    (slot / "Coastal.p01.hdf").write_bytes(b"verified")
+    wm.consolidate(1, plan)
+    wm.cleanup(1)
+    wm.close()
+    for path in upstream:
+        assert (wm.destination / path.name).read_bytes() == b"upstream"
+
+
+@pytest.mark.parametrize("reference", ["Coastal.p02", "Coastal.p02.hdf"])
+def test_in_place_protects_prior_solution_even_if_producer_is_selected(
+    tmp_path: Path, reference: str, watch_source,
+) -> None:
+    prj = _build_sample_project(tmp_path / "src")
+    prj.with_suffix(".u01").write_text(f"Use Restart=0\nPrior WS Filename={reference}\n")
+    prj.with_suffix(".p02.hdf").write_bytes(b"input")
+    watch_source(prj.parent)
+    wm = WorkspaceManager(_make_config(
+        prj, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE, in_place_confirmed=True,
+    ))
+    with pytest.raises(WorkspaceSafetyError, match="referenced as a model input"):
+        wm.prepare()
+    assert not (tmp_path / "scratch").exists()
+
+
+@pytest.mark.parametrize("mode", list(OutputMode))
+def test_publish_verified_embedded_geometry_as_a_pair(
+    tmp_path: Path, mode: OutputMode, watch_source,
+) -> None:
+    from ras_parallel_runner.engine import geom_dedup
+
+    from .test_geom_dedup import _write_compiled_7x_hdf
+
+    prj = _build_sample_project(tmp_path / "src")
+    prj.with_suffix(".c01").unlink()
+    old = prj.with_suffix(".g01.hdf")
+    _write_compiled_7x_hdf(old, include_xsec_tables=False)
+    prj.with_suffix(".x01").write_bytes(b"old")
+    if mode is OutputMode.WORKING_COPY:
+        watch_source(prj.parent)
+    wm = WorkspaceManager(_make_config(
+        prj, tmp_path / "scratch", output_mode=mode, in_place_confirmed=True,
+    ))
+    wm.prepare()
+    plan = PlanDescriptor("01", geometry_number="01")
+    staged = wm.stage(1, plan)
+    _write_compiled_7x_hdf(staged.with_suffix(".g01.hdf"))
+    staged.with_suffix(".x01").write_bytes(b"matched")
+    staged.with_suffix(".p01.hdf").write_bytes(b"verified")
+    wm.consolidate(1, plan)
+    products = geom_dedup._geometry_files(wm.destination / prj.name, "g01")
+    assert not geom_dedup._needs_preprocessing(*products)
+    assert products[1].read_bytes() == staged.with_suffix(".g01.hdf").read_bytes()
+    assert products[3].read_bytes() == b"matched"
+    wm.cleanup(1)
+    wm.close()
+
+
+@pytest.mark.parametrize("failure", ["tables", "association", "xfile", "unchanged_xfile"])
+def test_incomplete_geometry_update_cannot_split_existing_pair(
+    tmp_path: Path, failure: str,
+) -> None:
+    from .test_geom_dedup import _write_compiled_7x_hdf
+
+    prj = _build_sample_project(tmp_path / "src")
+    prj.with_suffix(".c01").unlink()
+    old = prj.with_suffix(".g01.hdf")
+    _write_compiled_7x_hdf(old, include_xsec_tables=False)
+    with h5py.File(old, "a") as geo:
+        geo["Geometry"].attrs["Terrain Filename"] = r".\Terrain\DEM.hdf"
+    if failure == "unchanged_xfile":
+        prj.with_suffix(".x01").write_bytes(b"previous run geometry")
+    before = snapshot_tree(prj.parent)
+    wm = WorkspaceManager(_make_config(
+        prj, tmp_path / "scratch", output_mode=OutputMode.IN_PLACE, in_place_confirmed=True,
+    ))
+    wm.prepare()
+    plan = PlanDescriptor("01", geometry_number="01")
+    staged = wm.stage(1, plan)
+    candidate = staged.with_suffix(".g01.hdf")
+    _write_compiled_7x_hdf(candidate, include_xsec_tables=failure != "tables")
+    if failure != "association":
+        with h5py.File(candidate, "a") as geo:
+            geo["Geometry"].attrs["Terrain Filename"] = r".\Terrain\DEM.hdf"
+    if failure not in {"xfile", "unchanged_xfile"}:
+        staged.with_suffix(".x01").write_bytes(b"new x")
+    staged.with_suffix(".p01.hdf").write_bytes(b"verified")
+    with pytest.raises(WorkspaceConsolidationError, match="geometry"):
+        wm.consolidate(1, plan)
+    assert snapshot_tree(prj.parent) == before
+    wm.cleanup(1)
+    wm.close()
+
+
+@pytest.mark.parametrize("mode", list(OutputMode))
+@pytest.mark.parametrize("original_xfile", [True, False])
+def test_blocked_geometry_pair_publication_restores_previous_products(
+    tmp_path: Path, mode: OutputMode, original_xfile: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from .test_geom_dedup import _write_compiled_7x_hdf
+
+    prj = _build_sample_project(tmp_path / "src")
+    prj.with_suffix(".c01").unlink()
+    _write_compiled_7x_hdf(prj.with_suffix(".g01.hdf"), include_xsec_tables=False)
+    if original_xfile:
+        prj.with_suffix(".x01").write_bytes(b"previous run geometry")
+    wm = WorkspaceManager(_make_config(
+        prj, tmp_path / "scratch", output_mode=mode, in_place_confirmed=True,
+    ))
+    wm.prepare()
+    plan = PlanDescriptor("01", geometry_number="01")
+    staged = wm.stage(1, plan)
+    _write_compiled_7x_hdf(staged.with_suffix(".g01.hdf"))
+    staged.with_suffix(".x01").write_bytes(b"compiled run geometry")
+    staged.with_suffix(".p01.hdf").write_bytes(b"verified")
+    before = snapshot_tree(wm.destination)
+    rename = os.replace
+    geometry = {wm.destination / f"Coastal.{suffix}" for suffix in ("g01.hdf", "x01")}
+    first = None
+
+    def block_second_product(src, dst):
+        nonlocal first
+        if dst in geometry:
+            if first and first != dst:
+                raise PermissionError("blocked geometry product")
+            first = dst
+        rename(src, dst)
+
+    monkeypatch.setattr(os, "replace", block_second_product)
+    with pytest.raises(WorkspaceConsolidationError, match="blocked geometry product"):
+        wm.consolidate(1, plan)
+    assert snapshot_tree(wm.destination) == before
+    wm.cleanup(1)
+    wm.close()
+    (recovery,) = (wm.run_dir / "_pending_copyback").iterdir()
+    assert (recovery / "Coastal.x01").read_bytes() == b"compiled run geometry"
+    assert (recovery / "Coastal.g01.hdf").is_file()
+    assert (recovery / "Coastal.p01.hdf").read_bytes() == b"verified"

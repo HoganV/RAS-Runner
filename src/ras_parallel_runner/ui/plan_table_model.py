@@ -194,11 +194,9 @@ class PlanTableModel(QAbstractTableModel):
             if col == self.COL_STATUS and job.state is not PlanState.PENDING:
                 _, bg = self._state_colors(job, col)
                 return QBrush(QColor(bg))
-            if col == self.COL_QA and job.state in {
-                PlanState.COMPLETED,
-                PlanState.COMPLETED_WITH_WARNINGS,
-                PlanState.FAILED,
-            }:
+            if col == self.COL_QA and (
+                job.needs_review or job.state in {PlanState.COMPLETED, PlanState.FAILED}
+            ):
                 _, bg = self._state_colors(job, col)
                 return QBrush(QColor(bg))
 
@@ -464,8 +462,9 @@ class PlanTableModel(QAbstractTableModel):
             or (job.state is PlanState.CANCELLED and event.state is not PlanState.CANCELLED)
         ):
             return
+        state_changed = job.state is not event.state
         self._set_job_state(job, event.state, event.worker_id)
-        if event.message:
+        if event.message or (state_changed and is_terminal_state(event.state)):
             job.status_message = event.message
         if is_active_state(event.state) and job.started_at is None:
             job.started_at = datetime.now()
@@ -518,19 +517,20 @@ class PlanTableModel(QAbstractTableModel):
             job.eta_seconds = None if pause_status else event.eta_seconds
         self._emit_row_changed(row, first_col=self.COL_STATUS, last_col=self.COL_ELAPSED)
 
-    def apply_finished_event(self, event: PlanFinishedEvent) -> None:
+    def apply_finished_event(self, event: PlanFinishedEvent) -> PlanJob | None:
         row = self._row_by_plan.get(event.plan_number)
         if row is None:
-            return
+            return None
         job = self._jobs[row]
         if not is_terminal_state(event.state) or (
             job.state is PlanState.CANCELLED and event.state is not PlanState.CANCELLED
         ):
-            return
+            return None
+        state_changed = job.state is not event.state
         self._set_job_state(job, event.state)
         job.qa = event.metrics
         job.finished_at = datetime.now()
-        if event.metrics.summary_message:
+        if state_changed or event.metrics.summary_message:
             job.status_message = event.metrics.summary_message
         if event.state in {
             PlanState.COMPLETED,
@@ -540,6 +540,7 @@ class PlanTableModel(QAbstractTableModel):
             job.progress_percent = 100.0
         job.eta_seconds = None
         self._emit_row_changed(row)
+        return job
 
     @staticmethod
     def _set_job_state(job: PlanJob, state: PlanState, worker_id: int | None = None) -> None:
@@ -588,7 +589,7 @@ class PlanTableModel(QAbstractTableModel):
             label = (
                 job.stage
                 if job.state is PlanState.RUNNING and job.stage in {PAUSED_STAGE, RESUMING_STAGE}
-                else state_display_label(job.state)
+                else state_display_label(job.state, needs_review=job.needs_review)
             )
             if job.worker_id is not None and is_active_state(job.state):
                 return f"{label} (W{job.worker_id})"
@@ -681,8 +682,10 @@ class PlanTableModel(QAbstractTableModel):
         elif job.status_message:
             lines.append(f"Detail: {job.status_message}")
         if job.qa.volume_error_pct is not None or job.qa.max_wsel_error is not None:
+            max_vol, _ = self.qa_thresholds_for(job.plan_number)
+            volume = format_volume_error(job.qa.volume_error_pct, limit=max_vol)
             lines.append(
-                f"QA: Vol Err {format_volume_error(job.qa.volume_error_pct)} | "
+                f"QA: Vol Err {volume} | "
                 f"Max WSEL Err {format_wsel(job.qa.max_wsel_error, self._is_metric)} | "
                 f"Warnings: {job.qa.warning_count} | Errors: {job.qa.error_count}"
             )
@@ -696,8 +699,10 @@ class PlanTableModel(QAbstractTableModel):
 
     @staticmethod
     def _state_colors(job: PlanJob, column: int) -> tuple[str, str]:
-        if column == PlanTableModel.COL_STATUS and (
-            job.state is PlanState.RUNNING and job.stage == PAUSED_STAGE
+        if job.needs_review or (
+            column == PlanTableModel.COL_STATUS
+            and job.state is PlanState.RUNNING
+            and job.stage == PAUSED_STAGE
         ):
             t = tokens()
             return (t.notice_fg, t.notice_bg)
@@ -807,7 +812,7 @@ class PlanFilterProxyModel(QSortFilterProxyModel):
                 desc.flow_type_label,
                 existing_status_label(desc.existing_status),
                 *_EXISTING_STATUS_SEARCH_TERMS.get(desc.existing_status, ()),
-                state_display_label(job.state),
+                state_display_label(job.state, needs_review=job.needs_review),
                 job.status_message,
             ]
         ).lower()
@@ -828,11 +833,7 @@ class PlanFilterProxyModel(QSortFilterProxyModel):
                 PlanState.SKIPPED,
             }
         if mode == "issues":
-            return job.state in {
-                PlanState.COMPLETED_WITH_WARNINGS,
-                PlanState.FAILED,
-                PlanState.CANCELLED,
-            }
+            return job.needs_review or job.state in {PlanState.FAILED, PlanState.CANCELLED}
         if mode == "stale_missing":
             return job.descriptor.existing_status in {
                 ExistingResultStatus.MISSING,

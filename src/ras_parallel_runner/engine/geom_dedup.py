@@ -16,6 +16,7 @@ from typing import Any
 
 import psutil
 
+from ras_parallel_runner.engine._copyback import geometry_associations
 from ras_parallel_runner.engine._worker_proc import (
     ProgressReader,
     WorkerRequest,
@@ -199,14 +200,18 @@ def _is_fresh_file(path: Path, *, oldest_ns: int) -> bool:
 
 def _needs_preprocessing(geom: Path, hdf: Path, tables: Path, xfile: Path) -> bool:
     geom_mtime = geom.stat().st_mtime_ns
-    if not _is_fresh_file(hdf, oldest_ns=geom_mtime):
-        return True
     if _is_fresh_file(tables, oldest_ns=geom_mtime):
-        return False
-    if not _is_fresh_file(xfile, oldest_ns=geom_mtime):
-        return True
-    embedded_ok, _ = _embedded_compiled_tables_status(hdf)
-    return not embedded_ok
+        return not _is_fresh_file(hdf, oldest_ns=geom_mtime)
+    return not embedded_geometry_ready(hdf, xfile, oldest_ns=geom_mtime)
+
+
+def embedded_geometry_ready(hdf: Path, xfile: Path, *, oldest_ns: int) -> bool:
+    """Use the same 7.x product test for cache reuse and final publication."""
+    return (
+        _is_fresh_file(hdf, oldest_ns=oldest_ns)
+        and _is_fresh_file(xfile, oldest_ns=oldest_ns)
+        and _embedded_compiled_tables_status(hdf)[0]
+    )
 
 
 def _check_private_file(path: Path, *, optional: bool = False) -> None:
@@ -504,6 +509,7 @@ def prepare_geometry(
     check_cancel()
     geom_digest = file_digest(geom)
     input_hdf = _stamp(hdf)
+    associations = geometry_associations(hdf) if input_hdf and input_hdf[0] else {}
     emit(
         LogEvent(
             datetime.now().strftime("%H:%M:%S"),
@@ -562,6 +568,8 @@ def prepare_geometry(
         xfile,
         oldest_ns=max(geom.stat().st_mtime_ns, started - 1_000_000_000),
     )
+    if associations and not associations.items() <= geometry_associations(hdf).items():
+        raise RuntimeError(f"Preprocessing changed authored geometry associations for {tag}.")
 
     check_cancel()
     emit_stage("Caching geometry")

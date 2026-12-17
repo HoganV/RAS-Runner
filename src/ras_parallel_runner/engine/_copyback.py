@@ -50,6 +50,25 @@ def check_output_path(root: Path, relative: Path) -> Path:
     return path
 
 
+def geometry_associations(hdf: Path) -> dict[tuple[str, str], str]:
+    """Read authored layer names and paths, ignoring regenerated file dates."""
+    from ras_commander import RasMap
+
+    try:
+        geometry = RasMap.get_hdf_geometry_association(hdf, resolve_paths=False)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
+        raise OSError(f"Cannot verify geometry associations in {hdf.name}: {exc}") from exc
+    associations = {}
+    for record in (geometry, *geometry.get("two_d_area_terrain_associations", ())):
+        area = record.get("flow_area", "")
+        for key, value in record.items():
+            if value and key.endswith(("_layer_name", "_raw_filename")):
+                if key.endswith("_raw_filename"):
+                    value = PureWindowsPath(value).as_posix().casefold()
+                associations[area, key] = value
+    return associations
+
+
 class ModelReferences:
     """Collect explicit input paths and plan-level DSS output declarations."""
 
@@ -57,6 +76,7 @@ class ModelReferences:
         self.root = root
         self.project_stem = project_stem
         self.inputs: set[str] = set()
+        self.prior_solutions: dict[Path, tuple[Path, ...]] = {}
         self.dss_outputs: dict[str, dict[str, Path]] = {}
         self.geometries: dict[str, str] = {}
 

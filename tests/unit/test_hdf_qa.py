@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 from pathlib import Path
 
 import h5py
@@ -160,6 +161,74 @@ def test_inspect_hdf_complete_unsteady_clean_and_readonly(tmp_path: Path) -> Non
     assert metrics.compute_messages_tail[-1] == "Complete Process"
 
     assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED
+
+
+@pytest.mark.parametrize(
+    ("plan_filename", "headers", "mismatched_sources"),
+    [
+        (None, (), ()),
+        (b"", (), ()),
+        (rb"C:\Staging\STUDY.P01.HDF", (r"d:\Run\study.P01",), ()),
+        (b"Study.p02", (), ("@Plan Filename",)),
+        (b"AnotherProject.p01", (), ("@Plan Filename",)),
+        (None, ("Study.p02",), ("compute header",)),
+        (None, ("Study (Updated).p01",), ("compute header",)),
+        (b"Study.p01", ("Study.p01", "Study.p02"), ("compute header",)),
+        (b"Study.p02", ("Study.p01",), ("@Plan Filename",)),
+        (b"Study.p02", ("Study.p03",), ("@Plan Filename", "compute header")),
+    ],
+)
+def test_verify_embedded_plan_identity(
+    tmp_path: Path,
+    plan_filename: bytes | None,
+    headers: tuple[str, ...],
+    mismatched_sources: tuple[str, ...],
+) -> None:
+    path = tmp_path / "Study.p01.hdf"
+    messages = "".join(f"Plan: 'Design' ({name})\n" for name in headers)
+    _write_unsteady_hdf(path, messages=messages + "Complete Process\n")
+    if plan_filename is not None:
+        with h5py.File(path, "r+") as handle:
+            handle["Plan Data/Plan Information"].attrs["Plan Filename"] = np.bytes_(plan_filename)
+
+    # Inventory and Smart Skip use inspect_hdf; staged verification can also use
+    # the variant that suppresses the expected OpenMP warning.
+    for metrics in (
+        inspect_hdf(path),
+        _inspect_hdf(path, ignore_expected_omp_affinity_warning=True),
+    ):
+        assert metrics.completion_verified is (not mismatched_sources)
+        if mismatched_sources:
+            assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.FAILED
+            assert "plan filename mismatch" in metrics.summary_message
+            assert "expected 'Study.p01'" in metrics.summary_message
+            assert all(source in metrics.summary_message for source in mismatched_sources)
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "",
+        "ERROR: Unsteady flow simulation failed to converge\n",
+        "ERROR: Plan: 'Design' (Sample (Updated).p01)\n",
+        "Plan: 'Design' (Sample (Updated).p01) ERROR: failed (Sample.p01)\n",
+        "Plan: 'Design' (Sample (Updated).p01) ERROR: cannot open 'plan' (Sample (Updated).p01)\n",
+    ],
+)
+def test_parenthesized_plan_header_does_not_mask_real_errors(
+    tmp_path: Path, diagnostic: str
+) -> None:
+    path = tmp_path / "Sample (Updated).p01.hdf"
+    header = "Plan: 'Calibration - Squared Error' (Sample (Updated).p01)"
+    _write_unsteady_hdf(path, messages=f"{header}\n{diagnostic}Complete Process\n")
+
+    metrics = inspect_hdf(path)
+
+    assert metrics.compute_messages_tail[0] == header
+    assert metrics.completion_verified is (not diagnostic)
+    assert metrics.error_count == bool(diagnostic)
+    if diagnostic:
+        assert diagnostic.strip() in metrics.summary_message
 
 
 def test_inspect_hdf_exact_stage_durations_and_iterations(tmp_path: Path) -> None:
@@ -347,6 +416,83 @@ def test_inspect_hdf_falls_back_to_compute_messages_runtime_and_vol_error(tmp_pa
     assert metrics.volume_error_pct == pytest.approx(0.42)
     assert metrics.max_wsel_error is None
     assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED
+
+
+@pytest.mark.parametrize(
+    ("token", "expected_value", "expected_state"),
+    [
+        ("-5.2", -5.2, PlanState.COMPLETED_WITH_WARNINGS),
+        ("0.52E+01", 5.2, PlanState.COMPLETED_WITH_WARNINGS),
+        ("5.2E-02", 0.052, PlanState.COMPLETED),
+        ("+.52d+1 %", 5.2, PlanState.COMPLETED_WITH_WARNINGS),
+    ],
+)
+def test_legacy_volume_error_parses_full_signed_token(
+    tmp_path: Path, token: str, expected_value: float, expected_state: PlanState
+) -> None:
+    path = tmp_path / "Legacy.p01.hdf"
+    _write_unsteady_hdf(
+        path,
+        messages=f"Overall Volume Accounting Error as percentage: {token}\nComplete Process\n",
+        include_volume_accounting=False,
+    )
+
+    metrics = inspect_hdf(path)
+
+    assert metrics.volume_error_pct == pytest.approx(expected_value)
+    assert classify_qa(metrics, _make_config(tmp_path)) is expected_state
+
+
+@pytest.mark.parametrize("token", ["", "1.2E-", "0.52E+01junk", "not available"])
+@pytest.mark.parametrize("structured_value", [None, 0.25])
+def test_malformed_legacy_volume_error_requires_review_only_when_used(
+    tmp_path: Path, token: str, structured_value: float | None
+) -> None:
+    path = tmp_path / "Legacy.p01.hdf"
+    _write_unsteady_hdf(
+        path,
+        messages=f"Overall Volume Accounting Error as percentage: {token}\nComplete Process\n",
+        volume_error_pct=structured_value,
+    )
+
+    metrics = inspect_hdf(path)
+
+    if structured_value is None:
+        assert math.isnan(metrics.volume_error_pct)
+        assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED_WITH_WARNINGS
+        assert "malformed volume error" in metrics.summary_message
+    else:
+        assert metrics.volume_error_pct == structured_value
+        assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED
+
+
+@pytest.mark.parametrize("structured_value", [0.25, math.nan])
+def test_structured_volume_error_takes_precedence_over_legacy_value(
+    tmp_path: Path, structured_value: float
+) -> None:
+    path = tmp_path / "Sample.p01.hdf"
+    _write_unsteady_hdf(
+        path,
+        messages="Overall Volume Accounting Error as percentage: -5.2\nComplete Process\n",
+        volume_error_pct=structured_value,
+    )
+
+    metrics = inspect_hdf(path)
+
+    if math.isnan(structured_value):
+        assert math.isnan(metrics.volume_error_pct)
+    else:
+        assert metrics.volume_error_pct == structured_value
+
+
+def test_volume_error_summary_distinguishes_values_that_round_to_threshold(tmp_path: Path) -> None:
+    path = tmp_path / "Sample.p01.hdf"
+    _write_unsteady_hdf(path, messages="Complete Process\n", volume_error_pct=-1.00001)
+
+    metrics = inspect_hdf(path)
+
+    assert classify_qa(metrics, _make_config(tmp_path)) is PlanState.COMPLETED_WITH_WARNINGS
+    assert "absolute volume error 1.00001% > 1.00%" in metrics.summary_message
 
 
 def test_inspect_hdf_tail_truncation_and_trailing_blank_stripping(tmp_path: Path) -> None:

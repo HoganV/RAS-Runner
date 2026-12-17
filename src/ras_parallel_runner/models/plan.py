@@ -36,6 +36,26 @@ def metric_needs_review(value: float | None, limit: float) -> bool:
     return value is not None and (not math.isfinite(value) or abs(value) > limit)
 
 
+def format_volume_error(value: float | None, *, limit: float | None = None) -> str:
+    """Preserve small errors and never round a measurement onto or across its limit."""
+    if value is None or not math.isfinite(value):
+        return "--"
+    if value == 0.0:
+        return "0.00%"
+    text = f"{value:.4g}" if abs(value) < 0.01 else f"{value:.2f}"
+    if limit is not None:
+        actual, rounded = abs(value), abs(float(text))
+        if actual != rounded and min(actual, rounded) <= limit <= max(actual, rounded):
+            text = str(value)
+    return f"{text}%"
+
+
+def format_volume_limit(limit: float) -> str:
+    """Show the exact warning limit, with two decimal places when possible."""
+    text = f"{limit:.2f}"
+    return f"{text if float(text) == limit else limit}%"
+
+
 def format_wsel_number(value: float | None) -> str:
     """Format a numeric WSEL error value with at least 4 fractional places."""
     if value is None or not math.isfinite(value):
@@ -72,6 +92,8 @@ class PlanQaMetrics:
     unsteady_seconds: float | None = None
     postprocess_seconds: float | None = None
     max_iterations: int | None = None
+    # Captures the batch classifier's verdict even when execution was skipped.
+    has_warnings: bool = False
 
 
 @dataclass
@@ -122,3 +144,9 @@ class PlanJob:
     @property
     def plan_number(self) -> str:
         return self.descriptor.plan_number
+
+    @property
+    def needs_review(self) -> bool:
+        return self.state is PlanState.COMPLETED_WITH_WARNINGS or (
+            self.state is PlanState.SKIPPED and self.qa.has_warnings
+        )

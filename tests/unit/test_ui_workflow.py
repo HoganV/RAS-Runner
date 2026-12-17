@@ -10,7 +10,7 @@ import pytest
 from PySide6.QtCore import QModelIndex, Qt, QThreadPool, QTimer
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QInputDialog, QLabel, QPushButton
+from PySide6.QtWidgets import QInputDialog, QLabel, QPushButton
 
 from ras_parallel_runner.engine.hdf_qa import _Runtime
 from ras_parallel_runner.engine.qa_details import QaDetails
@@ -28,6 +28,7 @@ from ras_parallel_runner.models import (
     WorkerStatusEvent,
 )
 from ras_parallel_runner.ui.plan_table_model import PLAN_NUMBER_ROLE, PlanTableModel
+from ras_parallel_runner.ui.qa_dialog import PlanQaDialog
 
 from .test_ui_main_window import (
     _create_project_files,
@@ -257,9 +258,7 @@ def test_completed_manifest_loads_for_export_without_changing_setup(qapp, tmp_pa
         win.close()
 
 
-def test_results_keep_run_thresholds_after_settings_change(
-    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_results_keep_run_thresholds_after_settings_change(qapp, tmp_path: Path) -> None:
     win, services, prj, _ = _setup_window(qapp, tmp_path, "Limits")
 
     def run(_scheduler, emit):
@@ -280,11 +279,11 @@ def test_results_keep_run_thresholds_after_settings_change(
         win.resource_panel.thresholds_changed.emit(2.0, 0.5)
         text = win.plan_proxy.index(0, PlanTableModel.COL_QA).data()
         assert "Vol 1.20%" in text and "WSEL -0.2500 ft" in text
-        monkeypatch.setattr(QDialog, "exec", lambda self: 0)
         dialog = win.open_qa_dialog(win.plan_model.job_for_plan("02"))
         labels = [label.text() for label in dialog.findChildren(QLabel)]
         assert "Limit ≤ 1.00%" in labels
         assert "Limit ≤ 0.1 ft" in labels
+        dialog.close()
     finally:
         win.close()
 
@@ -293,7 +292,6 @@ def test_qa_plan_switch_uses_visible_table_order_and_updates_summary(
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     win, _, prj, _ = _setup_window(qapp, tmp_path, "QaSummary")
-    monkeypatch.setattr(QDialog, "exec", QDialog.show)
     opened_folders = []
     monkeypatch.setattr(QDesktopServices, "openUrl", opened_folders.append)
     try:
@@ -381,7 +379,6 @@ def test_qa_plan_switch_discards_late_and_previously_loaded_details(
         )
 
     monkeypatch.setattr("ras_parallel_runner.ui.qa_dialog.load_qa_details", load_details)
-    monkeypatch.setattr(QDialog, "exec", lambda self: 0)
     try:
         _load_project(qapp, win, prj)
         for number in ("01", "02"):
@@ -425,6 +422,103 @@ def test_qa_plan_switch_discards_late_and_previously_loaded_details(
         dialog.close()
     finally:
         release.set()
+        win.close()
+
+
+def test_qa_dialog_rebinds_current_result_and_discards_obsolete_read(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    win, _, prj, _ = _setup_window(qapp, tmp_path, "LiveQa")
+    source_hdf = tmp_path / "source.p02.hdf"
+    output_hdf = tmp_path / "results" / "LiveQa.p02.hdf"
+    started, release = threading.Event(), threading.Event()
+    cancelled = []
+
+    def load_details(hdf_path, *, cancel, **_kwargs):
+        if hdf_path == source_hdf:
+            started.set()
+            assert release.wait(5)
+            cancelled.append(cancel.is_set())
+        return QaDetails(
+            f"Log from {hdf_path.name}", hdf_path, (), (), _Runtime(), (),
+        )
+
+    monkeypatch.setattr("ras_parallel_runner.ui.qa_dialog.load_qa_details", load_details)
+    try:
+        _load_project(qapp, win, prj)
+        model = win.plan_model
+        job = model.job_for_plan("02")
+        assert job is not None
+        job.descriptor.hdf_file = source_hdf
+        model.prepare_for_run(["02"])
+        queued = PlanStateEvent("02", PlanState.QUEUED, message="Waiting for worker")
+        model.apply_state_event(queued)
+        dialog = win.open_qa_dialog(job)
+        assert "Queued" in [label.text() for label in dialog.findChildren(QLabel)]
+        dialog.tabs.setCurrentIndex(1)
+        dialog._detail_views.setCurrentIndex(1)
+        dialog.load_details_btn.click()
+        _wait_until(qapp, started.is_set)
+
+        event = PlanFinishedEvent(
+            "02", PlanState.COMPLETED,
+            PlanQaMetrics(
+                completion_verified=True, output_hdf=output_hdf, compute_messages_tail=["Final QA"],
+            ),
+        )
+        win._on_scheduler_event(win._run_generation - 1, event)
+        assert dialog._hdf_path == source_hdf
+        win._on_scheduler_event(win._run_generation, event)
+        assert dialog._hdf_path == output_hdf
+        assert dialog.messages_edit.toPlainText() == "Final QA"
+        assert "Verified 'Complete Process'" in dialog.summary_label.text()
+        assert "Completed cleanly" in [label.text() for label in dialog.findChildren(QLabel)]
+        assert dialog.tabs.currentIndex() == dialog._detail_views.currentIndex() == 1
+
+        dialog.load_details_btn.click()
+        _wait_until(
+            qapp, lambda: dialog.full_messages_edit.toPlainText() == "Log from LiveQa.p02.hdf",
+        )
+        release.set()
+        assert QThreadPool.globalInstance().waitForDone(5000)
+        qapp.processEvents()
+        assert cancelled == [True]
+        assert dialog.full_messages_edit.toPlainText() == "Log from LiveQa.p02.hdf"
+
+        destroyed = threading.Event()
+        dialog.destroyed.connect(destroyed.set)
+        dialog.close()
+        assert win._qa_dialog is None
+        _wait_until(qapp, destroyed.is_set)
+        assert not win.findChildren(PlanQaDialog)
+    finally:
+        release.set()
+        if win._qa_dialog is not None:
+            win._qa_dialog.close()
+        win.close()
+
+
+def test_results_count_skipped_warnings_as_subset_of_skipped(qapp, tmp_path: Path) -> None:
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "SkipWarnings")
+
+    def run(_scheduler, emit):
+        emit(PlanStateEvent("01", PlanState.SKIPPED))
+        emit(PlanFinishedEvent("01", PlanState.SKIPPED, PlanQaMetrics(has_warnings=True)))
+        emit(PlanFinishedEvent("02", PlanState.COMPLETED_WITH_WARNINGS, PlanQaMetrics()))
+        emit(BatchFinishedEvent(None, {"skipped": 1, "completed_with_warnings": 1}))
+
+    services.scheduler_on_run = run
+    try:
+        _load_project(qapp, win, prj)
+        _select_only_plans(win, {"01", "02"})
+        win.setup_btn.click()
+        win.run_btn.click()
+        _wait_until(qapp, lambda: win._stage == "results")
+        assert win.batch_progress_bar.format() == "2 / 2 done"
+        assert win.table_page.pill_skipped.text() == "1 skipped (1 with warnings)"
+        assert win.table_page.pill_warnings.text() == "1 with warnings"
+        assert win.table_page.results_headline.text() == "2 plans need QA review"
+    finally:
         win.close()
 
 

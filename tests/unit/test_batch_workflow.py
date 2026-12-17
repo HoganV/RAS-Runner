@@ -72,6 +72,7 @@ def _write_synthetic_plan_hdf(
 
     with h5py.File(hdf_path, "w") as handle:
         plan_info = handle.create_group("Plan Data/Plan Information")
+        plan_info.attrs["Plan Filename"] = np.bytes_(f"{project_stem}.p{plan_number}")
         plan_info.attrs["Plan Name"] = np.bytes_(plan_title)
         plan_info.attrs["Simulation Start Time"] = np.bytes_("01Jan2025 00:00:00")
         plan_info.attrs["Simulation End Time"] = np.bytes_("01Jan2025 06:00:00")
@@ -413,6 +414,49 @@ def test_remote_dispatch_requires_local_completion_before_publication(
     assert not (out / "SyntheticModel.p02.hdf").exists()
     assert (Path(bad["retained_worker_dir"]) / "SyntheticModel.p02.hdf").is_file()
     assert manifest.retry_plans(result.manifest_path, prj) == ["02"]
+
+
+def test_mismatched_hdf_cannot_be_reused_or_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, watch_source,
+) -> None:
+    """Both the pre-launch recheck and the final publication gate must bind a result to p01."""
+    _, _, loader, _, runner, scheduler = _import_engine_components()
+    prj, exe = _create_synthetic_project(tmp_path, ["01", "02"])
+    source_result = prj.with_suffix(".p01.hdf")
+    _write_synthetic_plan_hdf(
+        source_result, project_stem=prj.stem, plan_number="01", plan_title="Original"
+    )
+    plans = loader.load_project(prj).plans
+    assert plans[0].existing_status is ExistingResultStatus.COMPLETE
+    _write_synthetic_plan_hdf(
+        source_result, project_stem=prj.stem, plan_number="02", plan_title="Wrong plan"
+    )
+    assert loader.load_project(prj).plans[0].existing_status is ExistingResultStatus.INCOMPLETE
+    watch_source(prj.parent)
+    executed = []
+
+    def compute(self, config, plan, staged_prj, worker_id, emit, cancel):
+        executed.append(plan.plan_number)
+        _write_synthetic_plan_hdf(
+            staged_prj.with_suffix(".p01.hdf"), project_stem=prj.stem,
+            plan_number="01", plan_title="Contradictory header",
+            extra_messages=[f"Plan: 'Design' ({prj.stem}.p02)"],
+        )
+
+    monkeypatch.setattr(runner.PlanRunner, "run", compute)
+    cfg = BatchConfig(
+        prj, exe, "7.0", ["01"], 1, 1, dest_folder=tmp_path / "out",
+        scratch_root=tmp_path / "scratch", smart_skip=True,
+    )
+    batch = scheduler.BatchScheduler(
+        cfg, plans, emit=lambda _: None, tcu_checker=lambda *_: (True, "test"),
+    )
+    result = batch.run()
+    assert executed == ["01"]
+    assert result.summary["failed"] == 1
+    assert "plan filename mismatch" in batch.jobs[0].qa.summary_message
+    assert not (cfg.dest_folder / source_result.name).exists()
+    assert batch.jobs[0].qa.output_hdf is None
 
 
 def test_smart_skip_checks_terrain_links_after_mapper_saves(
@@ -998,7 +1042,11 @@ def test_smart_skip_combines_real_loader_staleness_and_hdf_qa(
     watch_source,
 ) -> None:
     """Verify real ``project_loader`` + ``hdf_qa`` skip current plans and run stale ones."""
-    _hdf_qa, _manifest, project_loader, ras_discovery, runner, scheduler = (
+    from types import SimpleNamespace
+
+    from ras_parallel_runner.engine import workspace
+
+    _hdf_qa, manifest, project_loader, ras_discovery, runner, scheduler = (
         _import_engine_components()
     )
 
@@ -1021,7 +1069,7 @@ def test_smart_skip_combines_real_loader_staleness_and_hdf_qa(
         plan_number="01",
         plan_title="Synthetic Plan 01",
         complete=True,
-        volume_error_pct=0.03,
+        volume_error_pct=1.0000001,
         max_wsel_error=0.01,
     )
     _write_synthetic_plan_hdf(
@@ -1074,6 +1122,9 @@ def test_smart_skip_combines_real_loader_staleness_and_hdf_qa(
     assert status_by_plan["01"] is ExistingResultStatus.COMPLETE
     assert status_by_plan["02"] is ExistingResultStatus.STALE
 
+    # One volume with enough room for a single worker and its output, but not two.
+    free = 7 * max(p01_hdf.stat().st_size, p02_hdf.stat().st_size)
+    monkeypatch.setattr(workspace.shutil, "disk_usage", lambda _: SimpleNamespace(free=free))
     dest_folder = tmp_path / "dest_smart_skip"
     config = BatchConfig(
         project_prj=project_prj,
@@ -1096,3 +1147,76 @@ def test_smart_skip_combines_real_loader_staleness_and_hdf_qa(
     assert batch_event.summary[PlanState.SKIPPED.value] == 1
     assert batch_event.summary[PlanState.COMPLETED.value] == 1
     assert (dest_folder / "SyntheticModel.p02.hdf").is_file()
+    assert not (dest_folder / p01_hdf.name).exists()
+    path = batch_event.manifest_path
+    assert path is not None
+    skipped, completed = json.loads(path.read_bytes())["plans"]
+    assert skipped["has_warnings"] and skipped["output_hdf"] == str(p01_hdf)
+    assert not completed["has_warnings"]
+    manifest.export_csv(path, tmp_path / "qa.csv")
+    with (tmp_path / "qa.csv").open(encoding="utf-8-sig") as csvfile:
+        row = next(csv.DictReader(csvfile))
+        assert row["has_warnings"] == "true"
+        assert row["volume_error_pct"] == "1.0000001"
+    manifest.export_markdown(path, tmp_path / "qa.md")
+    report = (tmp_path / "qa.md").read_text(encoding="utf-8")
+    assert "skipped (warnings)" in report and "1.0000001%" in report
+
+
+@pytest.mark.parametrize("prior_name", ["SyntheticModel.p02", "SyntheticModel.p02.hdf"])
+def test_prior_result_isolated_from_an_upstream_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior_name: str, watch_source,
+) -> None:
+    """A producing worker starts clean; later consumers still read the original input."""
+    _, _, loader, _, runner, scheduler = _import_engine_components()
+    prj, exe = _create_synthetic_project(tmp_path, ["01", "02"])
+    with prj.with_suffix(".u01").open("a") as flow:
+        flow.write(f"Use Restart=0\nPrior WS Filename={prior_name}\n")
+    upstream = prj.with_suffix(".p02.hdf")
+    _write_synthetic_plan_hdf(
+        upstream, project_stem=prj.stem, plan_number="02", plan_title="Original"
+    )
+    os.utime(upstream, (1000, 1000))
+    _write_synthetic_plan_hdf(
+        prj.with_suffix(".p01.hdf"), project_stem=prj.stem, plan_number="01", plan_title="Old"
+    )
+    plans = loader.load_project(prj).plans
+    assert plans[0].existing_status is ExistingResultStatus.COMPLETE
+    assert plans[1].existing_status is ExistingResultStatus.STALE
+    indirect = prior_name.endswith(".p02")
+    if indirect:
+        # Even a restored file with an older timestamp changes the input set.
+        binary = prj.with_suffix(".o02")
+        binary.write_bytes(b"prior binary")
+        os.utime(binary, (1000, 1000))
+    watch_source(prj.parent)
+    executed = []
+
+    def compute(self, config, plan, staged_prj, worker_id, emit, cancel):
+        executed.append(plan.plan_number)
+        previous = staged_prj.with_suffix(".p02.hdf")
+        if plan.plan_number == "02":
+            assert not previous.exists()
+            assert not staged_prj.with_suffix(".o02").exists()
+            staged_prj.with_suffix(".o02").write_bytes(b"new binary")
+        else:
+            assert previous.read_bytes() == upstream.read_bytes()
+            if indirect:
+                assert staged_prj.with_suffix(".o02").read_bytes() == b"prior binary"
+        _write_synthetic_plan_hdf(
+            staged_prj.with_suffix(f".p{plan.plan_number}.hdf"), project_stem=prj.stem,
+            plan_number=plan.plan_number, plan_title="Fresh",
+        )
+
+    monkeypatch.setattr(runner.PlanRunner, "run", compute)
+    cfg = BatchConfig(
+        prj, exe, "6.6", ["02", "01"], 1, 1, dest_folder=tmp_path / "out",
+        scratch_root=tmp_path / "scratch", smart_skip=indirect, dedup_geompre=False,
+    )
+    batch = scheduler.BatchScheduler(
+        cfg, plans, emit=lambda _: None, tcu_checker=lambda *_: (True, "test"),
+    )
+    result = batch.run()
+    assert executed == ["02", "01"]
+    assert result.summary["completed"] == 2, [job.qa.summary_message for job in batch.jobs]
+    assert (cfg.dest_folder / upstream.name).read_bytes() != upstream.read_bytes()

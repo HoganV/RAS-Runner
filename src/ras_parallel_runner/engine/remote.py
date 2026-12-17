@@ -207,7 +207,7 @@ def _make_request(dispatch: _Dispatch, request: WorkerRequest, project: Path) ->
     identity = profile.get("image") or f"sif:sha256:{profile['apptainer_image_sha256']}"
     geometry = dispatch.geometry_number
     policy = PreprocessPolicy.REBUILD
-    if re.fullmatch(r"[0-9]{2}", geometry) and not request.clear_geompre:
+    if re.fullmatch(r"[0-9]{2}", geometry) and not (request.clear_geompre or request.force_geompre):
         cache = (
             project.with_suffix(f".c{geometry}"),
             project.with_suffix(f".g{geometry}.hdf"),
@@ -220,7 +220,19 @@ def _make_request(dispatch: _Dispatch, request: WorkerRequest, project: Path) ->
         ):
             policy = PreprocessPolicy.REUSE
     if request.force_geompre:
-        policy = PreprocessPolicy.FORCE_REBUILD
+        from ras_parallel_runner.engine.geom_dedup import _updated_flags
+
+        # Portable REBUILD removes .c##, while FORCE_REBUILD also deletes
+        # .g##.hdf and its authored associations. Force the native geometry
+        # step through the private plan instead, as local RasCmdr does.
+        plan = project.parent / plan_name
+        plan.write_bytes(
+            _updated_flags(
+                plan.read_bytes(),
+                {"run htab": "-1", "unet use existing ib tables": "0"},
+                add_missing=True,
+            )
+        )
     portable = RasExecutionRequest.create(
         execution_id=dispatch.execution_id,
         request_directory=dispatch.directory,

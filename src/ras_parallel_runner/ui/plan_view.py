@@ -306,14 +306,14 @@ def _coerce_plan_state(value: object) -> PlanState | None:
 
 
 def _state_visuals(
-    state: PlanState, t: DesignTokens
+    state: PlanState, t: DesignTokens, *, needs_review: bool
 ) -> tuple[str, str, bool, str | None, QFont.Weight]:
     """Return (text_color, dot_color, hollow, halo_color, font_weight) for a PlanState."""
     if is_active_state(state):
         return (t.accent_ink, t.accent, False, t.accent_soft, QFont.Weight.DemiBold)
     if state == PlanState.COMPLETED:
         return (t.success_fg, t.success_fg, False, None, QFont.Weight.Medium)
-    if state == PlanState.COMPLETED_WITH_WARNINGS:
+    if needs_review:
         return (t.notice_fg, t.notice_fg, False, None, QFont.Weight.Medium)
     if state == PlanState.FAILED:
         return (t.danger_fg, t.danger_fg, False, None, QFont.Weight.DemiBold)
@@ -692,8 +692,10 @@ class _PlanCellDelegate(QStyledItemDelegate):
     ) -> None:
         rect = option.rect
         if job is not None:
-            fg, dot_color, hollow, halo_color, weight = _state_visuals(job.state, t)
-            main_label = state_display_label(job.state)
+            fg, dot_color, hollow, halo_color, weight = _state_visuals(
+                job.state, t, needs_review=job.needs_review
+            )
+            main_label = state_display_label(job.state, needs_review=job.needs_review)
             if job.state is PlanState.RUNNING and job.stage in {PAUSED_STAGE, RESUMING_STAGE}:
                 main_label = job.stage
                 if job.stage == PAUSED_STAGE:
@@ -791,7 +793,7 @@ class _PlanCellDelegate(QStyledItemDelegate):
         state = job.state if job is not None else None
         if state == PlanState.COMPLETED:
             font, color = self._font_body_med, t.success_fg
-        elif state == PlanState.COMPLETED_WITH_WARNINGS:
+        elif job is not None and job.needs_review:
             font, color = self._font_body_med, t.notice_fg
         elif state == PlanState.FAILED:
             font, color = self._font_body_semi, t.danger_fg

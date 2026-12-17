@@ -134,6 +134,7 @@ class TableStagePage(QWidget):
         self._warning_is_error = False
         self._results_icon: tuple[str, str] | None = None
         self._has_completed_plans = False
+        self._has_skipped_warnings = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 20, 28, 16)
@@ -518,7 +519,6 @@ class TableStagePage(QWidget):
         _style_metric_pill(self.pill_warnings, t.notice_bg, t.notice_border, t.notice_fg)
         _style_metric_pill(self.pill_failed, t.danger_bg, t.danger_border, t.danger_fg)
         _style_metric_pill(self.pill_cancelled, t.soft_surface, t.border, t.ink_secondary)
-        _style_metric_pill(self.pill_skipped, t.soft_surface, t.border, t.ink_secondary)
         self._refresh_result_status()
 
     def _popup_export_report_menu(self) -> None:
@@ -575,13 +575,14 @@ class TableStagePage(QWidget):
         failed: int,
         cancelled: int,
         skipped: int,
+        skipped_with_warnings: int = 0,
     ) -> None:
         """Populate truthful outcome counts and headline on the Results banner."""
         total = completed + warnings + failed + cancelled + skipped
         if total == 0:
             headline = "No plans were executed"
             status_icon = ("info", "muted")
-        elif skipped == total:
+        elif skipped == total and not skipped_with_warnings:
             headline = "1 plan skipped" if total == 1 else f"All {total} plans skipped"
             status_icon = ("info", "muted")
         elif failed > 0 and (completed + warnings) == 0:
@@ -597,6 +598,10 @@ class TableStagePage(QWidget):
         elif cancelled > 0:
             headline = f"Stopped early ({cancelled} cancelled)"
             status_icon = ("warning", "notice_fg")
+        elif skipped_with_warnings:
+            count = skipped_with_warnings + warnings
+            headline = f"{count} {'plan needs' if count == 1 else 'plans need'} QA review"
+            status_icon = ("warning", "notice_fg")
         elif warnings > 0:
             noun = "warning" if warnings == 1 else "warnings"
             headline = f"Completed with {warnings} {noun}"
@@ -611,6 +616,7 @@ class TableStagePage(QWidget):
         self.results_headline.setText(headline)
         self._results_icon = status_icon
         self._has_completed_plans = completed > 0
+        self._has_skipped_warnings = skipped_with_warnings > 0
         self._refresh_result_status()
 
         def _update_pill(pill: QLabel, count: int, label: str, *, always: bool = False) -> None:
@@ -624,11 +630,19 @@ class TableStagePage(QWidget):
         _update_pill(self.pill_warnings, warnings, "with warnings")
         _update_pill(self.pill_failed, failed, "failed")
         _update_pill(self.pill_cancelled, cancelled, "cancelled")
-        _update_pill(self.pill_skipped, skipped, "skipped")
+        skipped_label = (
+            f"skipped ({skipped_with_warnings} with warnings)"
+            if skipped_with_warnings else "skipped"
+        )
+        _update_pill(self.pill_skipped, skipped, skipped_label)
         self.retry_failed_btn.setVisible(failed > 0)
 
     def _refresh_result_status(self) -> None:
         t = tokens()
+        if self._has_skipped_warnings:
+            _style_metric_pill(self.pill_skipped, t.notice_bg, t.notice_border, t.notice_fg)
+        else:
+            _style_metric_pill(self.pill_skipped, t.soft_surface, t.border, t.ink_secondary)
         if self._has_completed_plans:
             _style_metric_pill(self.pill_completed, t.success_bg, t.success_border, t.success_fg)
         else:

@@ -26,7 +26,7 @@ from ras_parallel_runner.engine._workspace_fs import (
     _unlink_temp_file,
 )
 from ras_parallel_runner.models import BatchConfig, OutputMode, PlanJob, PlanState
-from ras_parallel_runner.models.plan import format_wsel_number
+from ras_parallel_runner.models.plan import format_volume_error, format_wsel_number
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,7 @@ _CSV_COLUMNS = (
     "flow_type",
     "state",
     "completion_verified",
+    "has_warnings",
     "started_at",
     "finished_at",
     "wall_seconds",
@@ -299,6 +300,7 @@ class ManifestWriter:
             "postprocess_seconds": _finite_float_or_none(qa.postprocess_seconds),
             "max_iterations": qa.max_iterations,
             "completion_verified": bool(qa.completion_verified),
+            "has_warnings": job.needs_review,
             "volume_error_pct": _finite_float_or_none(qa.volume_error_pct),
             "max_wsel_error": _finite_float_or_none(qa.max_wsel_error),
             "warning_count": int(qa.warning_count),
@@ -429,9 +431,8 @@ def retry_plans(
     """Return two-digit plan numbers from ``manifest_path`` that should be retried.
 
     Validates that the manifest is well-formed and belongs to ``project_prj``.
-    Excludes ``completed`` and ``skipped`` plans (and ``completed_with_warnings``
-    unless ``include_warnings=True``); includes ``failed``, ``cancelled``, and any
-    interrupted non-terminal states (e.g., ``pending``, ``queued``, ``running``).
+    Includes failures, cancellations and interrupted jobs. With ``include_warnings``,
+    also retry completed or skipped plans marked for hydraulic review.
     """
     if project_prj is None or not str(project_prj).strip():
         raise ValueError("project_prj must be a non-empty path")
@@ -478,7 +479,11 @@ def retry_plans(
                 f"Manifest plan p{plan_num} has unrecognized state: {raw_state!r}"
             )
 
-        if state_val not in done_states and plan_num not in seen:
+        skipped_warning = (
+            include_warnings and state_val == PlanState.SKIPPED.value
+            and record.get("has_warnings") is True
+        )
+        if (state_val not in done_states or skipped_warning) and plan_num not in seen:
             seen.add(plan_num)
             retryable.append(plan_num)
 
@@ -490,8 +495,9 @@ def _csv_cell(value: Any) -> str:
         return ""
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, float):
-        return "" if not math.isfinite(value) else f"{value:g}"
+    if isinstance(value, float) and not math.isfinite(value):
+        return ""
+    # Use round-trip precision for numeric QA fields, including near-limit values.
     return str(value)
 
 
@@ -572,18 +578,6 @@ def _md_float(value: Any, *, precision: int = 2, suffix: str = "") -> str:
     return f"{parsed:.{precision}f}{suffix}"
 
 
-def _md_volume_error_pct(value: Any) -> str:
-    """Format volume error percentage so small non-zero values do not round to ``0.00%``."""
-    parsed = _finite_float_or_none(value)
-    if parsed is None:
-        return "--"
-    if parsed == 0.0:
-        return "0.00%"
-    if abs(parsed) < 0.01:
-        return f"{parsed:.4g}%"
-    return f"{parsed:.2f}%"
-
-
 def _md_wsel(value: Any) -> str:
     return format_wsel_number(_finite_float_or_none(value))
 
@@ -598,6 +592,7 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
     settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
     summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
     plans: list[dict[str, Any]] = data["plans"]
+    volume_limit = _finite_float_or_none(settings.get("max_vol_error_pct_warn"))
 
     lines: list[str] = [
         "# HEC-RAS Parallel Runner QA Report",
@@ -657,6 +652,9 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
         plan_label = f"p{plan_num}" if plan_num else "--"
         verified_raw = record.get("completion_verified")
         verified = "Yes" if verified_raw is True else ("No" if verified_raw is False else "--")
+        state = record.get("state")
+        if state == PlanState.SKIPPED.value and record.get("has_warnings") is True:
+            state = "skipped (warnings)"
         lines.append(
             "| "
             + " | ".join(
@@ -664,7 +662,7 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
                     _md_escape(plan_label),
                     _md_escape(record.get("plan_title")),
                     _md_escape(record.get("flow_type")),
-                    _md_escape(record.get("state")),
+                    _md_escape(state),
                     verified,
                     _md_float(record.get("wall_seconds"), precision=2),
                     _md_float(record.get("solver_seconds"), precision=2),
@@ -672,7 +670,9 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
                     _md_float(record.get("unsteady_seconds")),
                     _md_float(record.get("postprocess_seconds")),
                     _md_escape(record.get("max_iterations")),
-                    _md_volume_error_pct(record.get("volume_error_pct")),
+                    format_volume_error(
+                        _finite_float_or_none(record.get("volume_error_pct")), limit=volume_limit
+                    ),
                     _md_wsel(record.get("max_wsel_error")),
                     _md_escape(record.get("warning_count", 0)),
                     _md_escape(record.get("error_count", 0)),

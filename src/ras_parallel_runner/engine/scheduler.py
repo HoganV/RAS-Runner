@@ -46,8 +46,10 @@ class WorkspaceManagerProtocol(Protocol):
     manifest_dir: Path
     run_dir: Path
     terrain_inputs: frozenset[Path]
+    prior_inputs: dict[Path, frozenset[Path]]
 
-    def prepare(self) -> list[str]: ...
+    def inspect_source(self) -> None: ...
+    def prepare(self, runnable: frozenset[str] | None = None) -> list[str]: ...
     def stage(self, worker_id: int, plan: PlanDescriptor) -> Path: ...
     def consolidate(self, worker_id: int, plan: PlanDescriptor) -> Path: ...
     def retain(self, worker_id: int, plan: PlanDescriptor) -> Path: ...
@@ -173,10 +175,11 @@ def select_retry_plans(
     jobs: Sequence[PlanJob], *, include_warnings: bool = False
 ) -> list[str]:
     """Return plan numbers from ``jobs`` that did not finish cleanly."""
-    done = {PlanState.COMPLETED, PlanState.SKIPPED}
-    if not include_warnings:
-        done.add(PlanState.COMPLETED_WITH_WARNINGS)
-    return [job.plan_number for job in jobs if job.state not in done]
+    done = _VERIFIED_STATES | {PlanState.SKIPPED}
+    return [
+        job.plan_number for job in jobs
+        if job.state not in done or (include_warnings and job.needs_review)
+    ]
 
 
 def build_retry_config(
@@ -260,9 +263,12 @@ class BatchScheduler:
         self._started = False
         self._batch_finished_emitted = False
 
-        self._jobs: list[PlanJob] = []
+        # The UI can issue queue commands as soon as it receives this scheduler,
+        # including before run() starts and while the source tree is being read.
+        self._jobs, self._selection_errors, self._duplicates = self._build_selected_jobs()
         self._finalized_plans: set[str] = set()
-        self._queue: deque[PlanJob] = deque()
+        self._queue: deque[PlanJob] = deque(self._jobs)
+        self._promoted: set[str] = set()
         self._worker_limit = config.max_workers
         self._pool_size = 0
         self._geom_cache: Path | None = None
@@ -319,6 +325,8 @@ class BatchScheduler:
                 if job.plan_number == plan_number:
                     del self._queue[idx]
                     self._queue.appendleft(job)
+                    if job.state is PlanState.PENDING:
+                        self._promoted.add(plan_number)
                     break
             else:
                 return False
@@ -478,9 +486,9 @@ class BatchScheduler:
         return self._finish_batch()
 
     def _run_body(self, worker_threads: list[threading.Thread]) -> None:
-        jobs, selection_errors = self._build_selected_jobs()
-        with self._lock:
-            self._jobs = jobs
+        if self._duplicates:
+            duplicates = ", ".join(self._duplicates)
+            self._log("WARNING", f"Ignoring duplicate selected plans: {duplicates}")
 
         if self._cancel_event.is_set() or self._stop_event.is_set():
             msg = (
@@ -491,7 +499,7 @@ class BatchScheduler:
             self._finalize_non_terminal_jobs(PlanState.CANCELLED, msg)
             return
 
-        preflight_error = self._preflight(selection_errors)
+        preflight_error = self._preflight(self._selection_errors)
         if preflight_error is not None:
             self._finalize_non_terminal_jobs(PlanState.FAILED, preflight_error)
             return
@@ -499,7 +507,20 @@ class BatchScheduler:
         ws_factory = self._workspace_factory or _lazy("workspace", "WorkspaceManager")
         self._workspace = ws_factory(self._config)
         try:
-            warnings = self._workspace.prepare()
+            inspect_source = getattr(self._workspace, "inspect_source", None)
+            if inspect_source is None:
+                # Injected single-phase workspaces expose terrain only after prepare().
+                warnings = self._workspace.prepare()
+                skipped = self._check_existing_results()
+            else:
+                inspect_source()
+                skipped = self._check_existing_results()
+                with self._lock:
+                    runnable = frozenset(
+                        job.plan_number for job in self._queue
+                        if job.plan_number not in skipped and not self._stop_event.is_set()
+                    )
+                warnings = self._workspace.prepare(runnable)
         except Exception as exc:
             msg = f"Workspace preparation failed: {exc}"
             self._log("ERROR", msg)
@@ -524,7 +545,7 @@ class BatchScheduler:
             self._write_manifest()
             return
 
-        self._classify_and_enqueue_jobs()
+        self._enqueue_jobs(skipped)
         self._write_manifest()
         if self._config.dedup_geompre and not self._stop_event.is_set():
             self._prepare_shared_geometry()
@@ -559,7 +580,7 @@ class BatchScheduler:
     # Preflight & Queue Initialization
     # ------------------------------------------------------------------
 
-    def _build_selected_jobs(self) -> tuple[list[PlanJob], list[str]]:
+    def _build_selected_jobs(self) -> tuple[list[PlanJob], list[str], list[str]]:
         descriptor_map: dict[str, PlanDescriptor] = {}
         dup_desc: list[str] = []
         errors: list[str] = []
@@ -599,13 +620,11 @@ class BatchScheduler:
                 desc = PlanDescriptor(plan_number=plan_num)
             jobs.append(PlanJob(descriptor=desc, selected=True, state=PlanState.PENDING))
 
-        if dup_selected:
-            self._log("WARNING", f"Ignoring duplicate selected plans: {', '.join(dup_selected)}")
         if unknown_selected:
             errors.append(
                 f"Selected plan(s) not found in project inventory: {', '.join(unknown_selected)}"
             )
-        return jobs, errors
+        return jobs, errors, dup_selected
 
     def _preflight(self, prior_errors: list[str]) -> str | None:
         errors = list(prior_errors)
@@ -668,44 +687,75 @@ class BatchScheduler:
         )
         return None
 
-    def _classify_and_enqueue_jobs(self) -> None:
-        smart_skip = self._config.smart_skip
-        if smart_skip and (self._config.clear_geompre or self._config.force_geompre):
+    def _check_existing_results(self) -> dict[str, PlanQaMetrics]:
+        """Defer announcing skips until the workspace confirms the snapshot is still valid."""
+        if not self._config.smart_skip:
+            return {}
+        if self._config.clear_geompre or self._config.force_geompre:
             self._log(
                 "INFO", "Smart skip bypassed because clear_geompre or force_geompre is enabled."
             )
-            smart_skip = False
+            return {}
 
-        to_queue = [
-            job for job in self._jobs if not (smart_skip and self._try_smart_skip(job))
-        ]
-        ordered = order_jobs(to_queue, self._config.queue_order)
+        skipped = {}
+        for job in self.jobs:
+            if self._stop_event.is_set():
+                break
+            if job.state is PlanState.PENDING:
+                metrics = self._verified_current_result(job.descriptor)
+                if metrics is not None:
+                    skipped[job.plan_number] = metrics
+        return skipped
+
+    def _enqueue_jobs(self, skipped: dict[str, PlanQaMetrics]) -> None:
+        # Compute runtime priorities outside the lock. Cancellation and promotion
+        # may still change the queue while we read plan simulation windows.
+        runnable = [job for job in self.jobs if job.plan_number not in skipped]
+        ordered = order_jobs(runnable, self._config.queue_order)
+        rank = {job.plan_number: i for i, job in enumerate(ordered)}
         with self._lock:
-            self._queue.clear()
-            for job in ordered:
+            pending = list(self._queue)
+            to_skip = [job for job in pending if job.plan_number in skipped]
+            queued = [job for job in pending if job.plan_number not in skipped]
+            queued.sort(
+                key=lambda j: -1 if j.plan_number in self._promoted else rank[j.plan_number]
+            )
+            self._queue = deque(queued)
+            for job in queued:
                 job.state = PlanState.QUEUED
                 job.stage = "Queued"
                 job.status_message = "Queued"
-                self._queue.append(job)
 
-        for job in ordered:
+        for job in to_skip:
+            metrics = skipped[job.plan_number]
+            job.started_at = datetime.now(UTC)
+            msg = "Skipped (existing HDF is current and verified)"
+            if metrics.has_warnings:
+                msg += f" — {metrics.summary_message or 'QA warnings need review'}"
+            self._finalize_job(
+                job, PlanState.SKIPPED, msg, metrics=metrics, progress=100.0, write_manifest=False
+            )
+            self._log(
+                "WARNING" if metrics.has_warnings else "INFO",
+                f"Plan p{job.plan_number}: {msg}.", plan_number=job.plan_number,
+            )
+        for job in queued:
             # An earlier event callback may already have cancelled this queued plan.
             with self._lock:
                 if job.state is not PlanState.QUEUED:
                     continue
-            self._safe_emit(
-                PlanStateEvent(
-                    plan_number=job.plan_number,
-                    state=PlanState.QUEUED,
-                    worker_id=None,
-                    message="Queued",
+                self._safe_emit(
+                    PlanStateEvent(
+                        plan_number=job.plan_number,
+                        state=PlanState.QUEUED,
+                        worker_id=None,
+                        message="Queued",
+                    )
                 )
-            )
 
-    def _try_smart_skip(self, job: PlanJob) -> bool:
-        plan = job.descriptor
+    def _verified_current_result(self, plan: PlanDescriptor) -> PlanQaMetrics | None:
         if plan.existing_status is not ExistingResultStatus.COMPLETE:
-            return False
+            return None
         # The normal mtime check covers edits and removals from the original
         # inventory. A newly added file can still have an old timestamp.
         if not getattr(self._workspace, "terrain_inputs", frozenset()).issubset(plan.input_files):
@@ -714,10 +764,25 @@ class BatchScheduler:
                 f"Terrain inputs changed after loading; queuing p{plan.plan_number}.",
                 plan_number=plan.plan_number,
             )
-            return False
+            return None
+        prior_inputs = getattr(self._workspace, "prior_inputs", {})
+        if any(
+            flow in prior_inputs and not prior_inputs[flow].issubset(plan.input_files)
+            for flow in plan.input_files
+        ):
+            self._log(
+                "INFO",
+                f"Prior solution inputs changed after loading; queuing p{plan.plan_number}.",
+                plan_number=plan.plan_number,
+            )
+            return None
 
         project_prj = Path(self._config.project_prj)
         hdf_path = _existing_hdf(project_prj, plan)
+        expected = project_prj.with_name(f"{project_prj.stem}.p{plan.plan_number}.hdf")
+        if hdf_path.absolute() != expected.absolute():
+            self._log("WARNING", f"Unexpected result path for p{plan.plan_number}: {hdf_path}")
+            return None
         is_current, reason = _existing_hdf_is_current(
             project_prj, plan, hdf_path, mapper=getattr(self._workspace, "mapper_terrain", None)
         )
@@ -727,7 +792,7 @@ class BatchScheduler:
                 f"Plan p{plan.plan_number} not skipped ({reason}); queuing.",
                 plan_number=plan.plan_number,
             )
-            return False
+            return None
 
         try:
             inspector = self._hdf_inspector or _lazy("hdf_qa", "inspect_hdf")
@@ -744,7 +809,7 @@ class BatchScheduler:
                 f"Plan p{plan.plan_number} existing HDF verification failed ({exc}); queuing.",
                 plan_number=plan.plan_number,
             )
-            return False
+            return None
 
         if not metrics.completion_verified or qa_state not in _VERIFIED_STATES:
             self._log(
@@ -752,18 +817,11 @@ class BatchScheduler:
                 f"Plan p{plan.plan_number} existing HDF is not verified complete; queuing.",
                 plan_number=plan.plan_number,
             )
-            return False
+            return None
 
-        if metrics.output_hdf is None:
-            metrics.output_hdf = hdf_path
-        with self._lock:
-            job.started_at = datetime.now(UTC)
-        msg = "Skipped (existing HDF is current and verified)"
-        self._finalize_job(
-            job, PlanState.SKIPPED, msg, metrics=metrics, progress=100.0, write_manifest=False
+        return replace(
+            metrics, output_hdf=hdf_path, has_warnings=qa_state is PlanState.COMPLETED_WITH_WARNINGS
         )
-        self._log("INFO", f"Plan p{plan.plan_number}: {msg}.", plan_number=plan.plan_number)
-        return True
 
     # ------------------------------------------------------------------
     # Worker Loop & Single-Plan Execution
@@ -1226,6 +1284,7 @@ class BatchScheduler:
             detail = metrics.summary_message or "HDF completion was not verified"
             metrics.summary_message = detail
             raise _AttemptFailure(detail, stage="Verification", metrics=metrics)
+        metrics.has_warnings = qa_state is PlanState.COMPLETED_WITH_WARNINGS
         return metrics, qa_state
 
     # ------------------------------------------------------------------

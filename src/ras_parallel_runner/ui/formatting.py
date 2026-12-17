@@ -9,7 +9,11 @@ from datetime import datetime
 from pathlib import Path
 
 from ras_parallel_runner.models import ExistingResultStatus, PlanDescriptor, PlanJob, PlanState
-from ras_parallel_runner.models.plan import format_wsel_number, metric_needs_review
+from ras_parallel_runner.models.plan import (
+    format_volume_error,
+    format_wsel_number,
+    metric_needs_review,
+)
 from ras_parallel_runner.ui.design import DARK_TOKENS, LIGHT_TOKENS, DesignTokens, tokens
 
 DEFAULT_VOL_ERROR_PCT_WARN = 1.0
@@ -89,17 +93,6 @@ def format_wsel(value: float | None, is_metric: bool) -> str:
     return f"{text} {wsel_unit_label(is_metric)}"
 
 
-def format_volume_error(value: float | None) -> str:
-    """Format volume accounting error percentage without rounding small non-zero values to 0.00%."""
-    if value is None or not math.isfinite(value):
-        return "--"
-    if value == 0.0:
-        return "0.00%"
-    if abs(value) < 0.01:
-        return f"{value:.4g}%"
-    return f"{value:.2f}%"
-
-
 def suggest_sibling_dest(
     project_prj: Path,
     now: datetime | None = None,
@@ -173,8 +166,10 @@ def existing_result_color(status: ExistingResultStatus | None, t: DesignTokens) 
     return t.muted
 
 
-def state_display_label(state: PlanState) -> str:
+def state_display_label(state: PlanState, *, needs_review: bool = False) -> str:
     """Human-readable label for a PlanState."""
+    if state is PlanState.SKIPPED and needs_review:
+        return "Skipped (Warn)"
     mapping = {
         PlanState.PENDING: "Pending",
         PlanState.SKIPPED: "Skipped",
@@ -239,8 +234,6 @@ def format_qa_cell(
     qa = job.qa
     state = job.state
 
-    if state is PlanState.SKIPPED:
-        return "Current"
     if state is PlanState.CANCELLED:
         return "Cancelled"
     if state is PlanState.FAILED:
@@ -249,15 +242,18 @@ def format_qa_cell(
         return "Failed"
     if state is PlanState.COMPLETED:
         return "OK"
-    if state is PlanState.COMPLETED_WITH_WARNINGS:
+    if job.needs_review:
         reasons: list[str] = []
         if metric_needs_review(qa.volume_error_pct, max_vol_warn):
-            vol = format_volume_error(qa.volume_error_pct)
+            vol = format_volume_error(qa.volume_error_pct, limit=max_vol_warn)
             reasons.append("Vol invalid" if vol == "--" else f"Vol {vol}")
         if metric_needs_review(qa.max_wsel_error, wsel_limit):
             wsel = format_wsel(qa.max_wsel_error, is_metric)
             reasons.append("WSEL invalid" if wsel == "--" else f"WSEL {wsel}")
         if qa.warning_count > 0:
             reasons.append(f"{qa.warning_count} warn")
-        return ", ".join(reasons) if reasons else "Warn"
+        summary = ", ".join(reasons) if reasons else "Warn"
+        return f"Current · {summary}" if state is PlanState.SKIPPED else summary
+    if state is PlanState.SKIPPED:
+        return "Current"
     return "--"

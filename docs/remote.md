@@ -7,6 +7,10 @@ bundle and sent to, or mounted by, the chosen worker. The runner retrieves the
 final plan HDF into the local worker slot, where standard local HDF QA and
 atomic publication still apply.
 
+For Docker and Slurm, **Force geometry preprocessing** enables the native
+geometry step in the private plan and removes the disposable `.c##` tables.
+It keeps the geometry HDF so the worker can use its authored layer associations.
+
 The portable Windows build bundles the required `ras-commander` remote adapters,
 so you do not need to install Python on the controller (source installs include
 `ras-commander[compute]>=0.127.0` automatically, and no extra `remote-docker`

@@ -10,6 +10,7 @@ import h5py
 import numpy as np
 import pytest
 from PySide6.QtCore import Qt, QThreadPool
+from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QPushButton
 
@@ -17,16 +18,18 @@ from ras_parallel_runner.engine.qa_details import load_qa_details
 from ras_parallel_runner.models import (
     ExistingResultStatus,
     PlanDescriptor,
+    PlanFinishedEvent,
     PlanJob,
     PlanQaMetrics,
     PlanState,
 )
+from ras_parallel_runner.ui.design import tokens
 from ras_parallel_runner.ui.formatting import (
     flow_component_tag,
     format_qa_cell,
     format_volume_error,
 )
-from ras_parallel_runner.ui.plan_table_model import PlanTableModel
+from ras_parallel_runner.ui.plan_table_model import PlanFilterProxyModel, PlanTableModel
 from ras_parallel_runner.ui.qa_dialog import PlanQaDialog
 
 
@@ -84,6 +87,46 @@ def test_format_qa_cell_uses_small_volume_error_formatting() -> None:
         qa=PlanQaMetrics(completion_verified=True, volume_error_pct=0.0010475),
     )
     assert format_qa_cell(job, is_metric=False, max_vol_warn=0.0005) == "Vol 0.001048%"
+
+
+@pytest.mark.parametrize("value", [0.999, 1.001, -1.001])
+def test_volume_display_does_not_round_onto_limit(value: float) -> None:
+    assert format_volume_error(value, limit=1.0) == f"{value}%"
+
+
+@pytest.mark.gui
+def test_skipped_warning_uses_review_tone_and_keeps_skipped_status(qapp, tmp_path: Path) -> None:
+    source = tmp_path / "Study.p01.hdf"
+    model = PlanTableModel()
+    model.set_plans([PlanDescriptor("01", hdf_file=source), PlanDescriptor("02")])
+    proxy = PlanFilterProxyModel()
+    proxy.setSourceModel(model)
+    proxy.set_status_filter("issues")
+    assert proxy.rowCount() == 0
+
+    qa = PlanQaMetrics(completion_verified=True, volume_error_pct=1.001, has_warnings=True)
+    job = model.apply_finished_event(PlanFinishedEvent("01", PlanState.SKIPPED, qa))
+    model.apply_finished_event(PlanFinishedEvent("02", PlanState.SKIPPED, PlanQaMetrics()))
+    assert job is not None and job.state is PlanState.SKIPPED
+    assert proxy.rowCount() == 1
+    status = proxy.index(0, PlanTableModel.COL_STATUS)
+    details = proxy.index(0, PlanTableModel.COL_QA)
+    assert status.data() == "Skipped (Warn)"
+    assert details.data() == "Current · Vol 1.001%"
+    assert "Vol Err 1.001%" in details.data(Qt.ItemDataRole.ToolTipRole)
+    for index in (status, details):
+        assert index.data(Qt.ItemDataRole.ForegroundRole).color() == QColor(tokens().notice_fg)
+        assert index.data(Qt.ItemDataRole.BackgroundRole).color() == QColor(tokens().notice_bg)
+
+    dlg = PlanQaDialog(job, is_metric=False, max_vol_warn=1.0, max_wsel_warn=0.1)
+    try:
+        labels = set(_all_label_texts(dlg))
+        assert {"Skipped with warnings", "1.001%", "Limit ≤ 1.00%"} <= labels
+        assert f"Source HDF: {source.name}" in labels
+        assert "1.001% exceeded 1.00%" in dlg.summary_label.text()
+        assert tokens().notice_fg in dlg.summary_label.styleSheet()
+    finally:
+        dlg.close()
 
 
 # ---------------------------------------------------------------------------

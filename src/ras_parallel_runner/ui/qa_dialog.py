@@ -37,7 +37,7 @@ from ras_parallel_runner.engine.qa_details import (
     load_qa_details,
 )
 from ras_parallel_runner.models import PlanJob, PlanState
-from ras_parallel_runner.models.plan import metric_needs_review
+from ras_parallel_runner.models.plan import format_volume_limit, metric_needs_review
 from ras_parallel_runner.ui.design import make_font, tokens
 from ras_parallel_runner.ui.formatting import (
     existing_status_label,
@@ -119,13 +119,15 @@ class _MiddleElidingLabel(QLabel):
         painter.drawText(rect, int(self.alignment()) | Qt.TextFlag.TextSingleLine, elided)
 
 
-def _status_visuals(state: PlanState) -> tuple[str, str, str, str, str]:
+def _status_visuals(job: PlanJob) -> tuple[str, str, str, str, str]:
     """Return ``(human_label, icon_name, fg, bg, border)`` for a plan state."""
     t = tokens()
+    state = job.state
     if state is PlanState.COMPLETED:
         return ("Completed cleanly", "circle-check", t.success_fg, t.success_bg, t.success_border)
-    if state is PlanState.COMPLETED_WITH_WARNINGS:
-        return ("Completed with warnings", "warning", t.notice_fg, t.notice_bg, t.notice_border)
+    if job.needs_review:
+        label = "Skipped with warnings" if state is PlanState.SKIPPED else "Completed with warnings"
+        return (label, "warning", t.notice_fg, t.notice_bg, t.notice_border)
     if state is PlanState.FAILED:
         return ("Failed", "warning", t.danger_fg, t.danger_bg, t.danger_border)
     if state is PlanState.SKIPPED:
@@ -163,13 +165,13 @@ def _human_summary_text(
     if explicit:
         return explicit
 
-    if job.state is PlanState.COMPLETED_WITH_WARNINGS:
+    if job.needs_review:
         reasons: list[str] = []
         if metric_needs_review(qa.volume_error_pct, max_vol_warn):
-            vol_str = format_volume_error(qa.volume_error_pct)
+            vol_str = format_volume_error(qa.volume_error_pct, limit=max_vol_warn)
             reasons.append(
                 "non-finite volume error" if vol_str == "--"
-                else f"volume error {vol_str} exceeded {max_vol_warn:.2f}%"
+                else f"volume error {vol_str} exceeded {format_volume_limit(max_vol_warn)}"
             )
         if metric_needs_review(qa.max_wsel_error, max_wsel_warn):
             unit = wsel_unit_label(is_metric)
@@ -181,6 +183,9 @@ def _human_summary_text(
         if qa.warning_count > 0:
             warning_word = "warning" if qa.warning_count == 1 else "warnings"
             reasons.append(f"{qa.warning_count} compute {warning_word}")
+        if job.state is PlanState.SKIPPED:
+            prefix = "Skipped because the source HDF was current, but its results have warnings"
+            return f"{prefix}: {'; '.join(reasons)}." if reasons else f"{prefix}."
         if reasons:
             return "Finished with warnings: " + "; ".join(reasons) + "."
         return "Completed with hydraulic warnings. Review QA metrics and compute messages below."
@@ -316,6 +321,15 @@ class PlanQaDialog(QDialog):
         self._layout.addLayout(footer)
         self._show_selected_plan(self.plan_combo.currentIndex())
 
+    def refresh_result(self, job: PlanJob, max_vol_warn: float, max_wsel_warn: float) -> None:
+        """Refresh a finished plan from the same project, keeping the current tab selection."""
+        entry = self._plans.get(job.plan_number)
+        if entry is None or entry[0] is not job:
+            return
+        self._plans[job.plan_number] = (job, max_vol_warn, max_wsel_warn)
+        if self.plan_combo.currentData() == job.plan_number:
+            self._show_selected_plan(self.plan_combo.currentIndex())
+
     @Slot(int)
     def _show_selected_plan(self, index: int) -> None:
         if index < 0:
@@ -361,7 +375,7 @@ class PlanQaDialog(QDialog):
         layout.setSpacing(10)
 
         # Header row: plan title + compact metadata + status pill
-        status_label, status_icon_name, st_fg, st_bg, st_border = _status_visuals(job.state)
+        status_label, status_icon_name, st_fg, st_bg, st_border = _status_visuals(job)
 
         header_row = QHBoxLayout()
         header_row.setSpacing(12)
@@ -526,8 +540,8 @@ class PlanQaDialog(QDialog):
             ),
             (
                 "VOLUME ERROR",
-                format_volume_error(qa.volume_error_pct),
-                f"Limit ≤ {max_vol_warn:.2f}%",
+                format_volume_error(qa.volume_error_pct, limit=max_vol_warn),
+                f"Limit ≤ {format_volume_limit(max_vol_warn)}",
                 t.notice_fg if vol_warn else t.ink,
             ),
             (
@@ -824,7 +838,7 @@ class PlanQaDialog(QDialog):
             self.cancel_details_btn.setEnabled(False)
 
     def done(self, result: int) -> None:
-        self._cancel_details()
+        self._stop_details_load()
         super().done(result)
 
     def _stop_details_load(self) -> None:
