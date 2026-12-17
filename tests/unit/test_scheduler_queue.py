@@ -23,6 +23,7 @@ from ras_parallel_runner.models import (
     AffinityMode,
     BatchConfig,
     BatchFinishedEvent,
+    CopybackBlockedEvent,
     ExistingResultStatus,
     LogEvent,
     OutputMode,
@@ -651,6 +652,53 @@ def test_smart_skip_bypassed_on_clear_geompre_and_no_workers_when_all_skipped(
     assert_all_finalized_once(events2, res2, ["01"], PlanState.SKIPPED)
     assert runner2.started_order == []
     assert events2.of_type(WorkerStatusEvent) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+def test_in_place_blocks_reader_denying_only_replacement_before_start(tmp_path: Path) -> None:
+    import _winapi
+
+    from ras_parallel_runner.engine.workspace import WorkspaceManager
+
+    prj, exe, plans = make_project(tmp_path, ["01"])
+    prj.with_suffix(".p01").write_text("Plan Title=Plan 01\nGeom File=g01\nFlow File=u01\n")
+    cfg = make_config(
+        prj, exe, ["01"], output_mode=OutputMode.IN_PLACE, in_place_confirmed=True
+    )
+    target = prj.with_suffix(".p01.hdf")
+    target.write_bytes(b"fake-existing-hdf")
+    plans[0].hdf_file = target
+    plans[0].existing_status = ExistingResultStatus.COMPLETE
+    before = target.stat().st_mtime_ns
+    runner = FakeRunner()
+    # FILE_SHARE_READ | FILE_SHARE_WRITE: a write-only probe would miss this lock.
+    reader = _winapi.CreateFile(
+        str(target), _winapi.GENERIC_READ, 3, 0, _winapi.OPEN_EXISTING, 0, 0
+    )
+    try:
+        batch, events = make_scheduler(
+            cfg, plans, runner=runner, workspace_factory=WorkspaceManager
+        )
+        result = batch.run()
+        assert_all_finalized_once(events, result, ["01"], PlanState.FAILED)
+        (blocked,) = events.of_type(CopybackBlockedEvent)
+        assert str(target) in blocked.message
+        assert not runner.started_order and not cfg.scratch_root.exists()
+        assert target.stat().st_mtime_ns == before
+        assert target.read_bytes() == b"fake-existing-hdf"
+
+        # A fully skipped batch has no copy-back targets, even with the reader open.
+        skipped, events = make_scheduler(
+            replace(cfg, smart_skip=True), plans, runner=runner, workspace_factory=WorkspaceManager
+        )
+        assert_all_finalized_once(events, skipped.run(), ["01"], PlanState.SKIPPED)
+        assert not events.of_type(CopybackBlockedEvent)
+    finally:
+        _winapi.CloseHandle(reader)
+
+    retry, events = make_scheduler(cfg, plans, runner=runner, workspace_factory=WorkspaceManager)
+    assert_all_finalized_once(events, retry.run(), ["01"], PlanState.COMPLETED)
+    assert runner.started_order == ["01"]
 
 
 @pytest.mark.parametrize("in_place", [False, True])

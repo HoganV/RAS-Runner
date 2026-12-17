@@ -4,6 +4,10 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+### Fixed
+
+- In-place copy-back now detects Windows locks that permit writing but prevent file replacement. It checks for project-specific HEC-RAS and RAS Mapper use before computation and again before publishing each plan. Blocked launches offer **Retry**, **Use Working Copy**, or **Cancel**.
+
 ## [0.1.2rc1] - 2026-12-16
 
 ### Added

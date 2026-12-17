@@ -10,7 +10,7 @@ import pytest
 from PySide6.QtCore import QModelIndex, Qt, QThreadPool, QTimer
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QInputDialog, QLabel, QPushButton
+from PySide6.QtWidgets import QInputDialog, QLabel, QMessageBox, QPushButton
 
 from ras_parallel_runner.engine.hdf_qa import _Runtime
 from ras_parallel_runner.engine.qa_details import QaDetails
@@ -18,6 +18,7 @@ from ras_parallel_runner.engine.ras_discovery import RasInstallation
 from ras_parallel_runner.models import (
     AffinityMode,
     BatchFinishedEvent,
+    CopybackBlockedEvent,
     LogEvent,
     OutputMode,
     PlanFinishedEvent,
@@ -153,6 +154,52 @@ def test_copyback_requires_per_launch_confirmation_and_resets(qapp, tmp_path, mo
         assert cfg.affinity_mode is AffinityMode.DISJOINT_PINNED
         assert panel.output_mode is OutputMode.WORKING_COPY
         assert panel.dest_folder().parent == prj.parent.parent
+    finally:
+        win.close()
+
+
+@pytest.mark.parametrize("action", ["Retry", "Use Working Copy", "Cancel"])
+def test_copyback_conflict_choices_after_preflight(qapp, tmp_path, monkeypatch, action):
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "InUse")
+    prompts = []
+    confirmations = []
+
+    def run(scheduler, emit):
+        if len(services.created_schedulers) == 1:
+            emit(CopybackBlockedEvent("InUse.p01.hdf — RasMapper.exe (PID 123)"))
+            emit(BatchFinishedEvent(None, {"failed": 1}))
+        else:
+            emit(BatchFinishedEvent(None, {"completed": 1}))
+
+    def choose(box):
+        prompts.append((win._is_running, box.informativeText()))
+        button = next(btn for btn in box.buttons() if btn.text().replace("&", "") == action)
+        button.click()
+
+    services.scheduler_on_run = run
+    monkeypatch.setattr(QMessageBox, "exec", choose)
+    monkeypatch.setattr(win, "_confirm_copyback", lambda cfg: confirmations.append(cfg) or True)
+    try:
+        _load_project(qapp, win, prj)
+        win._run_only("01")
+        win.resource_panel.output_mode_combo.setCurrentIndex(1)
+        assert win.start_run()
+        _wait_until(qapp, lambda: not win._is_running)
+        (running, text), = prompts
+        assert not running and "InUse.p01.hdf" in text and "RasMapper.exe" in text
+        if action == "Cancel":
+            assert len(services.created_schedulers) == 1 and win._stage == "setup"
+            return
+        assert len(services.created_schedulers) == 2
+        cfg = services.created_schedulers[-1].config
+        assert cfg.selected_plans == ["01"]
+        if action == "Retry":
+            assert cfg.in_place_confirmed and cfg.dest_folder == prj.parent
+            assert len(confirmations) == 2
+        else:
+            assert not cfg.in_place_confirmed and cfg.output_mode is OutputMode.WORKING_COPY
+            assert cfg.dest_folder != prj.parent and cfg.dest_folder.parent == prj.parent.parent
+            assert len(confirmations) == 1
     finally:
         win.close()
 
