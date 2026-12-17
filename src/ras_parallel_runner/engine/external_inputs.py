@@ -243,14 +243,31 @@ def _xml_references(data: bytes) -> list[_Reference]:
     return references
 
 
-def _terrain_rasters(path: Path) -> list[str]:
-    """Read HEC Terrain tile filenames without loading arrays or following HDF5 links."""
+def _terrain_rasters(path: Path, *, is_base: bool) -> tuple[list[str], str | None]:
+    """Read tile names and the optional base filename, never dereferencing an external link."""
     if not h5py.is_hdf5(path):
-        return []
+        if is_base:
+            raise ValueError(f"Linked terrain {path.name} is not an HDF5 file")
+        return [], None
 
     rasters: list[str] = []
+    base_name = None
     visited: set[int] = set()
     with h5py.File(path, "r") as terrain:
+        root_link = terrain.get("Terrain", getlink=True)
+        if is_base:
+            root = terrain["Terrain"] if isinstance(root_link, h5py.HardLink) else None
+            if not isinstance(root, h5py.Group) or root == terrain:
+                raise ValueError(f"{path.name} must contain a hard-linked /Terrain group")
+        if is_base or isinstance(root_link, h5py.ExternalLink):
+            # A renamed geometry or result can have an innocuous filename.
+            model_groups = {"Plan Data", "Geometry", "Results", "Event Conditions"}
+            file_type = str(terrain.attrs.get("File Type", ""))
+            if not model_groups.isdisjoint(terrain) or re.search(
+                r"HEC-RAS (?:Geometry|Plan|Unsteady|Results)", file_type, re.I
+            ):
+                raise ValueError(f"Linked terrain {path.name} is a model or result HDF")
+
         groups = [terrain]
         while groups:
             group = groups.pop()
@@ -266,14 +283,23 @@ def _terrain_rasters(path: Path) -> list[str]:
                     raise ValueError(f"Invalid terrain tile filename in {path}: {group.name}")
                 rasters.append(filename.strip())
             for name in group:
-                if not isinstance(group.get(name, getlink=True), h5py.HardLink):
+                link = group.get(name, getlink=True)
+                if isinstance(link, h5py.ExternalLink):
+                    if group is not terrain or name != "Terrain" or link.path != "/Terrain":
+                        raise ValueError(
+                            f"Unsupported terrain link in {path.name} to {link.filename}:"
+                            f"{link.path}; only /Terrain to /Terrain is allowed"
+                        )
+                    base_name = link.filename
+                    continue
+                if not isinstance(link, h5py.HardLink):
                     raise ValueError(f"Unsupported link in external terrain HDF: {path}")
                 entry = group[name]
                 if isinstance(entry, h5py.Group):
                     groups.append(entry)
                 elif isinstance(entry, h5py.Dataset) and (entry.is_virtual or entry.external):
                     raise ValueError(f"Unsupported external dataset in terrain HDF: {path}")
-    return rasters
+    return rasters, base_name
 
 
 @dataclass
@@ -446,6 +472,41 @@ class _Bundle:
             self._add_raster(path, source.text or "")
         self._active_vrts.remove(path)
 
+    def _terrain(self, path: Path, *, is_base: bool = False) -> str | None:
+        tiles, base_name = _terrain_rasters(path, is_base=is_base)
+        self.files[path].verify(path)
+        for filename in tiles:
+            self._add_raster(path, filename)
+        stem = path.stem.casefold()
+        for child in path.parent.iterdir():
+            child_stem = child.stem.casefold()
+            if child.suffix.casefold() in {".tif", ".tiff", ".vrt"} and (
+                child_stem == stem or child_stem.startswith(stem + ".")
+            ):
+                self.add(child)
+        return base_name
+
+    def _terrain_base(self, wrapper: Path, filename: str) -> None:
+        link = f"{wrapper.name}:/Terrain -> {filename!r}:/Terrain"
+        if not self._internal:
+            raise ValueError(f"Unsupported link in external terrain HDF: {link}")
+        if not _safe_component(filename) or PureWindowsPath(filename).suffix.casefold() != ".hdf":
+            raise ValueError(f"Unsafe terrain link {link}; expected a sibling .hdf filename")
+        if _MODEL_HDF.search(filename) or _MODEL_HDF.search(wrapper.name):
+            raise ValueError(f"Terrain link {link} cannot use a model or result HDF")
+
+        # Apply containment, filesystem link and snapshot checks before any HDF5 access.
+        target = wrapper.with_name(filename)
+        if not self._add(target) or self.files[target] == self.files[wrapper]:
+            raise ValueError(f"Terrain link {link} refers to itself")
+        try:
+            self._terrain(target, is_base=True)
+        except FileNotFoundError:
+            raise  # Preserve the missing asset's filename for the project audit.
+        except (OSError, RuntimeError, KeyError, ET.ParseError) as exc:
+            # HDF5 errors (e.g. a truncated superblock) can omit the opened filename.
+            raise ValueError(f"Cannot read linked terrain {filename}: {exc}") from exc
+
     def add(self, path: Path) -> None:
         if path in self._active_vrts:
             raise ValueError(f"Circular VRT source: {path}")
@@ -463,16 +524,9 @@ class _Bundle:
             for child in siblings.values():
                 self._add(child)
         elif suffix == ".hdf":
-            tiles = _terrain_rasters(path)
-            self.files[path].verify(path)
-            for filename in tiles:
-                self._add_raster(path, filename)
-            for child in path.parent.iterdir():
-                child_stem = child.stem.casefold()
-                if child.suffix.casefold() in {".tif", ".tiff", ".vrt"} and (
-                    child_stem == stem or child_stem.startswith(stem + ".")
-                ):
-                    self.add(child)
+            base_name = self._terrain(path)
+            if base_name is not None:
+                self._terrain_base(path, base_name)
         else:
             names = {stem + ext for ext in _RASTER_SIDECARS}
             names.update(path.name.casefold() + ext for ext in (".ovr", ".msk", ".aux.xml"))
