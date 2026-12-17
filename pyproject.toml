@@ -39,6 +39,7 @@ testpaths = ["tests"]
 addopts = "-ra"
 markers = [
     "integration: tests requiring a local HEC-RAS installation on Windows (opt-in)",
+    "simulated_ras: Windows process tests using a temporary solver simulator",
     "gui: tests exercising PySide6 widgets",
 ]
 

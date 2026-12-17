@@ -10,7 +10,7 @@ From the repository root in PowerShell with `uv` available (or `$env:UV_EXE` set
 .\packaging\build_windows.ps1 -Python 3.14 -CreateZip -Clean
 ```
 
-This runs lint, solver-free unit tests, source `--self-test` (`build\self_test_source.json`), the PyInstaller one-folder build, and the frozen `--self-test` (`build\self_test_frozen.json`).
+This runs lint, the [solver-free suite including simulated Windows execution](../CONTRIBUTING.md#continuous-integration-and-solver-validation), source `--self-test` (`build\self_test_source.json`), the PyInstaller one-folder build, and the frozen `--self-test` (`build\self_test_frozen.json`).
 
 To verify the portable bundle on a clean Windows machine or VM (standard user account; no Python, `uv`, or repository checkout required), extract the ZIP and run from the folder containing `RasParallelRunner.exe`:
 
