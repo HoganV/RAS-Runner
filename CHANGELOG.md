@@ -4,6 +4,8 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+## [0.1.2rc1] - 2026-12-16
+
 ### Added
 
 - Switch between light and dark mode from the header or application menu. The runner remembers your choice across launches.
@@ -11,6 +13,11 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 ### Fixed
 
 - The results banner now distinguishes skipped plans from completed plans, including when every plan was skipped.
+- Existing and newly computed HDFs are rejected if the embedded plan filename or compute header identifies another plan. QA reads signed and scientific-notation volume errors and flags malformed values.
+- Smart Skip checks prior-water-surface inputs, keeps skipped warnings visible in Issues and QA reports, and budgets disk space for the remaining work. An all-current batch writes only its manifest.
+- Workers retain required prior solutions and restart inputs. Local runs collect timestamped restart outputs and publish HEC-RAS 7 embedded geometry tables with their matching run geometry, preserving authored layer associations.
+- Plan cancellation and promotion work during startup. Open QA dialogs refresh when a plan finishes, and filtered logs drop expired entries.
+- Missing projects fail their own queue rows. Cancelling during cleanup preserves verified trials, and forced Docker and Slurm preprocessing keeps the authored geometry HDF.
 
 ## [0.1.1] - 2026-12-16
 

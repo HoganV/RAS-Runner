@@ -2,11 +2,11 @@
 
 ## Install and HEC-RAS setup
 
-Download the [v0.1.1 Windows x64 release](https://github.com/HoganV/RAS-Runner/releases/tag/v0.1.1).
-Extract the entire `RAS-Parallel-Runner-v0.1.1-win64.zip` archive to a short local folder outside
+Choose a [Windows x64 release](https://github.com/HoganV/RAS-Runner/releases).
+Extract the entire portable ZIP (for this candidate, `RAS-Parallel-Runner-v0.1.2rc1-win64.zip`) to a short local folder outside
 OneDrive or SharePoint (keeping `RasParallelRunner.exe` beside its sibling DLLs
 and folders; do not launch from Windows Explorer's ZIP preview). To verify a
-download in PowerShell, compare `Get-FileHash .\RAS-Parallel-Runner-v0.1.1-win64.zip -Algorithm SHA256`
+download in PowerShell, compare `Get-FileHash .\RAS-Parallel-Runner-v0.1.2rc1-win64.zip -Algorithm SHA256`
 against the accompanying `.sha256` file.
 
 Before headless runs, open your target HEC-RAS installation once interactively
@@ -70,9 +70,11 @@ solver.
 
 ## Storage and scratch lifecycle
 
-- **Output vs. temporary scratch:** Each **Working copy** batch or experiment
-  trial creates **one full working-copy output (including terrain)** in its
-  destination folder. Temporary execution files live separately under
+- **Output vs. temporary scratch:** A **Working copy** batch or experiment
+  trial that runs plans creates **one full working-copy output (including
+  terrain)**. If all plans are current, only `run_manifest.json` is written.
+  Disk checks for workers and new outputs cover the plans left after Smart Skip.
+  Temporary execution files live separately under
   `%LOCALAPPDATA%\RasParallelRunner\scratch\<project>_run_<id>\` (or your chosen
   scratch root): `_model_seed`, optional `_geom_cache`, and per-plan worker
   slots (`worker_NN_pMM_SSS`).
@@ -121,6 +123,15 @@ solver.
   changed or unverifiable link keeps it **Outdated**, even if the replacement
   terrain file is older.
 - **Smart Skip** rechecks existing source HDF completion and audited inputs.
+  A conflicting plan filename in the HDF metadata or compute log invalidates
+  a result, including newly computed results. **Current** means up to date;
+  skipped results with hydraulic warnings appear under **Issues** and are
+  flagged in the manifest and QA reports.
+  Prior-water-surface inputs include the referenced file and any existing
+  `.p##.hdf` and `.o##` results for a referenced plan. Workers read the
+  pre-batch snapshot. Run dependent plans in separate batches if they need
+  a new result produced by an earlier plan. Use **Working copy** when rerunning
+  a plan whose saved HDF is also an input; in-place copy-back protects that file.
   The terrain check includes HEC Terrain tiles, relative VRT raster sources,
   and companion files such as world files and masks. Resolve missing or unsafe
   terrain references before launching, including nested VRT sources.
@@ -146,14 +157,19 @@ solver.
   project and is protected from replacement. If the log instead reports a
   copy-back failure, see the publication recovery guidance below.
 - **Working copy** writes into a fresh folder separate from both source and
-  scratch, preserving the original model and keeping one full working copy (with
-  terrain) per batch or experiment trial (see [Storage and scratch lifecycle](#storage-and-scratch-lifecycle)).
+  scratch, preserving the original model (see [Storage and scratch lifecycle](#storage-and-scratch-lifecycle)).
   The run manifest is saved in that output folder.
 - **In-place copy-back** runs from a private snapshot and requires confirmation
   each time. Close RAS Mapper first. Verified outputs can replace existing
   selected plan results, restart and auxiliary files, and missing or outdated
   geometry products. The `.prj`, plan, flow and geometry text files stay intact.
   The manifest stays in the unique scratch run directory; see **Run log**.
+- Local publication includes timestamped restart outputs such as
+  `Model.p01.02JAN1900 1200.rst`. Explicit restart inputs are protected from
+  replacement. For HEC-RAS 7 embedded geometry, publication checks the compiled
+  tables, authored layer associations and the matching `.x##` before replacing
+  an incomplete pair. If the HDF is locked, the Runner attempts to restore the
+  previous run geometry.
 - Local DSS inputs stay private. Unique declared DSS exports go to their
   model-relative paths. Look under `_dss_outputs/p##/` for shared or ambiguous
   exports. They are kept separate rather than merged.
