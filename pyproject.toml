@@ -21,6 +21,8 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
     "pyinstaller>=6.10",
+    "pytest-cov>=7.0",
+    "hypothesis>=6.100",
 ]
 
 [project.scripts]
@@ -39,6 +41,14 @@ markers = [
     "integration: tests requiring a local HEC-RAS installation on Windows (opt-in)",
     "gui: tests exercising PySide6 widgets",
 ]
+
+[tool.coverage.run]
+source = ["src/ras_parallel_runner"]
+branch = true
+concurrency = ["thread", "multiprocessing"]
+
+[tool.coverage.report]
+precision = 2
 
 [tool.ruff]
 line-length = 100

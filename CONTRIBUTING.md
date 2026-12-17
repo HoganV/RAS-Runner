@@ -57,6 +57,33 @@ New-Item -ItemType Directory -Path build -Force | Out-Null
 
 Focused unit suites live under `tests/unit/` (for example, `test_ui_workflow.py`, `test_ui_main_window.py`, `test_plan_table_filters.py`, `test_batch_workflow.py`, `test_experiments.py`, and `test_remote.py`).
 
+### Coverage and property tests
+
+After syncing the `dev` extra, run these commands from the repository root.
+
+```powershell
+uv run --no-sync pytest -m "not integration" --cov --cov-config=pyproject.toml --cov-report=term --cov-report=html:build/coverage/html
+Start-Process build/coverage/html/index.html
+
+uv run --no-sync pytest tests/unit/test_properties.py --hypothesis-show-statistics
+```
+
+Coverage includes all of `src/ras_parallel_runner`, including unimported modules, threads
+and multiprocessing workers that exit normally. The total combines executed statements
+and branch outcomes. The separate application self-test and real solver runs are outside
+this measurement. There is no minimum coverage gate.
+
+Both Windows CI jobs publish a per-file table in the job summary and a
+`coverage-windows-py<version>` artifact for 14 days. Extract the archive and open
+`html/index.html` to explore missed lines and branches. XML and JSON are included
+for tooling. Compare runs on the same OS and Python version.
+
+Hypothesis generates CPU topologies, plan selections, simulation dates and solver
+timestamps. If it finds a failure, rerun the reported test and keep the smallest
+reproducing input as an `@example` when fixing the bug.
+
+### Continuous integration and solver validation
+
 **CI never runs a real HEC-RAS solver.** `.github/workflows/ci.yml` runs Windows unit tests (`ruff`, offscreen `pytest -m "not integration"`, and source `--self-test`) on Python 3.12 and 3.14, plus a Windows frozen EXE smoke build on Python 3.14 (`.\packaging\build_windows.ps1 -Python 3.14 -SkipTests -Clean`) for PRs/pushes to `main` and manual `workflow_dispatch`.
 
 For opt-in local tests against a real HEC-RAS installation (`tests/integration/test_parallel_real_ras.py` and `tests/integration/test_real_ras_windows_scenarios.py`), see [Windows validation](docs/windows-validation.md). Keep all local validation outputs under git-ignored `_scratch/`.

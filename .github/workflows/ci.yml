@@ -42,10 +42,25 @@ jobs:
       - name: Lint with ruff
         run: uv run --no-sync ruff check src tests packaging
 
-      - name: Run unit tests (offscreen Qt)
+      - name: Run unit tests with branch coverage (offscreen Qt)
         env:
           QT_QPA_PLATFORM: offscreen
-        run: uv run --no-sync pytest -m "not integration"
+        shell: pwsh
+        run: >
+          uv run --no-sync pytest -m "not integration" --cov --cov-config=pyproject.toml
+          --cov-report=term --cov-report=html:build/coverage/html
+          --cov-report=xml:build/coverage/coverage.xml
+          --cov-report=json:build/coverage/coverage.json
+          "--cov-report=markdown-append:$env:GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-windows-py${{ matrix.python-version }}
+          path: build/coverage/
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Run source self-test (offscreen Qt)
         shell: pwsh
