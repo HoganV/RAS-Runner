@@ -12,7 +12,9 @@ using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 [DataContract]
@@ -28,6 +30,64 @@ internal static class Launcher
     const string App = "RAS Parallel Runner";
     const string Exe = "RasParallelRunner.exe";
     const string Marker = "ready.json";
+    const int Restart = 75; // ui/updates.py; only the interactive child can request a restart.
+
+    // Start painting before accessing AppData or opening the large payload. The UI
+    // thread keeps pumping messages even during a slow disk read or a cache lock.
+    sealed class Splash : Form
+    {
+        public volatile bool Ready;
+        public volatile string Status = "Starting up\u2026";
+        public volatile int Percent = -1;
+        readonly Label status, percent;
+        readonly Panel track, bar;
+        int frame;
+
+        public Splash()
+        {
+            Text = App;
+            Font = new Font("Segoe UI", 10);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.None;
+            ControlBox = false;
+            ClientSize = new Size(414, 146);
+            BackColor = Color.FromArgb(25, 37, 48);
+            ForeColor = Color.FromArgb(240, 246, 250);
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            Controls.Add(new PictureBox {
+                Image = Icon.ToBitmap(), SizeMode = PictureBoxSizeMode.Zoom,
+                Bounds = new Rectangle(25, 25, 36, 36)
+            });
+            Controls.Add(new Label {
+                Text = App, Font = new Font("Segoe UI", 14, FontStyle.Bold),
+                Bounds = new Rectangle(70, 26, 325, 34), TextAlign = ContentAlignment.MiddleLeft
+            });
+            status = new Label { Bounds = new Rectangle(24, 78, 302, 25), Text = Status };
+            percent = new Label { Bounds = new Rectangle(326, 78, 64, 25), TextAlign = ContentAlignment.TopRight };
+            track = new Panel { Bounds = new Rectangle(26, 111, 362, 5), BackColor = Color.FromArgb(53, 76, 91) };
+            bar = new Panel { Height = 5, Width = 90, BackColor = Color.FromArgb(93, 225, 206) };
+            track.Controls.Add(bar);
+            Controls.AddRange(new Control[] { status, percent, track });
+        }
+
+        public void Tick()
+        {
+            int value = Percent;
+            status.Text = Status;
+            percent.Text = value < 0 ? "" : value + "%";
+            int width = track.Width;
+            int left = (frame++ * 6) % (width + width / 4) - width / 4;
+            bar.SetBounds(value < 0 ? left : 0, 0, value < 0 ? width / 4 : width * value / 100, track.Height);
+        }
+    }
+
+    static void Report(Splash splash, string status, int percent = -1)
+    {
+        if (splash == null) return;
+        splash.Status = status;
+        splash.Percent = percent;
+    }
 
     static string Digest(SHA256 hash, Stream stream)
     {
@@ -78,7 +138,7 @@ internal static class Launcher
         return path.Substring(directory.Length + 1).Replace('\\', '/');
     }
 
-    static bool Verified(string directory, Manifest manifest, string markerHash)
+    static bool Verified(string directory, Manifest manifest, string markerHash, Splash splash)
     {
         if (!Directory.Exists(directory))
             return false;
@@ -97,6 +157,7 @@ internal static class Launcher
                     if (Digest(hash, input) != expected)
                         return false;
                 count++;
+                Report(splash, "Verifying v" + manifest.Version + "\u2026", 100 * count / (manifest.Files.Count + 1));
             }
         }
         return count == manifest.Files.Count + 1;
@@ -126,49 +187,88 @@ internal static class Launcher
         Directory.Delete(directory, true);
     }
 
-    static void Extract(string target, Manifest manifest, string markerHash, bool unattended)
+    static void Extract(string target, ZipArchive zip, Manifest manifest, string markerHash, Splash splash)
     {
         string staging = target + ".preparing";
         DiscardIncomplete(staging, manifest);
         Directory.CreateDirectory(staging);
-        using (var splash = unattended ? null : ShowProgress())
-        using (var payload = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
+        int count = 0;
+        foreach (var entry in zip.Entries)
+        {
+            string name = entry.FullName;
+            string path = Path.GetFullPath(Path.Combine(staging, name));
+            if (!path.StartsWith(staging + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                || name != Relative(staging, path) || name.Contains(":")
+                || (name != Marker && !manifest.Files.ContainsKey(name)))
+                throw new InvalidDataException("Invalid bundled file: " + name);
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            entry.ExtractToFile(path);
+            Report(splash, "Unpacking v" + manifest.Version + "\u2026", 100 * ++count / zip.Entries.Count);
+        }
+        if (!Verified(staging, manifest, markerHash, splash))
+            throw new InvalidDataException("The application bundle failed verification. Download a fresh copy.");
+        DiscardIncomplete(target, manifest);
+        Directory.Move(staging, target);
+    }
+
+    static string Prepare(string root, Stream payload, string version, Splash splash)
+    {
+        Report(splash, "Preparing v" + version + "\u2026");
         using (var zip = new ZipArchive(payload, ZipArchiveMode.Read))
         {
-            foreach (var entry in zip.Entries)
+            var entry = zip.GetEntry(Marker);
+            if (entry == null || entry.Length > 4 * 1024 * 1024 || zip.Entries.Count > 20000
+                || zip.Entries.Sum(e => e.Length) > 1024L * 1024 * 1024)
+                throw new InvalidDataException("Invalid runtime archive.");
+            Manifest manifest;
+            string markerHash;
+            using (var hash = new SHA256CryptoServiceProvider())
+            using (var source = entry.Open())
+                markerHash = Digest(hash, source);
+            using (var source = entry.Open())
             {
-                string path = Path.GetFullPath(Path.Combine(staging, entry.FullName));
-                if (!path.StartsWith(staging + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                    || !manifest.Files.ContainsKey(entry.FullName))
-                    throw new InvalidDataException("Invalid bundled file: " + entry.FullName);
-                Directory.CreateDirectory(Path.GetDirectoryName(path));
-                entry.ExtractToFile(path);
-                if (splash != null)
-                    Application.DoEvents();
+                var settings = new DataContractJsonSerializerSettings { UseSimpleDictionaryFormat = true };
+                manifest = (Manifest)new DataContractJsonSerializer(typeof(Manifest), settings).ReadObject(source);
             }
-            using (var source = Assembly.GetExecutingAssembly().GetManifestResourceStream(Marker))
-            using (var ready = File.Create(Path.Combine(staging, Marker)))
-                source.CopyTo(ready);
-            if (!Verified(staging, manifest, markerHash))
-                throw new InvalidDataException("The application bundle failed verification. Download a fresh EXE.");
-            DiscardIncomplete(target, manifest);
-            Directory.Move(staging, target);
+            if (manifest.Schema != 1 || manifest.Version != version || !manifest.Files.ContainsKey(Exe)
+                || manifest.Files.Count + 1 != zip.Entries.Count)
+                throw new InvalidDataException("Unsupported runtime manifest.");
+            string target = Path.Combine(root, version + "-" + markerHash.Substring(0, 16));
+            if (!Verified(target, manifest, markerHash, splash))
+                Extract(target, zip, manifest, markerHash, splash);
+            return target;
         }
     }
 
-    static Form ShowProgress()
+    // Never select an executable by scanning writable cache directories. Only
+    // accept a stable, newer package pinned by the per-user update receipt.
+    static string PrepareUpdate(string root, string bundled, Splash splash)
     {
-        Application.EnableVisualStyles();
-        var form = new Form {
-            Text = App, StartPosition = FormStartPosition.CenterScreen,
-            FormBorderStyle = FormBorderStyle.FixedDialog, ControlBox = false,
-            ClientSize = new Size(350, 84), Padding = new Padding(16)
-        };
-        form.Controls.Add(new Label { Text = "Preparing " + App + "\u2026", Dock = DockStyle.Top });
-        form.Controls.Add(new ProgressBar { Style = ProgressBarStyle.Marquee, Dock = DockStyle.Bottom });
-        form.Show();
-        form.Refresh();
-        return form;
+        string receipt = Path.Combine(root, ".update");
+        if (!File.Exists(receipt)) return null;
+        RejectLink(receipt);
+        if (new FileInfo(receipt).Length > 16384)
+            throw new InvalidDataException("Invalid update receipt.");
+        var data = ProtectedData.Unprotect(File.ReadAllBytes(receipt), null, DataProtectionScope.CurrentUser);
+        var match = Regex.Match(Encoding.ASCII.GetString(data), @"\ARPR1 ([0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{64})\z");
+        if (!match.Success) throw new InvalidDataException("Invalid update receipt.");
+        string version = match.Groups[1].Value;
+        string digest = match.Groups[2].Value;
+        string baseVersion = Regex.Replace(bundled, @"(a|b|rc)\d+$", "");
+        int comparison = new Version(version).CompareTo(new Version(baseVersion));
+        if (comparison < 0 || (comparison == 0 && bundled == baseVersion)) return null;
+
+        Report(splash, "Checking update v" + version + "\u2026");
+        string path = Path.Combine(root, "update-" + digest + ".zip");
+        RejectLink(path);
+        using (var payload = File.OpenRead(path))
+        using (var hash = new SHA256CryptoServiceProvider())
+        {
+            if (payload.Length > 512L * 1024 * 1024 || Digest(hash, payload) != digest)
+                throw new InvalidDataException("The update package failed verification.");
+            payload.Position = 0;
+            return Prepare(root, payload, version, splash);
+        }
     }
 
     // ProcessStartInfo.ArgumentList isn't available on .NET Framework. Quote
@@ -186,7 +286,7 @@ internal static class Launcher
         return text.Append('\\', 2 * slashes).Append('"').ToString();
     }
 
-    static int Run(string[] args, bool unattended)
+    static int Run(string[] args, bool bundledOnly, Splash splash)
     {
         string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
         if (String.IsNullOrEmpty(local))
@@ -201,39 +301,92 @@ internal static class Launcher
         Directory.CreateDirectory(root);
         RejectLink(root);
 
-        Manifest manifest;
-        string markerHash;
-        using (var source = Assembly.GetExecutingAssembly().GetManifestResourceStream(Marker))
-        using (var hash = new SHA256CryptoServiceProvider())
+        var assembly = Assembly.GetExecutingAssembly();
+        string bundled = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion;
+        bool failed = false;
+        while (true)
         {
-            markerHash = Digest(hash, source);
-            source.Position = 0;
-            var settings = new DataContractJsonSerializerSettings { UseSimpleDictionaryFormat = true };
-            manifest = (Manifest)new DataContractJsonSerializer(typeof(Manifest), settings).ReadObject(source);
+            bool updated = false;
+            FileStream lease;
+            string target = null;
+            Report(splash, "Checking installed versions\u2026");
+            using (AcquireLock(root))
+            {
+                if (!bundledOnly && !failed)
+                {
+                    try { target = PrepareUpdate(root, bundled, splash); }
+                    catch (Exception) { failed = true; }
+                }
+                updated = target != null;
+                if (!updated)
+                    using (var payload = assembly.GetManifestResourceStream("payload.zip"))
+                        target = Prepare(root, payload, bundled, splash);
+                string marker = Path.Combine(target, Marker);
+                try { File.SetLastWriteTimeUtc(marker, DateTime.UtcNow); }
+                catch (IOException) { /* Another copy is already using this build. */ }
+                lease = File.OpenRead(marker);
+            }
+            Report(splash, "Opening " + App + "\u2026");
+            var start = new ProcessStartInfo {
+                FileName = Path.Combine(target, Exe),
+                Arguments = String.Join(" ", args.Select(Quote)),
+                WorkingDirectory = Environment.CurrentDirectory,
+                UseShellExecute = false
+            };
+            start.EnvironmentVariables["RPR_LAUNCHER_VERSION"] = splash == null ? "" : bundled;
+            start.EnvironmentVariables["RPR_UPDATE_FAILED"] = failed ? "1" : "0";
+            using (lease)
+            {
+                Process child;
+                try { child = Process.Start(start); }
+                catch (System.ComponentModel.Win32Exception)
+                {
+                    if (!updated) throw;
+                    failed = true;
+                    continue;
+                }
+                using (child)
+                {
+                    // Qt loads after the Python bootloader. Wait for a visible,
+                    // unowned window, not just process creation or input-idle.
+                    if (splash != null)
+                    {
+                        while (!child.WaitForExit(60))
+                        {
+                            child.Refresh();
+                            if (child.MainWindowHandle == IntPtr.Zero) continue;
+                            splash.Ready = true;
+                            break;
+                        }
+                    }
+                    child.WaitForExit();
+                    if (updated && splash != null && !splash.Ready && child.ExitCode != 0)
+                    {
+                        failed = true;
+                        continue;
+                    }
+                    return child.ExitCode;
+                }
+            }
         }
-        if (manifest.Schema != 1 || !manifest.Files.ContainsKey(Exe))
-            throw new InvalidDataException("Unsupported runtime manifest.");
-        string target = Path.Combine(root, manifest.Version + "-" + markerHash.Substring(0, 16));
-        FileStream lease;
-        using (AcquireLock(root))
+    }
+
+    static int Interactive(string[] args, bool bundledOnly)
+    {
+        using (var splash = new Splash())
+        using (var timer = new System.Windows.Forms.Timer { Interval = 40 })
         {
-            if (!Verified(target, manifest, markerHash))
-                Extract(target, manifest, markerHash, unattended);
-            string marker = Path.Combine(target, Marker);
-            try { File.SetLastWriteTimeUtc(marker, DateTime.UtcNow); }
-            catch (IOException) { /* Another copy is already using this build. */ }
-            lease = File.OpenRead(marker);
-        }
-        using (lease)
-        using (var child = Process.Start(new ProcessStartInfo {
-            FileName = Path.Combine(target, Exe),
-            Arguments = String.Join(" ", args.Select(Quote)),
-            WorkingDirectory = Environment.CurrentDirectory,
-            UseShellExecute = false
-        }))
-        {
-            child.WaitForExit();
-            return child.ExitCode;
+            splash.Show();
+            splash.Refresh();
+            var task = Task.Run(() => Run(args, bundledOnly, splash));
+            timer.Tick += delegate {
+                if (splash.Ready || task.IsCompleted) splash.Close();
+                else splash.Tick();
+            };
+            timer.Start();
+            Application.Run(splash);
+            timer.Stop();
+            return task.GetAwaiter().GetResult();
         }
     }
 
@@ -241,7 +394,17 @@ internal static class Launcher
     public static int Main(string[] args)
     {
         bool unattended = args.Any(a => a == "--version" || a == "--self-test" || a.StartsWith("--self-test="));
-        try { return Run(args, unattended); }
+        try
+        {
+            bool bundledOnly = args.Contains("--bundled");
+            args = args.Where(a => a != "--bundled").ToArray();
+            if (unattended) return Run(args, bundledOnly, null);
+            Application.EnableVisualStyles();
+            int result = Interactive(args, bundledOnly);
+            while (result == Restart)
+                result = Interactive(new string[0], false);
+            return result;
+        }
         catch (Exception error)
         {
             if (unattended)

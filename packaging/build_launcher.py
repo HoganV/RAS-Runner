@@ -14,6 +14,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 EXE = "RasParallelRunner.exe"
+# Existing launchers depend on the asset name and manifest; see docs/launcher-compatibility.md.
+UPDATE = "RasParallelRunner-update-win-x64.zip"
 
 
 def build_launcher(bundle: Path, output: Path, version: str) -> None:
@@ -26,7 +28,9 @@ def build_launcher(bundle: Path, output: Path, version: str) -> None:
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         staging = Path(work)
         hashes = {}
-        with zipfile.ZipFile(staging / "payload.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+        # Publish exactly the archive embedded in the launcher. Both launch paths
+        # use the same manifest, cache identity, extraction and repair code.
+        with zipfile.ZipFile(staging / UPDATE, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in sorted(bundle.rglob("*")):
                 if path.is_file():
                     name = path.relative_to(bundle).as_posix()
@@ -34,10 +38,8 @@ def build_launcher(bundle: Path, output: Path, version: str) -> None:
                         hashes[name] = hashlib.file_digest(blob, "sha256").hexdigest()
                     archive.write(path, name)
 
-        # Fingerprint the contents, not ZIP timestamps. The same manifest is the
-        # on-disk completion marker and the inventory used for careful cleanup.
-        manifest = {"schema": 1, "version": version, "files": hashes}
-        (staging / "ready.json").write_bytes(json.dumps(manifest, sort_keys=True).encode())
+            manifest = {"schema": 1, "version": version, "files": hashes}
+            archive.writestr("ready.json", json.dumps(manifest, sort_keys=True).encode())
         (staging / "Version.cs").write_text(
             f"""using System.Reflection;
 [assembly: AssemblyTitle("RAS Parallel Runner")]
@@ -59,11 +61,11 @@ def build_launcher(bundle: Path, output: Path, version: str) -> None:
                 "/reference:System.IO.Compression.dll",
                 "/reference:System.IO.Compression.FileSystem.dll",
                 "/reference:System.Runtime.Serialization.dll",
+                "/reference:System.Security.dll",
                 "/reference:System.Drawing.dll",
                 "/reference:System.Windows.Forms.dll",
                 f"/win32icon:{HERE / 'assets' / 'ras_parallel_runner.ico'}",
-                "/resource:payload.zip,payload.zip",
-                "/resource:ready.json,ready.json",
+                f"/resource:{UPDATE},payload.zip",
                 f"/out:{EXE}",
                 "Version.cs",
                 HERE / "Launcher.cs",
@@ -72,6 +74,7 @@ def build_launcher(bundle: Path, output: Path, version: str) -> None:
             check=True,
         )
         (staging / EXE).replace(output)
+        (staging / UPDATE).replace(output.parent / UPDATE)
 
 
 if __name__ == "__main__":

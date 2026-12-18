@@ -129,18 +129,26 @@ For opt-in local tests against a real HEC-RAS installation (`tests/integration/t
 
 ## Packaging (Windows EXE)
 
+**Compatibility requirement:** The original v0.1.5 EXE must continue to open
+later stable releases, including after skipped versions and repeated updates.
+Read the [RPR1 launcher contract](docs/launcher-compatibility.md) before editing
+the launcher, updater, runtime cache, packaging or release workflow.
+
 Pushes to numeric version branches and `release/**` produce a candidate build. For other
 branches, choose **Actions → CI → Run workflow** on GitHub and select the candidate branch.
-After all three Windows jobs pass, get `RasParallelRunner.exe` from the run's **Artifacts** section.
-The frozen Windows job runs the packaged self-test through the launcher itself and prints the
-EXE's SHA-256. Candidate builds retain the artifact for 30 days without publishing a release.
+After all three Windows jobs pass, get `RasParallelRunner.exe` and the corresponding
+`RasParallelRunner-update-win-x64.zip` from the run's **Artifacts** section. The frozen Windows
+job exercises both and prints their SHA-256 hashes. Candidate builds retain the artifacts for
+30 days without publishing a release.
 
 `packaging/build_windows.ps1` resolves `uv` via `$env:UV_EXE`, `PATH`, or standard user
 install locations, then runs lint, unit tests and the source `--self-test`. It builds
 an internal PyInstaller one-folder bundle with licenses, notices and offline guides,
 and uses the built-in Windows .NET Framework C# compiler
 (`%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`) to wrap it in
-`dist\RasParallelRunner.exe`. The script verifies `--self-test` through that EXE:
+`dist\RasParallelRunner.exe`. The update ZIP is the identical embedded payload. The script
+verifies `--self-test` through the EXE, then simulates a newer build, offline repair,
+`--bundled` rollback and fallback from a damaged package in isolated Local AppData:
 
 ```powershell
 # Clean build and validation
@@ -177,7 +185,11 @@ git tag -a $tag -m "Release $tag"
 git push origin $tag
 ```
 
-Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml`, which verifies the tag format, `__version__`, package metadata, and `origin/main` ancestry. It builds and checks `RasParallelRunner.exe`, publishes it as the sole release asset, and includes its SHA-256 in the release notes. Pre-release tags (`aN`, `bN`, `rcN`) publish with `--prerelease --latest=false` without replacing the latest stable release.
+Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml`, which verifies the tag format, `__version__`, package metadata, and `origin/main` ancestry. It publishes the verified launcher and update ZIP with both SHA-256 hashes in the notes. Pre-release tags (`aN`, `bN`, `rcN`) publish with `--prerelease --latest=false` without replacing the latest stable release.
 
-- **User rollback:** Close the app and run an older `RasParallelRunner.exe` downloaded from [GitHub Releases](https://github.com/HoganV/RAS-Runner/releases). Releases before 0.1.3 use their original ZIP packaging.
+**Before release:** Follow the [launcher compatibility checklist](docs/launcher-compatibility.md#before-releasing).
+The frozen check must pass with the original v0.1.5 launcher. An incompatible
+package must never be published under the existing update ZIP name.
+
+- **User rollback:** Close the app and run an older `RasParallelRunner.exe` from [GitHub Releases](https://github.com/HoganV/RAS-Runner/releases) with `--bundled` (v0.1.5+). Earlier launchers already use their embedded version. Releases before 0.1.3 use their original ZIP packaging.
 - **Maintainer rollback:** Merge a revert PR into `main`, bump the patch version, and push a new annotated tag. Do not force-push `main` or overwrite published release assets.

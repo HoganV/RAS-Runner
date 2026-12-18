@@ -319,6 +319,21 @@ a.binaries = [
     for entry in a.binaries
     if not Path(entry[0]).name.lower().startswith(_BLOCKED_QT_DLL_PREFIXES)
 ]
+
+# PyInstaller can resolve OpenSSL from another application on the build PC's
+# PATH. Same-named DLLs can lack symbols required by this Python's _ssl.pyd.
+if sys.platform == "win32":
+    import _ssl
+
+    python_dirs = (Path(_ssl.__file__).resolve().parent, Path(sys.base_prefix))
+    for i, (dest, source, kind) in enumerate(a.binaries):
+        if not dest.lower().startswith(("libssl-", "libcrypto-")):
+            continue
+        library = next((folder / dest for folder in python_dirs if (folder / dest).is_file()), None)
+        if library is None:
+            raise RuntimeError(f"Cannot find Python's own {dest} for {_ssl.__file__}")
+        a.binaries[i] = (dest, str(library), kind)
+
 a.datas = [
     entry for entry in a.datas if not _is_blocked_project_dist_info_data(entry)
 ]

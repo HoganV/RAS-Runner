@@ -4,6 +4,11 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+### Added
+
+- The Windows app checks for stable releases in the background and shows **Update available** beside the HEC-RAS selector. Download a verified update, then restart now or later using the same EXE and shortcuts. **⋯ → Application** includes a manual check and an option to disable startup checks.
+- The launcher shows progress from startup through unpacking, verification and opening the main window. It can repair updates offline and fall back to its bundled version.
+
 ## [0.1.4] - 2026-12-18
 
 ### Fixed

@@ -225,6 +225,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     app = create_application([sys.argv[0], *qt_args])
     window = MainWindow()
     window.show()
+    if getattr(sys, "frozen", False):
+        QTimer.singleShot(0, window.updates.startup)
     if initial_project is not None:
         logger.info("Scheduling initial project load: %s", initial_project)
         QTimer.singleShot(

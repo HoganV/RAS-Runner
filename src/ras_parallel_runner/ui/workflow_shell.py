@@ -490,6 +490,14 @@ class WorkflowShell(QWidget):
 
         masthead_layout.addStretch(1)
 
+        self.update_btn = QPushButton("Update available", self._masthead)
+        self.update_btn.setObjectName("updateAvailable")
+        self.update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_btn.setIconSize(QSize(16, 16))
+        self.update_btn.hide()
+        masthead_layout.addWidget(self.update_btn)
+        masthead_layout.addSpacing(10)
+
         self.engine_btn = _PickerButton(
             self._masthead,
             accessible_name="HEC-RAS installation settings",
@@ -588,6 +596,7 @@ class WorkflowShell(QWidget):
             f"QFrame#footerDivider {{ background-color: {t.border}; border: none; }}"
         )
         self.project_btn.refresh_theme()
+        self.update_btn.setIcon(icon("download", color=t.accent_ink, size=16))
         self.engine_btn.refresh_theme()
         self._refresh_engine_icon()
         self.theme_btn.setIcon(icon("sun" if t.dark else "moon", color=t.ink_secondary))

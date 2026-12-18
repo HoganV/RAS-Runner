@@ -36,18 +36,49 @@ if ($result.status -ne 'passed' -or $result.environment.frozen -ne $true) {
 Remove-Item Env:QT_QPA_PLATFORM
 ```
 
+### Launcher compatibility
+
+The [v0.1.5 compatibility contract](launcher-compatibility.md) applies even
+when a PR changes the launcher and updater together. Both Windows frozen CI
+and the release workflow run `packaging/verify_launcher.py` before publishing
+artifacts. To repeat it offline against an existing build in `dist`:
+
+```powershell
+.\packaging\build_windows.ps1 -SkipSync -SkipTests -SkipBuild
+```
+
+For versions newer than v0.1.5 the check requires the local **v0.1.5 Git tag**
+(use a checkout with tags). It compiles that tag's `packaging/Launcher.cs`
+without an embedded fallback, stages the candidate through the current receipt
+writer in isolated Local AppData and checks the actual child EXE, runtime path
+and self-test report. A missing tag fails the check. The v0.1.5 build
+uses its own source so it can be tested before tagging. It and prereleases use a simulated
+newer stable package; subsequent stable builds must pass with their exact ZIP.
+
 ### Manual launcher checks
 
 Use a disposable Windows account or VM for cache repair and concurrency checks.
+For a first-launch check without a GitHub request, set
+`$env:RPR_DISABLE_UPDATE_CHECK = '1'` in the launching PowerShell session.
+`--version` and `--self-test` always skip both the splash and the network check.
+
+To exercise the update dialog and transfer failures without a live release, run
+`uv run --no-sync pytest tests/unit/test_updates.py tests/unit/test_update_ui.py`.
+These tests use local fixtures, including a simulated Windows networking client.
+The Windows client uses WinHTTP first for both the release check and the ZIP,
+with Python HTTPS as a fallback for an interrupted connection. An HTTP denial,
+invalid certificate or checksum mismatch stops the transfer. A ZIP selected
+manually must match the same release metadata.
 
 | Scenario | What to verify |
 | --- | --- |
-| First launch | A preparing splash appears and the GUI opens without elevation. A complete cache appears at `%LOCALAPPDATA%\RasParallelRunner\runtime\<version>-<hash>` and contains licenses, notices and offline guides. The project picker and settings dialogs work, and the app closes cleanly. |
+| First launch | A startup window appears immediately, stays responsive through unpacking and verification, then disappears when the main window opens without elevation. A complete cache appears at `%LOCALAPPDATA%\RasParallelRunner\runtime\<version>-<hash>` and contains licenses, notices and offline guides. The project picker and settings dialogs work, and the app closes cleanly. |
 | Warm launch, move and rename | Close, move the EXE to another local folder, and rename it. Relaunch and confirm it reuses the same cache without extracting again. |
 | Concurrent launch | With no cache for the build, start two copies together. Confirm extraction completes without conflicts and any app windows use the same complete cache. |
 | Cache repair | With all app instances closed in the test account, remove a bundled file from that build's cache to simulate an incomplete extraction. Relaunch and confirm the file is restored and the app opens. |
 | Shortcut and project argument | Point a Windows shortcut at the downloaded EXE in a path with spaces, set **Start in** to a different folder, and pass `--project "C:\path with spaces\sample.prj"`. Confirm the requested project opens without starting a run. |
-| Update, rollback and cleanup | Close the app, replace the EXE with a different build, and launch it. Confirm the current and previous caches remain, and the older EXE still runs for rollback. In **⋯ → Application → Manage cached versions…**, verify unused caches can be cleared and a runtime in use is protected. Check **About RAS Parallel Runner** and the app data, logs and offline guides shortcuts. |
+| Update across releases | Start with the original v0.1.5 EXE. Confirm **Update available** appears beside the engine picker. Test **Later**, cancellation, download and restart. Check the new app version in **About**. Repeat for a second stable release using the same shortcut. Relaunch offline and confirm the newest installed app opens. |
+| Rollback and cleanup | Run with `--bundled` to open the EXE's original version. In **⋯ → Application → Manage cached versions…**, verify unused caches can be cleared and a runtime in use is protected. Check **About RAS Parallel Runner** and the app data, logs and offline guides shortcuts. |
 | Existing user data | In an account with pre-0.1.3 data, verify that opening the new EXE preserves run preferences, theme, recent projects, scratch and recovery files. Confirm an old unversioned preferences file is upgraded on the next normal save. |
 
 `--self-test` does not run HEC-RAS. To verify packaged computation, run the downloaded

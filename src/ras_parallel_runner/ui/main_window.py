@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import (
+    QCoreApplication,
     QEvent,
     QMimeData,
     QModelIndex,
@@ -97,6 +98,7 @@ from ras_parallel_runner.ui.plan_view import configure_plan_table, refresh_plan_
 from ras_parallel_runner.ui.qa_dialog import PlanQaDialog, _resolve_hdf_display
 from ras_parallel_runner.ui.resource_panel import ResourcePanel
 from ras_parallel_runner.ui.tcu_dialog import TcuStatusDialog
+from ras_parallel_runner.ui.updates import RESTART_EXIT_CODE, UpdateDialog
 from ras_parallel_runner.ui.welcome import WelcomePage
 from ras_parallel_runner.ui.worker_strip import WorkerStrip
 from ras_parallel_runner.ui.workflow_layout import (
@@ -794,7 +796,9 @@ class MainWindow(QMainWindow):
 
         menu.addSeparator()
 
-        add_application_menu(menu, self)
+        self.updates = UpdateDialog(self, self.shell.update_btn)
+        self.updates.restart_requested.connect(self._restart_for_update)
+        add_application_menu(menu, self, self.updates)
 
         self.act_exit = QAction("Exit", self)
         self.act_exit.setShortcut(QKeySequence("Ctrl+Q"))
@@ -2873,6 +2877,8 @@ class MainWindow(QMainWindow):
         # Shell masthead switcher controls lock during execution/loading and unlock on Results.
         self.shell.project_btn.setEnabled(idle)
         self.shell.engine_btn.setEnabled(idle)
+        self.shell.update_btn.setEnabled(idle)
+        self.updates.check_action.setEnabled(idle)
 
         # Dialog & menu controls
         self.project_edit.setEnabled(idle)
@@ -2981,7 +2987,15 @@ class MainWindow(QMainWindow):
         self.act_export_md.setEnabled(can_export)
         self.act_export_json.setEnabled(can_export)
 
+    def _restart_for_update(self) -> None:
+        if not self._is_running and not self._is_loading and self.close():
+            # The waiting launcher starts the new runtime with a fresh environment.
+            QCoreApplication.exit(RESTART_EXIT_CODE)
+
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self.updates.installing:
+            event.ignore()
+            return
         if self._is_running:
             if self._pending_close:
                 event.ignore()

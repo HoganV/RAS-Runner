@@ -14,9 +14,10 @@ runner checks TCU status but cannot accept it on your behalf.
 
 ### Runtime cache and application menu
 
-On the first launch of each build, a preparing splash appears while the launcher
-verifies and extracts its embedded PyInstaller one-folder runtime, including
-licenses, notices and offline guides. Each cached build uses about 200 MiB
+The startup window shows progress while the launcher checks the cache, unpacks
+new files, verifies them and opens the app. It stays visible until the main
+window appears. Each cached build includes licenses, notices and offline guides
+and uses about 200 MiB
 under `%LOCALAPPDATA%\RasParallelRunner\runtime\<version>-<hash>`. Allow extra
 space for temporary extraction and for your separate HEC-RAS scratch and outputs.
 Later launches reuse the cache even if you move or rename the downloaded EXE.
@@ -33,9 +34,37 @@ Open **⋯ → Application** for:
 
 ### Updates and rollback
 
-Close the app before replacing the downloaded EXE with a newer one. To roll
-back, close the app and run an older release EXE; it can recreate its runtime
-if that cache is gone. Point shortcuts at the downloaded EXE, never at the cache.
+**Coming from a version before 0.1.5?** Download and run `RasParallelRunner.exe`
+once. Point your shortcuts at that file, never at the runtime cache.
+
+1. At launch, Runner quietly checks GitHub for a newer stable release. You can
+   start working immediately. When a release is available, **Update available**
+   appears just left of the HEC-RAS selector. Finish any active batch first.
+2. Click the button to see the version, download size and **Release notes**.
+   Choose **Download update** or **Later**. Only the release check is automatic.
+3. Runner verifies the update ZIP against GitHub's SHA-256 and checks its files
+   before saving it in Local AppData. Select **Restart now** to close the project
+   and open the new version, or **Later** to finish your work. Your usual EXE
+   and shortcuts open the new version on the next launch, even offline.
+
+**Managed PCs and offline use.** Under **⋯ → Application**, use **Check for
+updates…** to check manually or turn off **Check for updates on startup**.
+Setting the environment variable `RPR_DISABLE_UPDATE_CHECK=1` disables startup
+checks before the first launch. The check requests public release information
+from `api.github.com`; it sends no project data. Both checks and downloads use
+Windows' certificate and proxy settings first. An interrupted connection can
+retry once using Python HTTPS. To skip the in-app download, **Choose ZIP…** lets you select a copy
+of `RasParallelRunner-update-win-x64.zip` for the indicated version supplied by
+IT or obtained from the release page. Keep it zipped. Runner needs the release
+metadata to verify this copy too. If GitHub is unavailable altogether, use the
+standalone EXE supplied by IT.
+
+**Recovery.** Runner keeps one verified update ZIP for offline repair. If the
+update cannot be prepared, the launcher falls back to its embedded version.
+To use the embedded version for one launch, run `.\RasParallelRunner.exe --bundled`
+in PowerShell, or add `--bundled` to a shortcut's Target after the quoted EXE path.
+For a different version, use that release's EXE with the same option. Launchers
+before v0.1.5 always use their own version.
 
 If upgrading from before 0.1.3, just run the new download and replace shortcuts
 that point to the old extracted bundle. You can remove the old ZIP's extracted

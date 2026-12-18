@@ -858,8 +858,10 @@ name = "ras-parallel-runner"
 source = { editable = "." }
 dependencies = [
     { name = "h5py" },
+    { name = "packaging" },
     { name = "psutil" },
     { name = "pyside6" },
+    { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "ras-commander", extra = ["compute"] },
 ]
 
@@ -876,11 +878,13 @@ dev = [
 requires-dist = [
     { name = "h5py", specifier = ">=3.10" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.100" },
+    { name = "packaging", specifier = ">=24" },
     { name = "psutil", specifier = ">=5.9" },
     { name = "pyinstaller", marker = "extra == 'dev'", specifier = ">=6.10" },
     { name = "pyside6", specifier = ">=6.7" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=7.0" },
+    { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=306" },
     { name = "ras-commander", extras = ["compute"], specifier = ">=0.127.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
 ]

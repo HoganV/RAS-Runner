@@ -105,6 +105,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          # Later builds compile the original launcher from the v0.1.5 tag.
+          fetch-depth: 0
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -123,6 +126,15 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           path: dist/RasParallelRunner.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload verified update package
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_name != 'main')
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/RasParallelRunner-update-win-x64.zip
           archive: false
           if-no-files-found: error
           retention-days: 30
