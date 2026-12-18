@@ -11,8 +11,8 @@ body:
     id: runner
     attributes:
       label: Runner version or commit
-      description: Find the version under ⋯ → Application → About RAS Parallel Runner. For startup failures, give the release or CI run you downloaded from.
-      placeholder: "0.1.3"
+      description: Use ⋯ → Application → About RAS Parallel Runner for the running version. For startup or update issues, also include the original EXE's release tag or CI run if known.
+      placeholder: "0.1.5"
     validations:
       required: true
   - type: input

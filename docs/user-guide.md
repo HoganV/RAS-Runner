@@ -2,9 +2,10 @@
 
 ## Install and HEC-RAS setup
 
-Download `RasParallelRunner.exe` from a [Windows x64 release](https://github.com/HoganV/RAS-Runner/releases)
-and run it from any local folder. The app works offline and needs no installer
-or administrator rights. To verify the download, run
+For a first installation, download **`RasParallelRunner.exe`** from the
+[latest Windows x64 release](https://github.com/HoganV/RAS-Runner/releases/latest).
+Run it from any local folder. You only need the EXE. The app works offline
+and needs no installer or administrator rights. To verify the download, run
 `Get-FileHash .\RasParallelRunner.exe -Algorithm SHA256` in PowerShell from the
 download folder and compare the `Hash` to the SHA-256 in that release's notes.
 
@@ -17,8 +18,8 @@ runner checks TCU status but cannot accept it on your behalf.
 The startup window shows progress while the launcher checks the cache, unpacks
 new files, verifies them and opens the app. It stays visible until the main
 window appears. Each cached build includes licenses, notices and offline guides
-and uses about 200 MiB
-under `%LOCALAPPDATA%\RasParallelRunner\runtime\<version>-<hash>`. Allow extra
+and uses about 200 MiB under
+`%LOCALAPPDATA%\RasParallelRunner\runtime\<version>-<hash>`. Allow extra
 space for temporary extraction and for your separate HEC-RAS scratch and outputs.
 Later launches reuse the cache even if you move or rename the downloaded EXE.
 Launching again repairs an incomplete cache. Keep projects, outputs and any
@@ -34,8 +35,12 @@ Open **⋯ → Application** for:
 
 ### Updates and rollback
 
-**Coming from a version before 0.1.5?** Download and run `RasParallelRunner.exe`
-once. Point your shortcuts at that file, never at the runtime cache.
+**Upgrading from v0.1.4 or earlier?** Download and run `RasParallelRunner.exe`
+from v0.1.5 or later once. Point your shortcuts at that file, never at the
+runtime cache. Earlier EXEs always start their own version.
+
+**Already using v0.1.5 or later?** The EXE is your launcher. You can skip
+releases and keep using that file for future stable updates on this PC.
 
 1. At launch, Runner quietly checks GitHub for a newer stable release. You can
    start working immediately. When a release is available, **Update available**
@@ -46,6 +51,11 @@ once. Point your shortcuts at that file, never at the runtime cache.
    before saving it in Local AppData. Select **Restart now** to close the project
    and open the new version, or **Later** to finish your work. Your usual EXE
    and shortcuts open the new version on the next launch, even offline.
+   If you chose **Later**, click **Restart to update** when you're ready.
+
+The update applies to your Windows account on this PC. The version in the
+EXE's Windows file properties stays the same. To confirm the update, check
+**⋯ → Application → About RAS Parallel Runner** in the running app.
 
 **Managed PCs and offline use.** Under **⋯ → Application**, use **Check for
 updates…** to check manually or turn off **Check for updates on startup**.
@@ -53,18 +63,19 @@ Setting the environment variable `RPR_DISABLE_UPDATE_CHECK=1` disables startup
 checks before the first launch. The check requests public release information
 from `api.github.com`; it sends no project data. Both checks and downloads use
 Windows' certificate and proxy settings first. An interrupted connection can
-retry once using Python HTTPS. To skip the in-app download, **Choose ZIP…** lets you select a copy
-of `RasParallelRunner-update-win-x64.zip` for the indicated version supplied by
-IT or obtained from the release page. Keep it zipped. Runner needs the release
-metadata to verify this copy too. If GitHub is unavailable altogether, use the
-standalone EXE supplied by IT.
+retry once using Python HTTPS.
+
+If IT provides `RasParallelRunner-update-win-x64.zip` for the offered version,
+click **Update available → Choose ZIP…** and select the file without extracting
+it. Runner still needs GitHub's release metadata to verify the ZIP. If GitHub
+is unavailable altogether, use the standalone EXE supplied by IT.
 
 **Recovery.** Runner keeps one verified update ZIP for offline repair. If the
 update cannot be prepared, the launcher falls back to its embedded version.
 To use the embedded version for one launch, run `.\RasParallelRunner.exe --bundled`
 in PowerShell, or add `--bundled` to a shortcut's Target after the quoted EXE path.
-For a different version, use that release's EXE with the same option. Launchers
-before v0.1.5 always use their own version.
+For a different version, use that release's EXE (`--bundled` for v0.1.5 or
+later). Your regular shortcut still opens the installed update.
 
 If upgrading from before 0.1.3, just run the new download and replace shortcuts
 that point to the old extracted bundle. You can remove the old ZIP's extracted

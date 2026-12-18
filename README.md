@@ -43,7 +43,12 @@ Requires Windows 10 or 11 (64-bit) and HEC-RAS installed separately.
 3. Open, drop, or pick a recent `.prj` file, check the selected HEC-RAS version, pick independent plans, and set workers, cores per plan, and a fresh output folder.
 4. Run the batch, follow live progress, inspect QA results, and choose **Open in HEC-RAS** on **Results** to review the local project.
 
-**Updates:** Starting with v0.1.5, keep the same EXE and shortcuts. Click **Update available** next to the HEC-RAS selector, download the update, then restart now or later. If you use an older release, download the new EXE once. See [updates and rollback](docs/user-guide.md#updates-and-rollback) for offline use, managed PCs and automatic check settings.
+### Updating Runner
+
+- **v0.1.4 or earlier:** Download `RasParallelRunner.exe` from a v0.1.5 or later release once. Point your shortcuts at that EXE. The update ZIP is for Runner, not a standalone installation.
+- **v0.1.5 or later:** Keep your EXE and shortcuts. When **Update available** appears next to the HEC-RAS selector, choose **Download update**, then **Restart now** or **Later**.
+
+Use **⋯ → Application → About RAS Parallel Runner** to check the version actually running. See [updates and rollback](docs/user-guide.md#updates-and-rollback) for offline use, managed PCs and automatic check settings.
 
 ## Storage & Outputs
 

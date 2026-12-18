@@ -136,6 +136,8 @@ jobs:
           $notesTemplate = @'
           Standalone Windows x64 desktop GUI for running multiple independent HEC-RAS plans concurrently in isolated worker workspaces (working-copy output by default, with optional confirmed in-place copy-back), with shared geometry preprocessing, live progress monitoring, post-run HDF QA verification, batch tools, and optional remote execution profiles.
 
+          [What's new in __TAG__](https://github.com/HoganV/RAS-Runner/blob/__TAG__/CHANGELOG.md) · [User guide](https://github.com/HoganV/RAS-Runner/blob/__TAG__/docs/user-guide.md) · [Updates and rollback](https://github.com/HoganV/RAS-Runner/blob/__TAG__/docs/user-guide.md#updates-and-rollback)
+
           ### Requirements
 
           - **Windows 10 or Windows 11 (x64)**
@@ -144,10 +146,11 @@ jobs:
 
           ### Windows x64 download
 
-          1. Download and run **`RasParallelRunner.exe`**. No installation, administrator rights or companion folder required.
-          2. First launch prepares a verified runtime in `%LOCALAPPDATA%\RasParallelRunner\runtime`. Later launches reuse it, even if you move the EXE.
-          3. **Already using v0.1.5 or later?** For stable releases, click **Update available** in the header. Keep your EXE and shortcuts. Older versions need the new EXE once.
-          4. The **update ZIP** is for the app or an IT-assisted transfer. Select it in Runner with **Choose ZIP…** if you already have an approved copy. Leave it zipped.
+          - **New users and anyone on v0.1.4 or earlier:** Download and run **`RasParallelRunner.exe`**. No installer, administrator rights or companion folder required. Keep this EXE for future updates.
+          - **Already using v0.1.5 or later?** When Runner offers a newer stable release, click **Update available** beside the HEC-RAS selector. Restart now or later using the same EXE and shortcuts.
+          - **Managed PCs:** The update ZIP is for Runner. If IT provides a copy of the offered update, select it with **Choose ZIP…**. Leave it zipped. Runner needs GitHub release metadata to verify it.
+
+          The startup window shows progress while Runner prepares a verified runtime in `%LOCALAPPDATA%\RasParallelRunner\runtime`. Check the running version under **⋯ → Application → About RAS Parallel Runner**.
 
           Verify the download with `Get-FileHash .\RasParallelRunner.exe -Algorithm SHA256`:
 
@@ -158,7 +161,7 @@ jobs:
 
           This build was verified in CI with solver-free offscreen unit tests and the packaged `--self-test` smoke suite (including frozen `multiprocessing` spawn worker verification). Real HEC-RAS solver validation is performed separately on Windows.
           '@
-          $notes = $notesTemplate.Replace("__SHA256__", $env:EXE_SHA256).Replace("__UPDATE_SHA256__", $env:UPDATE_SHA256)
+          $notes = $notesTemplate.Replace("__TAG__", $tag).Replace("__SHA256__", $env:EXE_SHA256).Replace("__UPDATE_SHA256__", $env:UPDATE_SHA256)
           if ($isPrerelease) {
             $prereleaseNotice = '> **Pre-release (`__TAG__`):** This build is published as a GitHub pre-release and does not replace the latest stable release. Validate on disposable model copies before production use.'
             $notes = $prereleaseNotice.Replace("__TAG__", $tag) + "`n`n" + $notes

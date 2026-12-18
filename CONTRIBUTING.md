@@ -103,7 +103,7 @@ run only in tests and add no hashing overhead to normal simulations.
 ### Continuous integration and solver validation
 
 **CI runs without a HEC-RAS installation.** Every PR, manual dispatch and push to
-`main`, a numeric version branch (e.g. `0.1.3`) or `release/**` gets all three
+`main`, a numeric version branch (e.g. `0.1.5`) or `release/**` gets all three
 Windows checks. Pushes to `feature/**`, `fix/**` and `bugfix/**` run the two
 Python jobs. Both run lint, offscreen `pytest -m "not integration"` and the source
 `--self-test`. CI fails if no simulator cases run or any of them skip.
@@ -170,26 +170,45 @@ verifies `--self-test` through the EXE, then simulates a newer build, offline re
 
 `src/ras_parallel_runner/__init__.py` is the single source of truth for `__version__` (`pyproject.toml` reads it dynamically via Hatch).
 
-Before tagging, merge the version bump (`src/ras_parallel_runner/__init__.py` and `CHANGELOG.md`) to `main` and verify `uv lock --check` passes. Push an annotated tag on `main` matching `__version__` using canonical PEP 440 format:
+**Version branches and release tags are different.** For example, `0.1.5`
+is the branch for testing candidate builds. The annotated tag `v0.1.5` on
+the merged commit triggers publication and permanently identifies the first
+in-app update launcher.
 
-- Stable release: `vMAJOR.MINOR.PATCH` (e.g., `v1.0.0`)
-- Pre-release: `vMAJOR.MINOR.PATCH(a|b|rc)N` (e.g., `v1.0.0rc1`)
+1. On the version branch, set `__version__`, match `version` in `CITATION.cff`
+   and move the release notes from **Unreleased** to a dated `CHANGELOG.md`
+   section. Update the user guide and the bug report's version example.
+2. Verify `uv lock --check`, the three Windows checks and the
+   [launcher compatibility checklist](docs/launcher-compatibility.md#before-releasing).
+   Merge the reviewed PR to `main` before tagging.
+3. Tag the verified commit on `main`. Use `vMAJOR.MINOR.PATCH` for a stable
+   release or `vMAJOR.MINOR.PATCH(a|b|rc)N` for a pre-release. Both must
+   match `__version__` exactly after removing the leading `v`.
+
+From a clean `main` checkout after the PR merges:
 
 ```powershell
-git checkout main
+if ((git branch --show-current) -ne "main" -or (git status --porcelain)) {
+    throw "Use a clean main checkout."
+}
 git pull --ff-only origin main
-
+if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne (git rev-parse origin/main)) {
+    throw "Check the release commit against origin/main."
+}
 $ver = (& .\.venv\Scripts\python.exe -c "import ras_parallel_runner as r; print(r.__version__)").Trim()
+if ($LASTEXITCODE -ne 0 -or -not $ver) { throw "Cannot read the Runner version." }
 $tag = "v$ver"
-git tag -a $tag -m "Release $tag"
-git push origin $tag
+git tag -a $tag -m "RAS Parallel Runner $tag"
+if ($LASTEXITCODE -ne 0) { throw "Tag creation failed." }
+git push origin "refs/tags/$tag"
 ```
 
 Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml`, which verifies the tag format, `__version__`, package metadata, and `origin/main` ancestry. It publishes the verified launcher and update ZIP with both SHA-256 hashes in the notes. Pre-release tags (`aN`, `bN`, `rcN`) publish with `--prerelease --latest=false` without replacing the latest stable release.
 
-**Before release:** Follow the [launcher compatibility checklist](docs/launcher-compatibility.md#before-releasing).
-The frozen check must pass with the original v0.1.5 launcher. An incompatible
-package must never be published under the existing update ZIP name.
+**After publication:** Verify the release links to its tagged documentation
+and lists `RasParallelRunner.exe` and `RasParallelRunner-update-win-x64.zip`
+with matching hashes. Keep the annotated `v0.1.5` tag intact: future Windows
+builds use it to compile the original launcher for compatibility checks.
 
 - **User rollback:** Close the app and run an older `RasParallelRunner.exe` from [GitHub Releases](https://github.com/HoganV/RAS-Runner/releases) with `--bundled` (v0.1.5+). Earlier launchers already use their embedded version. Releases before 0.1.3 use their original ZIP packaging.
 - **Maintainer rollback:** Merge a revert PR into `main`, bump the patch version, and push a new annotated tag. Do not force-push `main` or overwrite published release assets.
