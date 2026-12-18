@@ -133,8 +133,10 @@ _GENERIC_INITIAL_STAGES: frozenset[str] = frozenset(
     {"Preparing", "Starting HEC-RAS", "Running HEC-RAS"}
 )
 
-# Native geometry sub-bars can stick at their last value while other work continues.
-_GEOMETRY_PROGRESS_FRESH_SECONDS = 3.0
+# These native bars restart for individual tasks, then stick at their last value.
+_POST_STAGES = frozenset({"Post-Processor", "Floodplain Mapping"})
+_SUBSTEP_STAGES = _POST_STAGES | {"Geometry Preprocessor"}
+_SUBSTEP_PROGRESS_FRESH_SECONDS = 3.0
 
 # Lines containing these markers report hydraulic/system metrics in %, not progress %.
 _NON_PROGRESS_PERCENT_MARKERS = (
@@ -165,7 +167,7 @@ _STAGE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"\b(?:starting\s+|performing\s+)?(?:post[\s-]*processor|post[\s-]*processing"
+            r"\b(?:starting\s+|performing\s+)?(?:post[\s-]*process(?:or|ing)?(?!\s*=)"
             r"|writing\s+(?:results\s+to\s+)?hdf)\b",
             re.IGNORECASE,
         ),
@@ -198,7 +200,7 @@ _STAGE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _COMPLETE_PROCESS_RE = re.compile(r"\bcomplete\s+process\b", re.IGNORECASE)
-_GEOMETRY_DONE_RE = re.compile(r"\b(?:finished|complete|completed|done)\b", re.IGNORECASE)
+_SUBSTEP_DONE_RE = re.compile(r"\b(?:finished|complete|completed|done)\b", re.IGNORECASE)
 
 _ERROR_LINE_RE = re.compile(
     r"(?:\berror\b\s*[:\-]"
@@ -215,8 +217,9 @@ _ERROR_LINE_RE = re.compile(
 
 _NOTABLE_LINE_RE = re.compile(
     r"(?:\bstarting\b|\bfinished\b|\bcomplete\s+process\b|\bwarning\b|\berror\b"
-    r"|\bdivergen(?:ce|t)\b|\bunstable\b|\bfailed\b|\bforrtl\b|\bpost[\s-]*processor\b"
-    r"|\bpreprocessor\b|\bfloodplain\s+mapping\b)",
+    r"|\bdivergen(?:ce|t)\b|\bunstable\b|\bfailed\b|\bforrtl\b"
+    r"|\b(?:post[\s-]*processor|floodplain\s+mapping)\b(?!\s+\d+(?:\.\d+)?%$)"
+    r"|\bpreprocessor\b)",
     re.IGNORECASE,
 )
 
@@ -495,7 +498,7 @@ class ProgressParser:
     Tracks active stage, simulation timestamp, clamped progress (0..99
     during live execution), and EMA-smoothed ETA once progress reaches 5%
     with at least one second of elapsed wall time in the unsteady stage.
-    Geometry reports only fresh sub-step percentages, without a simulation clock or ETA.
+    Geometry and post-processing report only fresh sub-step percentages, without an ETA.
     Steady flow simulation remains indeterminate.
     """
 
@@ -526,9 +529,9 @@ class ProgressParser:
 
         self._stage: str = initial_stage
         self._percent: float | None = (
-            None if is_steady or initial_stage == "Geometry Preprocessor" else 0.0
+            None if is_steady or initial_stage in _SUBSTEP_STAGES else 0.0
         )
-        self._geometry_percent_until = now
+        self._substep_percent_until = now
         self._sim_time: str = ""
         self._sim_datetime: datetime | None = None
         self._sim_time_in_window: bool = False
@@ -566,11 +569,11 @@ class ProgressParser:
     def snapshot(self) -> ProgressSnapshot:
         """Return an immutable snapshot of the current progress state."""
         percent = self._percent
-        if percent is not None and self._stage == "Geometry Preprocessor":
+        if percent is not None and self._stage in _SUBSTEP_STAGES:
             # Keep the underlying sub-step value for change detection, but never
             # publish a value that can round to 100% on the live display.
             percent = (
-                min(99.0, percent) if self._clock() < self._geometry_percent_until else None
+                min(99.0, percent) if self._clock() < self._substep_percent_until else None
             )
         return ProgressSnapshot(
             stage=self._stage,
@@ -598,7 +601,7 @@ class ProgressParser:
 
         # 1. Detect stage transitions (monotonic; never backslide on out-of-order lines).
         stale_stage_line = False
-        geometry_match = None
+        substep_match = None
         if _has_stage_candidate(lower):
             for pattern, stage_name in _STAGE_PATTERNS:
                 if match := pattern.search(stripped):
@@ -608,14 +611,14 @@ class ProgressParser:
                         stale_stage_line = True
                     else:
                         self._transition_stage(stage_name)
-                        if stage_name == "Geometry Preprocessor":
-                            geometry_match = match
+                        if stage_name in _SUBSTEP_STAGES:
+                            substep_match = match
                     break
 
         # 2. Detect completion signal.
         if "complete" in lower and _COMPLETE_PROCESS_RE.search(stripped):
             self._complete_process_seen = True
-            if self._stage == "Geometry Preprocessor":
+            if self._stage in _SUBSTEP_STAGES:
                 self._percent = None
             elif not self.is_steady and self._percent is not None:
                 self._percent = max(self._percent, 99.0)
@@ -627,9 +630,14 @@ class ProgressParser:
             if not self._error_message:
                 self._error_message = stripped
 
-        # 4. Extract geometry sub-step or unsteady simulation progress.
-        if geometry_match is not None and self._stage == "Geometry Preprocessor":
-            self._apply_geometry_progress(stripped, geometry_match)
+        # 4. Never let buffered hydraulic timestamps or metrics repopulate a
+        # post-processing bar. Its percentages refer to a separate task.
+        if substep_match is not None and self._stage in _SUBSTEP_STAGES:
+            self._apply_substep_progress(stripped, substep_match)
+            return
+        if self._stage in _POST_STAGES:
+            if re.fullmatch(r"\d+(?:\.\d+)?%\s+complete", lower):
+                self._set_substep_percent(float(lower.split("%")[0]))
             return
         if not self.is_steady and not stale_stage_line:
             updated_pct: float | None = None
@@ -798,14 +806,13 @@ class ProgressParser:
 
         self._stage = new_stage
 
-        if prev_stage == "Geometry Preprocessor":
+        if prev_stage in _SUBSTEP_STAGES or new_stage in _SUBSTEP_STAGES:
             self._percent = None
+            self._eta_seconds = None
         if new_stage == "Geometry Preprocessor":
-            self._percent = None
             self._sim_time = ""
             self._sim_datetime = None
             self._sim_time_in_window = False
-            self._eta_seconds = None
 
         if new_stage == "Unsteady Flow Simulation" and prev_stage != new_stage:
             self._sim_stage_started_at = self._clock()
@@ -893,10 +900,8 @@ class ProgressParser:
         raw_pct = (elapsed_sim / self.sim_window.total_seconds) * 100.0
         return max(0.0, min(99.0, raw_pct))
 
-    def _apply_geometry_progress(self, line: str, stage_match: re.Match[str]) -> None:
-        """Accept an explicit geometry sub-step percentage or a stage-only sample."""
-        # Require the percentage to describe the geometry step itself, not a
-        # hydraulic metric that happens to be reported on a geometry line.
+    def _apply_substep_progress(self, line: str, stage_match: re.Match[str]) -> None:
+        """Accept only percentages describing the task itself, not hydraulic metrics."""
         suffix = line[stage_match.end() :]
         match = _EXPLICIT_PERCENT_RE.search(suffix)
         if (
@@ -905,15 +910,16 @@ class ProgressParser:
             and not suffix[: match.start()].strip(" \t.:")
             and suffix[match.end() :].strip().lower() in ("", "complete")
         ):
-            value = float(match.group("pct"))
-            if value in (0.0, 100.0):
-                self._percent = None
-            elif 0.0 < value < 100.0 and value != self._percent:
-                # Sub-steps have independent bars. A later one can restart lower.
-                self._percent = value
-                self._geometry_percent_until = self._clock() + _GEOMETRY_PROGRESS_FRESH_SECONDS
-        elif line.lower() == "geometry preprocessor" or _GEOMETRY_DONE_RE.search(line):
+            self._set_substep_percent(float(match.group("pct")))
+        elif line.casefold() == self._stage.casefold() or _SUBSTEP_DONE_RE.search(line):
             self._percent = None
+
+    def _set_substep_percent(self, value: float) -> None:
+        if value in (0.0, 100.0):
+            self._percent = None
+        elif 0.0 < value < 100.0 and value != self._percent:
+            self._percent = value
+            self._substep_percent_until = self._clock() + _SUBSTEP_PROGRESS_FRESH_SECONDS
 
     def _extract_explicit_percent(
         self, line: str, *, lower: str | None = None

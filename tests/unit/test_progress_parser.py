@@ -195,11 +195,45 @@ def test_unsteady_2d_progress_stages_wallclock_guard_and_eta_smoothing() -> None
 
     snap = parser.feed_line("Starting Post Processor")
     assert snap.stage == "Post-Processor"
+    assert snap.percent is None and snap.eta_seconds is None
 
     snap = parser.feed_line("Complete Process")
     assert snap.complete_process_seen is True
-    assert snap.percent == pytest.approx(99.0)
-    assert snap.eta_seconds == pytest.approx(0.0)
+    assert snap.percent is None and snap.eta_seconds is None
+
+
+@pytest.mark.parametrize("steady", [False, True])
+def test_post_processor_reports_only_fresh_task_progress(steady):
+    clock = _FakeClock()
+    parser = ProgressParser(is_steady=steady, clock=clock)
+    assert parser.feed_line("Run PostProcess=-1").stage == "Preparing"
+    parser.feed_line("Unsteady Flow Simulation 99.0%")
+    progress = parser.feed_line("Post-Processor 40.0%")
+    assert progress.stage == "Post-Processor"
+    assert progress.percent == 40.0 and progress.eta_seconds is None
+    # Live 7.0 restarts the bar between tasks.
+    assert parser.feed_line("Post-Processor 7.8%").percent == 7.8
+    for noise in (
+        "Volume accounting error: 0.01%",
+        "Unsteady Flow Simulation 01JAN2024 23:59:00 99.9%",
+        "Geometry Preprocessor 81.0%",
+        "Post-Processor cpu 95%",
+    ):
+        assert parser.feed_line(noise).percent == 7.8
+    clock.advance(180)
+    assert parser.feed_line("Post-Processor 7.8%").percent is None
+    assert parser.feed_line("Post-processing: 56% complete").percent == 56
+    assert parser.feed_line("Post-Processor 100.0%").percent is None
+    assert parser.feed_line("Post-Processor 0.0%").percent is None
+    assert parser.feed_line("Post-Processor 24%").percent == 24
+    assert parser.feed_line("Starting Floodplain Mapping").percent is None
+    assert parser.feed_line("Post-Processor 70%").percent is None
+    mapping = parser.feed_line("Floodplain Mapping 25.0%")
+    assert mapping.percent == 25.0 and mapping.eta_seconds is None
+    assert parser.feed_line("01JAN2024 23:59:00 99.9%").percent == 25.0
+    assert parser.feed_line("Floodplain Mapping 9.0%").percent == 9.0
+    assert parser.feed_line("Complete Process").percent is None
+    assert not is_notable_bco_line("Post-Processor 40.0%")
 
 
 def test_unsteady_bco_burst_does_not_seed_eta(tmp_path: Path) -> None:
@@ -844,7 +878,7 @@ def test_running_hecras_stage_monotonicity_and_no_sim_time_backslide() -> None:
     snap = parser.feed_line("Unsteady Flow Simulation 01JAN2024 18:00:00 75.0%")
     assert snap.stage == "Post-Processor"
     assert snap.sim_time == "01JAN2024 12:00:00"
-    assert snap.percent == pytest.approx(50.0)
+    assert snap.percent is None
 
     snap = parser.set_stage("Verifying")
     assert snap.stage == "Verifying"

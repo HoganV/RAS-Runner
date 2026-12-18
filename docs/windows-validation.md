@@ -108,6 +108,7 @@ Both integration suites are skipped unless explicitly enabled via environment va
 | `RPR_RUN_INTEGRATION=1` | Acceptance | Enables `tests/integration/test_parallel_real_ras.py` |
 | `RPR_TEST_ROOT` | Acceptance | Fresh/empty directory under `_scratch\` |
 | `RPR_REQUIRE_LIVE_PROGRESS=1` | Acceptance (optional) | Requires multiple distinct intermediate `0 < p < 99` progress updates on long unsteady plans |
+| `RPR_REQUIRE_LIVE_PAUSE=1` | Acceptance (optional) | Pause and resume twice on one or two long HEC-RAS 7.0 unsteady plans. Checks solver suspension, CPU time, and renewed simulation progress. |
 | `RPR_RUN_WINDOWS_SCENARIOS=1` | Extended | Enables `tests/integration/test_real_ras_windows_scenarios.py` |
 | `RPR_SCENARIO_ROOT` | Extended | Fresh/empty directory under `_scratch\` |
 | `RPR_RUN_DISJOINT_AFFINITY=1` | Extended (optional) | Enables `test_throughput_benchmark[disjoint]` |
@@ -124,6 +125,8 @@ $env:RPR_MAX_RUNTIME_SECONDS = '600'
 
 # End-to-end acceptance (2 workers × 2 cores).
 # Optional on long unsteady runs: $env:RPR_REQUIRE_LIVE_PROGRESS = '1'
+# To exercise pause, select 7.0 and one or two long unsteady plans (e.g. Muncie 03,04)
+# and set $env:RPR_REQUIRE_LIVE_PAUSE = '1' before the acceptance run.
 $env:RPR_RUN_INTEGRATION = '1'
 $env:RPR_TEST_ROOT = '_scratch\acceptance-01'
 & $py -m pytest -v tests/integration/test_parallel_real_ras.py

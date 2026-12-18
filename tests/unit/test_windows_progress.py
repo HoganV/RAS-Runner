@@ -961,6 +961,23 @@ def test_multi_frame_dialog_advances_to_post_processor_once_earlier_stages_compl
     )
     assert line == "Post-Processor"
 
+    backend.add_child(
+        100,
+        _FakeWindow(
+            hwnd=404,
+            pid=4242,
+            class_name="ThunderRT6TextBox",
+            window_text="txtPostProcProg",
+            parent_hwnd=400,
+            visible=False,
+            wm_gettext="0.078",
+        ),
+    )
+    line = wp._read_solver_progress_impl(
+        4242, 1700000100.0, backend=backend, pid_verifier=lambda _p, _c: True
+    )
+    assert line == "Post-Processor 7.8%"
+
 
 def test_multi_frame_dialog_with_zero_started_evidence_returns_none() -> None:
     backend = _FakeWin32Backend()
@@ -1352,7 +1369,7 @@ def test_emitted_lines_integrate_cleanly_with_progress_parser() -> None:
     assert is_relevant_bco_line(post_line)
     snap_post = parser_with_window.feed_line(post_line)
     assert snap_post.stage == "Post-Processor"
-    assert snap_post.percent == pytest.approx(expected_window_pct, rel=1e-4)
+    assert snap_post.percent is None and snap_post.eta_seconds is None
 
     # 2. Without SimulationWindow: explicit percent from txtUnetProg / snapshot drives progress.
     parser_no_window = ProgressParser(sim_window=None, clock=_FakeClock())

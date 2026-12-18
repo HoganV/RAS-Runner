@@ -180,6 +180,37 @@ def test_independent_geometry_keeps_completion_count_and_real_worker_percent(mon
     assert meta.text() == "1 / 4 done (1 failed)"
 
 
+def test_post_processing_animates_between_readings_and_tracks_mixed_workers(monitor):
+    win, _ = monitor
+    batch = win.batch_progress_bar
+    meta = win.table_page.monitor_progress_meta
+    first, second = win.worker_strip._cards.values()
+
+    def emit(event):
+        win._on_scheduler_event(win._run_generation, event)
+
+    emit(PlanStateEvent("01", PlanState.RUNNING, 1))
+    emit(PlanStateEvent("03", PlanState.RUNNING, 2))
+    emit(PlanProgressEvent("01", 1, "Post-Processor", 68.3))
+    emit(PlanProgressEvent("03", 2, "Geometry Preprocessor"))
+    assert first.progress_bar.value() == 68
+    assert "Geometry g02" in meta.text() and "Post-processing 68% (W1)" in meta.text()
+    emit(PlanProgressEvent("03", 2, "Post-Processor"))
+    emit(PlanProgressEvent("01", 1, "Post-Processor"))
+    assert meta.text() == "2 post-processing · 0 / 4 done"
+    _assert_animating(batch, first.progress_bar, second.progress_bar)
+    emit(PlanProgressEvent("03", 2, "Paused (manual)", 14.5))
+    assert second.paused and second.progress_bar.maximum() == 100
+    assert "1 manually paused" in win._monitor_footer_status.text()
+    assert meta.text() == "Post-processing (W1) · 0 / 4 done"
+    emit(PlanStateEvent("01", PlanState.VERIFYING, 1))
+    assert batch.maximum() == 4
+    emit(PlanProgressEvent("03", 2, "Post-Processor", 22.8))
+    assert not second.paused and second.progress_bar.value() == 23
+    assert "paused" not in win._monitor_footer_status.text()
+    assert meta.text() == "Post-processing 23% (W2) · 0 / 4 done"
+
+
 def test_cancel_error_and_new_batch_reset_and_reject_stale_events(qapp, monitor):
     win, services = monitor
     bar = win.batch_progress_bar

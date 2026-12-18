@@ -7,11 +7,13 @@ import queue
 import sys
 import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import ANY, MagicMock, Mock
 
 import pytest
 
 from ras_parallel_runner.engine import runner as runner_module
+from ras_parallel_runner.engine._pause_state import PauseRequest
+from ras_parallel_runner.engine._pause_state import SolverState as State
 from ras_parallel_runner.engine._worker_proc import _QueueExecutionCallback
 from ras_parallel_runner.engine.runner import PlanRunner
 from ras_parallel_runner.models.events import LogEvent, PlanProgressEvent, WorkerStatusEvent
@@ -75,7 +77,7 @@ def supervisor(monkeypatch, tmp_path):
     messages = queue.Queue()
     context.Queue.return_value.get_nowait = messages.get_nowait
     events = []
-    pause = threading.Event()
+    pause = PauseRequest()
     cancel = threading.Event()
     now = 0.0
 
@@ -155,11 +157,11 @@ def supervisor(monkeypatch, tmp_path):
 def test_confirmed_pause_freezes_progress_and_runtime(supervisor, completes):
     supervisor_thread = threading.get_ident()
 
-    def update(requested):
+    def update(requested, **_):
         assert threading.get_ident() == supervisor_thread
         if requested:
-            return True if supervisor.clock() >= 4 else None
-        return False
+            return State.PAUSED if supervisor.clock() >= 4 else State.PENDING
+        return State.RUNNING
 
     def on_poll(now):
         if now == 1:
@@ -197,7 +199,9 @@ def test_confirmed_pause_freezes_progress_and_runtime(supervisor, completes):
         ("Paused", 50.0, "01JAN2024 12:00:00"),
     ]
     paused = next(i for i, ev in enumerate(progress) if ev.stage == "Paused")
-    assert progress[paused - 1].eta_seconds is not None
+    assert progress[paused - 2].eta_seconds is not None
+    assert progress[paused - 1].stage == "Pausing"
+    assert progress[paused - 1].eta_seconds is None
     assert progress[paused].eta_seconds is None
     assert progress[paused + 1].stage == "Unsteady Flow Simulation"
     assert any(ev.stage == "Unsteady Flow Simulation" and ev.percent == 75.0 for ev in progress)
@@ -210,8 +214,10 @@ def test_confirmed_pause_freezes_progress_and_runtime(supervisor, completes):
 def test_confirmed_pause_reports_brief_observation_loss_and_recovers(supervisor):
     supervisor.pause.set()
 
-    def update(requested):
-        return None if supervisor.clock() == 2 else requested
+    def update(requested, **_):
+        if supervisor.clock() == 2:
+            return State.UNAVAILABLE
+        return State.PAUSED if requested else State.RUNNING
 
     def on_poll(now):
         if now == 1:
@@ -242,10 +248,10 @@ def test_confirmed_pause_reports_brief_observation_loss_and_recovers(supervisor)
 def test_pending_resume_counts_runtime_and_stops_reporting_paused(supervisor, acknowledges):
     supervisor.pause.set()
 
-    def update(requested):
+    def update(requested, **_):
         if requested:
-            return True
-        return False if acknowledges and supervisor.clock() >= 14 else None
+            return State.PAUSED
+        return State.RUNNING if acknowledges and supervisor.clock() >= 14 else State.PENDING
 
     def progress_events():
         return [ev for ev in supervisor.events if isinstance(ev, PlanProgressEvent)]
@@ -303,7 +309,7 @@ def test_pending_resume_counts_runtime_and_stops_reporting_paused(supervisor, ac
 @pytest.mark.parametrize("launch", ["pending", "unowned", "missing"])
 def test_unconfirmed_pause_cannot_extend_deadline(supervisor, launch):
     supervisor.pause.set()
-    supervisor.controller.update.return_value = None
+    supervisor.controller.update.return_value = State.PENDING
 
     def on_poll(now):
         if now == 1 and launch != "missing":
@@ -315,9 +321,11 @@ def test_unconfirmed_pause_cannot_extend_deadline(supervisor, launch):
         supervisor.job.contains_pid.side_effect = None
         supervisor.job.contains_pid.return_value = False
 
-        def update(requested):
+        def update(requested, **_):
             _, _, owns_pid = supervisor.solver_factory.call_args.args
-            return True if requested and owns_pid(_IDENTITY["launcher_pid"]) else None
+            if requested and owns_pid(_IDENTITY["launcher_pid"]):
+                return State.PAUSED
+            return State.UNAVAILABLE
 
         supervisor.controller.update.side_effect = update
 
@@ -330,7 +338,7 @@ def test_unconfirmed_pause_cannot_extend_deadline(supervisor, launch):
     elif launch == "unowned":
         supervisor.job.contains_pid.assert_any_call(_IDENTITY["launcher_pid"])
     else:
-        supervisor.controller.update.assert_any_call(True)
+        supervisor.controller.update.assert_any_call(True, generation=1, can_click=ANY)
     assert not any(
         isinstance(ev, PlanProgressEvent) and ev.stage == "Paused" for ev in supervisor.events
     )
@@ -339,7 +347,7 @@ def test_unconfirmed_pause_cannot_extend_deadline(supervisor, launch):
 
 def test_cancel_terminates_owned_job_while_confirmed_paused(supervisor):
     supervisor.pause.set()
-    supervisor.controller.update.side_effect = lambda requested: requested
+    supervisor.controller.update.return_value = State.PAUSED
 
     def on_poll(now):
         if now == 1:
@@ -354,6 +362,99 @@ def test_cancel_terminates_owned_job_while_confirmed_paused(supervisor):
     assert "p01: Paused" in statuses
     assert statuses[-1] == "p01: Cancelled"
     supervisor.job.terminate.assert_called_once()
+
+
+def test_manual_pause_before_any_request_stops_clock_and_accepts_last_sample(supervisor):
+    def update(requested, **_):
+        assert not requested
+        return State.MANUAL_PAUSE if 2 <= supervisor.clock() < 10 else State.RUNNING
+
+    def on_poll(now):
+        if now == 1:
+            supervisor.send(_LAUNCHER)
+            supervisor.progress("06")
+        elif now == 3:
+            supervisor.progress("07")  # Buffered native reading at suspension.
+        elif now == 11:
+            supervisor.progress("12")
+        elif now == 12:
+            supervisor.finish()
+
+    supervisor.controller.update.side_effect = update
+    supervisor.run(on_poll)
+    progress = [ev for ev in supervisor.events if isinstance(ev, PlanProgressEvent)]
+    manual = [ev for ev in progress if ev.stage == "Paused (manual)"]
+    assert [ev.sim_time for ev in manual] == ["01JAN2024 06:00:00", "01JAN2024 07:00:00"]
+    assert all(ev.eta_seconds is None for ev in manual)
+    assert all("Resuming" not in ev.stage for ev in progress)
+    assert progress[-1].stage == "Completed"
+    logs = [ev.text for ev in supervisor.events if isinstance(ev, LogEvent)]
+    assert sum("Paused manually" in text for text in logs) == 1
+    assert sum("Resumed" in text for text in logs) == 1
+    supervisor.job.terminate.assert_not_called()
+
+
+def test_failed_resume_stays_paused_until_native_recovery(supervisor):
+    supervisor.pause.set()
+
+    def update(requested, **_):
+        if requested or 6 <= supervisor.clock() < 10:
+            return State.PAUSED
+        return State.PENDING if supervisor.clock() < 6 else State.RUNNING
+
+    def on_poll(now):
+        if now == 1:
+            supervisor.send(_LAUNCHER)
+        elif now == 2:
+            supervisor.pause.clear()
+        elif now == 9:
+            logs = [ev.text for ev in supervisor.events if isinstance(ev, LogEvent)]
+            assert not any("Resumed" in line for line in logs)
+            assert sum("resume failed" in line for line in logs) == 1
+        elif now == 11:
+            supervisor.finish()
+
+    supervisor.controller.update.side_effect = update
+    supervisor.run(on_poll, runtime_limit=8.0)
+    stages = [ev.stage for ev in supervisor.events if isinstance(ev, PlanProgressEvent)]
+    assert "Paused (resume failed)" in stages
+    assert stages[-1] == "Completed"
+
+
+def test_manual_observation_loss_does_not_invent_a_resume_request(supervisor):
+    supervisor.controller.update.side_effect = [
+        State.MANUAL_PAUSE, State.UNAVAILABLE, State.CONFLICT, State.MANUAL_PAUSE, State.RUNNING
+    ]
+
+    def on_poll(now):
+        if now == 1:
+            supervisor.send(_LAUNCHER)
+        elif now == 6:
+            supervisor.finish()
+
+    supervisor.run(on_poll)
+    stages = [ev.stage for ev in supervisor.events if isinstance(ev, PlanProgressEvent)]
+    assert stages[1:4] == ["Paused (manual)", "Pause state unknown", "Paused (manual)"]
+    assert all("Resum" not in stage for stage in stages)
+
+
+def test_dispatch_rechecks_hold_generation_and_cancellation(supervisor):
+    supervisor.pause.set()
+
+    def update(requested, *, generation, can_click):
+        assert requested and can_click()
+        if generation == 1:
+            supervisor.pause.clear()
+            supervisor.pause.set()
+        else:
+            supervisor.cancel.set()
+        assert not can_click()
+        return State.UNAVAILABLE
+
+    supervisor.controller.update.side_effect = update
+    with pytest.raises(RuntimeError, match="cancelled"):
+        supervisor.run(lambda now: supervisor.send(_LAUNCHER) if now == 1 else None)
+    assert supervisor.controller.update.call_count == 2
 
 
 @pytest.mark.parametrize(

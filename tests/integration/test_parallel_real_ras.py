@@ -17,6 +17,8 @@ Optional environment variables:
       require multiple distinct progressing ``0 < p < 99`` simulation updates
       before verification, validate progress against available simulation clocks,
       and check emitted startup and geometry progress.
+    - ``RPR_REQUIRE_LIVE_PAUSE``: Set to ``1`` for one or two long unsteady
+      HEC-RAS 7.0 plans to test real suspension and recovery mid-simulation.
 
 Results under ``RPR_TEST_ROOT`` are intentionally retained for post-run review.
 """
@@ -26,8 +28,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import queue
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -327,6 +331,8 @@ def _collect_live_progress(
     events: list[object], selected_plans: list[str]
 ) -> tuple[dict[str, dict[str, Any]], dict[str, list[PlanProgressEvent]]]:
     """Summarize progress and retain every unsteady RUNNING update before VERIFYING."""
+    from ras_parallel_runner.engine._pause_state import PAUSE_STAGES
+
     active: dict[str, PlanState | None] = dict.fromkeys(selected_plans)
     verified: set[str] = set()
     rows: dict[str, list[PlanProgressEvent]] = {p: [] for p in selected_plans}
@@ -371,6 +377,16 @@ def _collect_live_progress(
                 for e in evs
                 if e.stage == _GEOMETRY_STAGE or e.stage in _LIVE_STARTUP_STAGES
             ],
+            "post_processing": [
+                {"stage": e.stage, "percent": e.percent, "eta_seconds": e.eta_seconds}
+                for e in evs
+                if e.stage in {"Post-Processor", "Floodplain Mapping"}
+            ],
+            "pause_events": [
+                {"stage": e.stage, "percent": e.percent, "sim_time": e.sim_time}
+                for e in evs
+                if e.stage in PAUSE_STAGES
+            ],
             "samples": [
                 {"stage": e.stage, "percent": e.percent, "sim_time": e.sim_time} for e in sampled
             ],
@@ -409,6 +425,77 @@ def _assert_live_clock_progress(events: list[PlanProgressEvent], plan_file: Path
             f"displayed {ev.percent:.4f}%, expected {expected:.4f}% "
             f"(plan window {window.start} to {window.end}, capped at 99%)"
         )
+
+
+def _exercise_live_pause(
+    batch: Any,
+    params: IntegrationParams,
+    progress: queue.Queue[PlanProgressEvent | BatchFinishedEvent],
+) -> BatchFinishedEvent:
+    """Compare the Monitor events with actual suspended RasUnsteady children."""
+    import psutil
+
+    plans = set(params.selected_plans)
+    assert 1 <= len(plans) <= 2, "Live pause requires one or two long unsteady plans"
+    latest: dict[str, PlanProgressEvent] = {}
+
+    def wait_for_stage(stage: str, timeout: float, after: dict[str, float]) -> None:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                event = progress.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                pytest.fail(f"Timed out waiting for {stage}: {latest}")
+            assert isinstance(event, PlanProgressEvent), f"Batch ended before {stage}: {latest}"
+            latest[event.plan_number] = event
+            assert event.stage not in {"Post-Processor", "Verifying", "Completed"}, (
+                "Use longer unsteady plans for the pause exercise"
+            )
+            if event.stage == "Paused" and event.plan_number in after:
+                # A final pre-pause sample may have arrived during the hold.
+                after[event.plan_number] = event.percent or 0.0
+            if all(
+                p in latest
+                and latest[p].stage == stage
+                and (p not in after or (latest[p].percent or 0.0) > after[p])
+                for p in plans
+            ):
+                return
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(batch.run)
+        try:
+            wait_for_stage(
+                "Unsteady Flow Simulation", params.max_runtime_seconds, dict.fromkeys(plans, 0.0)
+            )
+            solvers = []
+            for child in psutil.Process().children(recursive=True):
+                try:
+                    if child.name().casefold() == "rasunsteady.exe":
+                        solvers.append(child)
+                except psutil.NoSuchProcess:
+                    continue  # A short-lived launcher helper may have exited.
+            assert len(solvers) == len(plans)
+            for _ in range(2):
+                assert batch.pause_all()
+                wait_for_stage("Paused", 10, {})
+                assert all(child.status() == psutil.STATUS_STOPPED for child in solvers)
+                cpu = [child.cpu_times()[:2] for child in solvers]
+                time.sleep(1.0)  # Check that the processes stay frozen for a full second.
+                assert [child.cpu_times()[:2] for child in solvers] == cpu
+                assert all(child.status() == psutil.STATUS_STOPPED for child in solvers)
+                before = {p: latest[p].percent or 0.0 for p in plans}
+                assert batch.resume_all()
+                wait_for_stage("Unsteady Flow Simulation", 12, before)
+                assert all(child.status() == psutil.STATUS_RUNNING for child in solvers)
+                assert all(
+                    sum(child.cpu_times()[:2]) > sum(stopped)
+                    for child, stopped in zip(solvers, cpu, strict=True)
+                )
+            return future.result(timeout=params.max_runtime_seconds)
+        finally:
+            if not future.done():
+                batch.cancel_all()
 
 
 @pytest.mark.integration
@@ -467,10 +554,14 @@ def test_parallel_real_ras_acceptance(watch_source) -> None:
 
     events: list[object] = []
     events_lock = threading.Lock()
+    require_pause = os.environ.get("RPR_REQUIRE_LIVE_PAUSE") == "1"
+    progress: queue.Queue[PlanProgressEvent | BatchFinishedEvent] = queue.Queue()
 
     def _record_event(event: object) -> None:
         with events_lock:
             events.append(event)
+            if require_pause and isinstance(event, PlanProgressEvent | BatchFinishedEvent):
+                progress.put(event)
 
     run_started_epoch = time.time()
     batch_scheduler = scheduler.BatchScheduler(
@@ -482,7 +573,10 @@ def test_parallel_real_ras_acceptance(watch_source) -> None:
     fresh_qa: dict[str, PlanQaMetrics] = {}
 
     try:
-        batch_event = batch_scheduler.run()
+        if require_pause:
+            batch_event = _exercise_live_pause(batch_scheduler, params, progress)
+        else:
+            batch_event = batch_scheduler.run()
         progress_summary, running_unsteady = _collect_live_progress(events, params.selected_plans)
         progress_path = params.test_root / "live_progress.json"
         progress_path.write_text(json.dumps(progress_summary, indent=2) + "\n", encoding="utf-8")
@@ -595,6 +689,9 @@ def test_parallel_real_ras_acceptance(watch_source) -> None:
         # 7. Opt-in startup, geometry, and live simulation progress checks.
         if os.environ.get("RPR_REQUIRE_LIVE_PROGRESS") == "1":
             for plan_num, summary in progress_summary.items():
+                for event in summary["post_processing"]:
+                    assert event["eta_seconds"] is None
+                    assert event["percent"] is None or 0 < event["percent"] < 100
                 for event in summary["geometry_events"]:
                     detail = f"Plan p{plan_num}: {event}; see {progress_path}"
                     if event["stage"] == _GEOMETRY_STAGE:

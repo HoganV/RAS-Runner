@@ -14,8 +14,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from ras_parallel_runner.engine._pause_state import PauseRequest
 from ras_parallel_runner.engine._workspace_fs import MapperTerrain, safe_rmtree, stale_input_reason
-from ras_parallel_runner.engine.progress_parser import parse_plan_simulation_window
+from ras_parallel_runner.engine.progress_parser import _SUBSTEP_STAGES, parse_plan_simulation_window
 from ras_parallel_runner.models import (
     AffinityMode,
     BatchConfig,
@@ -258,7 +259,7 @@ class BatchScheduler:
 
         self._stop_event = threading.Event()
         self._cancel_event = threading.Event()
-        self._pause_event = threading.Event()
+        self._pause_event = PauseRequest()
         self._stop_logged = False
         self._cancel_logged = False
         self._started = False
@@ -1316,12 +1317,12 @@ class BatchScheduler:
         def _forward(event: object) -> None:
             if isinstance(event, PlanProgressEvent) and event.plan_number == job.plan_number:
                 with self._lock:
-                    was_geometry = job.stage == "Geometry Preprocessor"
+                    was_substep = job.stage in _SUBSTEP_STAGES
                     job.stage = event.stage
                     if (
                         event.percent is not None
-                        or was_geometry
-                        or event.stage == "Geometry Preprocessor"
+                        or was_substep
+                        or event.stage in _SUBSTEP_STAGES
                     ):
                         job.progress_percent = event.percent
                     if event.sim_time:

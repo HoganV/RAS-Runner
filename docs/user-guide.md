@@ -270,15 +270,24 @@ solver.
 
 **Pause all** holds the queue so no new plans start. For local Windows HEC-RAS
 7.0 runs, the Runner requests native **Pause** only when it can match the
-Computations dialog to a solver it owns. Monitor shows **Paused** for each
-worker only after its dialog confirms the pause. A pending request or an
-unsupported worker may still be running while the queue is held. In-flight
-shared geometry preprocessing, verification and publication may finish.
+Computations dialog to a solver it owns. **Queue held** describes dispatch,
+not the state of every solver. Check the worker cards and plan rows:
+
+- **Pausing** and **Resuming** are requests. The Runner checks the native
+  button and computation process before confirming a change. If a click has
+  no effect, it rechecks the target and retries a limited number of times.
+- **Paused** is a confirmed Runner pause. **Paused (manual)** means the
+  computation was paused in HEC-RAS. Resume it in that Computations dialog.
+  If you manually resume a solver during a hold, it can continue while the
+  queue stays held. A new **Pause all** request will include it again.
+- **Unconfirmed** or **Pause state unknown** means the Runner cannot verify
+  the state. If a request fails, check the affected worker’s Computations
+  dialog. In-flight shared geometry preprocessing, verification and
+  publication may finish while the queue is held.
 
 **Resume all** releases the queue and requests native **Resume** for pauses
-initiated by the Runner. The controls in HEC-RAS itself still work manually;
-the Runner does not take ownership of manual pauses. Batch pause is disabled
-for remote runs. Confirmed pause time does not count toward a plan’s maximum
+initiated by the Runner. Batch pause is disabled for remote runs.
+Confirmed pause time does not count toward a plan’s maximum
 runtime, but wall-clock elapsed time keeps running. **Stop after current**
 keeps the queue closed and resumes Runner-paused solvers so active plans can
 finish. **Cancel all now** remains available while paused.
@@ -293,6 +302,11 @@ time steps from computed `.bco` records (never header metadata) or, when availab
 (such as HEC-RAS 7.0 2D runs), readings from the PID-scoped native
 HEC-RAS Computations dialog. Updates can pause between reported steps, and
 steady-flow progress is indeterminate. Each plan’s ETA is an estimate.
+
+**Post-processing** and **Floodplain mapping** clear the simulation ETA.
+Their percentages follow the current HEC-RAS task and can restart when the next
+task starts. When the reading is missing, finished or stale, the bar moves
+without a percentage. The batch count still tracks finished plans.
 
 Click a **W1**, **W2**, or other worker card in **Monitor** to show that worker’s
 assigned plans and log messages. The table updates as new plans are assigned.

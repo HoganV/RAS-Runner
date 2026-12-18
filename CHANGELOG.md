@@ -21,6 +21,8 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 ### Fixed
 
 - Windows builds now bundle Python's matching OpenSSL libraries so another program's DLLs on the build machine cannot break the HTTPS fallback.
+- **Pause all** and **Resume all** now check the native solver state and retry missed clicks. Monitor shows manual HEC-RAS pauses, and **Resume all** leaves them in place.
+- Post-processing and floodplain mapping now show their own progress or a moving bar when HEC-RAS has no current reading, clearing the simulation's 99% and ETA.
 
 ## [0.1.4] - 2026-12-18
 
