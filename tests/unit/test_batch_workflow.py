@@ -39,6 +39,7 @@ from ras_parallel_runner.models import (
 
 from ..source_integrity import snapshot_tree
 from ..synthetic import project_with_placeholder as _create_synthetic_project
+from ..synthetic import write_modified_terrain
 from ..synthetic import write_synthetic_plan_hdf as _write_synthetic_plan_hdf
 
 
@@ -386,6 +387,81 @@ def test_smart_skip_checks_terrain_links_after_mapper_saves(
     ).run()
     assert result.summary["skipped"] == 1
     assert executed == ["02"]
+
+
+@pytest.mark.parametrize("changed", [None, "Base.hdf", "elevation.tif", "north.tfw"])
+def test_modified_terrain_smart_skip_and_worker_copy(tmp_path, monkeypatch, watch_source, changed):
+    _, _, loader, _, runner, scheduler = _import_engine_components()
+    prj, exe = _create_synthetic_project(tmp_path, ["01"])
+    terrain = prj.parent / "Terrain"
+    modified = write_modified_terrain(terrain)
+    mapper = prj.with_suffix(".rasmap")
+    mapper.write_text(
+        '<RASMapper><Terrains><Layer Name="Adjusted" Filename="Terrain/Modified.hdf"/>'
+        '</Terrains></RASMapper>'
+    )
+    for name, tile in (("Base.vrt", "north.tif"), ("Modified.vrt", "south.tif")):
+        (terrain / tile).write_bytes(b"raster")
+        (terrain / name).write_text(
+            f'<VRTDataset><SourceFilename relativeToVRT="1">{tile}</SourceFilename></VRTDataset>'
+        )
+    (terrain / "south.tif.msk").write_bytes(b"mask")
+    result_hdf = prj.with_suffix(".p01.hdf")
+    _write_synthetic_plan_hdf(
+        result_hdf, project_stem=prj.stem, plan_number="01", plan_title="Existing",
+    )
+    plans = loader.load_project(prj).plans
+    assert plans[0].existing_status is ExistingResultStatus.COMPLETE
+    assets = {
+        modified, terrain / "Base.hdf", terrain / "elevation.tif",
+        terrain / "Modified.vrt", terrain / "Base.vrt", terrain / "north.tif",
+        terrain / "south.tif", terrain / "south.tif.msk",
+    }
+    assert (assets | {mapper}).issubset(plans[0].input_files)
+
+    if changed == "north.tfw":
+        # Only a fresh inventory can detect this backdated sidecar of the base VRT.
+        sidecar = terrain / changed
+        sidecar.write_bytes(b"world file")
+        os.utime(sidecar, (1000, 1000))
+        assets.add(sidecar)
+    elif changed:
+        newer = result_hdf.stat().st_mtime + 10
+        os.utime(terrain / changed, (newer, newer))
+    watch_source(prj.parent)
+    executed = []
+
+    def compute(self, config, plan, staged_prj, worker_id, emit, cancel):
+        executed.append(plan.plan_number)
+        assert staged_prj.with_suffix(".rasmap").read_bytes() == mapper.read_bytes()
+        staged = staged_prj.parent / "Terrain"
+        for asset in assets:
+            copy = staged / asset.name
+            assert not copy.samefile(asset)
+            assert copy.read_bytes() == asset.read_bytes()
+        with h5py.File(staged / modified.name, "r") as wrapper:
+            assert "Modifications/Notch" in wrapper
+            link = wrapper.get("Terrain", getlink=True)
+            assert (link.filename, link.path) == ("Base.hdf", "/Terrain")
+            tile = wrapper["Terrain/tile"]
+            assert Path(tile.file.filename).samefile(staged / "Base.hdf")
+            assert tile.attrs["File"] == "elevation.tif"
+        _write_synthetic_plan_hdf(
+            staged_prj.with_suffix(".p01.hdf"), project_stem=prj.stem,
+            plan_number="01", plan_title="Updated",
+        )
+
+    monkeypatch.setattr(runner.PlanRunner, "run", compute)
+    config = BatchConfig(
+        prj, exe, "6.6", ["01"], 1, 1, smart_skip=True,
+        dest_folder=tmp_path / "out", scratch_root=tmp_path / "scratch",
+    )
+    batch = scheduler.BatchScheduler(
+        config, plans, emit=lambda _: None, tcu_checker=lambda *_: (True, "test")
+    )
+    result = batch.run()
+    assert result.summary["completed" if changed else "skipped"] == 1, batch.jobs[0].qa
+    assert executed == (["01"] if changed else [])
 
 
 @pytest.mark.parametrize("external", [False, True])

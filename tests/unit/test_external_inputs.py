@@ -10,7 +10,10 @@ from typing import Any
 import h5py
 import pytest
 
-from ras_parallel_runner.engine.external_inputs import ExternalInputs
+from ras_parallel_runner.engine.external_inputs import ExternalInputs, terrain_dependencies
+
+from ..synthetic import write_modified_terrain
+from .fs_helpers import create_directory_link
 
 
 def _write(path: Path, content: bytes = b"input") -> Path:
@@ -246,6 +249,133 @@ def test_vrt_rejects_unsafe_sources_and_cycles(
     model_value = "../Terrain/combined.vrt"
     model = _write(tmp_path / "Model" / "Demo.rasmap", _mapper("Terrains", model_value))
     assert not ExternalInputs(model.parent).accept(model, "Filename", model_value)
+
+
+def test_local_modified_terrain_discovers_base_tiles_without_vrt(tmp_path: Path) -> None:
+    terrain = tmp_path / "Terrain"
+    modified = write_modified_terrain(terrain)
+    sidecar = _write(terrain / "elevation.tif.aux.xml")
+    assert set(terrain_dependencies(modified, tmp_path)) == {
+        modified, terrain / "Base.hdf", terrain / "elevation.tif", sidecar,
+    }
+
+
+def test_imported_terrain_cannot_link_to_a_sibling(tmp_path: Path) -> None:
+    modified = write_modified_terrain(tmp_path / "Terrain")
+    value = "../Terrain/Modified.hdf"
+    mapper = _write(tmp_path / "Model" / "Demo.rasmap", _mapper("Terrains", value))
+    with pytest.raises(ValueError, match="Unsupported link"):
+        terrain_dependencies(modified, mapper.parent)
+    assert not ExternalInputs(mapper.parent).accept(mapper, "Filename", value)
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "../Base.hdf", r"..\Base.hdf", "./Base.hdf", "sub/Base.hdf", r"sub\Base.hdf",
+        "/Base.hdf", r"C:\Base.hdf", "C:Base.hdf", r"\\server\share\Base.hdf",
+        "NUL.hdf", "Base.hdf:stream.hdf", "Base.hdf.", "Base.h5", "Modified.hdf",
+        "Demo.p01.hdf", "Demo.P01.tmp.HDF", "Demo.g02.hdf", "Demo.u03.hdf",
+    ],
+)
+def test_modified_terrain_rejects_unsafe_names_before_opening(
+    tmp_path: Path, filename: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    modified = tmp_path / "Modified.hdf"
+    with h5py.File(modified, "w") as wrapper:
+        wrapper["Terrain"] = h5py.ExternalLink(filename, "/Terrain")
+    is_hdf5 = h5py.is_hdf5
+
+    def check_path(path):
+        assert path == modified
+        return is_hdf5(path)
+
+    monkeypatch.setattr(h5py, "is_hdf5", check_path)
+    with pytest.raises(ValueError, match="Modified.hdf"):
+        terrain_dependencies(modified, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("location", "target"),
+    [
+        ("Elsewhere", "/Terrain"), ("Modifications/Terrain", "/Terrain"),
+        ("Terrain", "/Other"), ("Terrain", "/Terrain/tile"), ("Terrain", "Terrain"),
+    ],
+)
+def test_modified_terrain_rejects_other_link_locations(tmp_path, location, target):
+    modified = write_modified_terrain(tmp_path / "Terrain")
+    with h5py.File(modified, "w") as wrapper:
+        wrapper[location] = h5py.ExternalLink("Base.hdf", target)
+    with pytest.raises(ValueError, match="Modified.hdf.*Base.hdf"):
+        terrain_dependencies(modified, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "not_hdf", "missing_group", "dataset", "soft", "chain", "cycle", "root_alias",
+        "results", "geometry", "nested_link", "external_storage", "virtual",
+    ],
+)
+def test_modified_terrain_requires_a_self_contained_base(tmp_path: Path, kind: str) -> None:
+    terrain = tmp_path / "Terrain"
+    modified = write_modified_terrain(terrain)
+    base = terrain / "Base.hdf"
+    if kind == "not_hdf":
+        base.write_bytes(b"not an HDF")
+    else:
+        with h5py.File(base, "w") as hdf:
+            if kind == "dataset":
+                hdf["Terrain"] = [1]
+            elif kind == "soft":
+                hdf.create_group("Original")
+                hdf["Terrain"] = h5py.SoftLink("/Original")
+            elif kind == "chain":
+                with h5py.File(terrain / "Third.hdf", "w") as third:
+                    third.create_group("Terrain")
+                hdf["Terrain"] = h5py.ExternalLink("Third.hdf", "/Terrain")
+            elif kind == "cycle":
+                hdf["Terrain"] = h5py.ExternalLink(modified.name, "/Terrain")
+            elif kind == "root_alias":
+                hdf["Terrain"] = hdf["/"]
+            elif kind == "results":
+                hdf.create_group("Terrain")
+                hdf.create_group("Results/Summary")
+            elif kind == "geometry":
+                hdf.create_group("Terrain")
+                hdf.attrs["File Type"] = b"HEC-RAS Geometry"
+            elif kind == "nested_link":
+                hdf["Terrain/tile"] = h5py.ExternalLink("Other.hdf", "/Terrain")
+            elif kind == "external_storage":
+                hdf.create_dataset("Terrain/grid", (1,), "u1", external=[("grid.bin", 0, 1)])
+            elif kind == "virtual":
+                layout = h5py.VirtualLayout(shape=(1,), dtype="u1")
+                layout[:] = h5py.VirtualSource("Other.hdf", "grid", shape=(1,))
+                hdf.create_virtual_dataset("Terrain/grid", layout)
+    with pytest.raises(ValueError, match="Base.hdf"):
+        terrain_dependencies(modified, tmp_path)
+
+
+def test_missing_terrain_base_does_not_use_hdf5_search_paths(tmp_path, monkeypatch):
+    modified = write_modified_terrain(tmp_path / "Terrain")
+    modified.with_name("Base.hdf").rename(tmp_path / "Base.hdf")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HDF5_EXT_PREFIX", str(tmp_path))
+    with pytest.raises(FileNotFoundError) as exc:
+        terrain_dependencies(modified, tmp_path)
+    assert Path(exc.value.filename) == modified.with_name("Base.hdf")
+
+
+def test_modified_terrain_rejects_linked_target_before_hdf_access(tmp_path, monkeypatch):
+    modified = write_modified_terrain(tmp_path / "Terrain")
+    base = modified.with_name("Base.hdf")
+    base.unlink()
+    real = tmp_path / "Real"
+    real.mkdir()
+    create_directory_link(real, base)
+    monkeypatch.setattr(h5py, "is_hdf5", lambda path: path == modified or pytest.fail(str(path)))
+    with pytest.raises(ValueError, match="linked.*Base.hdf"):
+        terrain_dependencies(modified, tmp_path)
 
 
 def test_terrain_hdf_rejects_links_and_external_datasets(tmp_path: Path) -> None:

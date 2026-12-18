@@ -485,6 +485,7 @@ def _audit_rasmap(rasmap_path: Path, audit: _AuditCollector) -> list[Path]:
 
     # Audit input sections (Terrains, Geometries, MapLayers); skip Results (outputs).
     registrations: list[tuple[str, Path]] = []
+    scanned_terrains: set[Path] = set()
     for section in root:
         section_tag = section.tag.rsplit("}", 1)[-1]
         if section_tag not in {"Terrains", "Geometries", "MapLayers"}:
@@ -498,19 +499,28 @@ def _audit_rasmap(rasmap_path: Path, audit: _AuditCollector) -> list[Path]:
             filename = (layer.get("Filename") or layer.get("TerrainFile") or "").strip()
             if not filename:
                 continue
-            resolved, is_missing = _classify_path_reference(
+            resolved, _ = _classify_path_reference(
                 filename,
                 f"{rasmap_path.name} ({section_tag})",
                 audit,
-                check_missing=(section_tag != "Geometries"),
+                # The terrain bundle checks existence once per resolved path below.
+                check_missing=(section_tag == "MapLayers"),
             )
             if section_tag != "Terrains":
                 continue
-            if is_missing or resolved is None:
+            if resolved is None:
                 audit.missing_terrain = True
+                audit.record_missing(
+                    filename, f"Unresolvable terrain in {rasmap_path.name}: {filename}"
+                )
                 continue
-            if layer in section:  # Nested elevation edits aren't independent terrains.
+            if layer in section and resolved.is_file():
                 registrations.append((layer.get("Name", "").strip(), resolved))
+            # Mapper repeats the wrapper on its edits and control points. Keep
+            # registrations separate and remember failed scans for this audit too.
+            if resolved in scanned_terrains:
+                continue
+            scanned_terrains.add(resolved)
             try:
                 terrain_inputs.extend(terrain_dependencies(resolved, audit.project_dir))
             except (OSError, ValueError, ET.ParseError, RuntimeError, KeyError) as exc:

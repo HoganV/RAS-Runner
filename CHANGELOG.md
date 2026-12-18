@@ -4,6 +4,13 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-18
+
+### Fixed
+
+- Clicking empty space or labels no longer outlines the entire worker strip or other scrollable panels. The focus outline still appears when you Tab to a panel.
+- Preflight now accepts modified project terrains that link directly to a base HDF in the same folder. Workers retain the edits, and Smart Skip checks both files and their raster dependencies. Repeated Mapper layers no longer duplicate terrain scan errors.
+
 ## [0.1.3]
 
 ### Changed

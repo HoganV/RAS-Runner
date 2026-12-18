@@ -1344,6 +1344,8 @@ QTableCornerButton::section {{
 
 /* ---------- Scroll Areas & Scroll Bars ---------- */
 QScrollArea {{
+    /* Keep keyboard scrolling without framing the whole panel on a click. */
+    qproperty-focusPolicy: TabFocus;
     background: transparent;
     border: 1px solid transparent;
 }}

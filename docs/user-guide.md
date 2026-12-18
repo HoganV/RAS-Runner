@@ -165,8 +165,13 @@ solver.
   a new result produced by an earlier plan. Use **Working copy** when rerunning
   a plan whose saved HDF is also an input; in-place copy-back protects that file.
   The terrain check includes HEC Terrain tiles, relative VRT raster sources,
-  and companion files such as world files and masks. Resolve missing or unsafe
-  terrain references before launching, including nested VRT sources.
+  and companion files such as world files and masks. For modified terrain,
+  keep the modified HDF registered in Mapper so the edits apply. Its `/Terrain`
+  link can point directly to `/Terrain` in a base HDF in the same project
+  folder, using just the filename. Smart Skip checks both files and their
+  dependencies. Chained links and links in imported terrains are unsupported.
+  Resolve missing or unsafe terrain references before launching, including
+  nested VRT sources.
   Skipped records refer to the source HDF. Clear or force preprocessing bypasses
   Smart Skip. Reload the project after editing its file references.
 - **Reuse shared geometry** runs one separate preprocessing pass for compatible
