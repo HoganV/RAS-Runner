@@ -32,7 +32,7 @@ from typing import Any, Protocol
 
 import psutil
 
-from ras_parallel_runner.engine.progress_parser import parse_hecras_datetime
+from ras_parallel_runner.engine.progress_parser import _SUBSTEP_STAGES, parse_hecras_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +100,7 @@ _FRAME_STAGE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 # VB6 progress textbox initial GetWindowText identifiers (e.g. txtUnetProg, txtGeomProg,
-# txtHtabProg, txtPostProg, txtMapProg).
+# txtHtabProg, txtPostProcProg, txtMapProg).
 _PROGRESS_IDENT_RE = re.compile(r"^txt[a-z0-9_]*prog$", re.IGNORECASE)
 
 # Textbox initial GetWindowText identifiers that denote log/output dumps to skip.
@@ -488,6 +488,8 @@ def _resolve_progress_fraction(stage: str, progress_values: dict[str, float]) ->
     if stage == "Unsteady Flow Simulation" and "txtunetprog" in progress_values:
         return progress_values["txtunetprog"]
 
+    if stage == "Post-Processor":
+        return progress_values.get("txtpostprocprog", progress_values.get("txtpostprog"))
     if stage == "Geometry Preprocessor":
         # Only these geometry controls can describe its sub-steps. A completed
         # bar still helps rank the frame, but is not a live stage percentage.
@@ -653,7 +655,7 @@ def _format_stage_line(evidence: _StageEvidence) -> str:
     # Steady flow progress is always indeterminate.
     if stage == "Steady Flow Simulation":
         return stage
-    if stage == "Geometry Preprocessor":
+    if stage in _SUBSTEP_STAGES:
         fraction = evidence.progress_fraction
         if evidence.rank == 3 and fraction is not None:
             return f"{stage} {min(99.9, fraction * 100.0):.1f}%"

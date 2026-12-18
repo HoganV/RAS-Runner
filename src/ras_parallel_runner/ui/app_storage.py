@@ -20,9 +20,10 @@ from PySide6.QtWidgets import (
 )
 
 from ras_parallel_runner import __version__, logging_config, runtime_cache
+from ras_parallel_runner.ui.updates import UpdateDialog
 
 
-def add_application_menu(menu: QMenu, parent: QWidget) -> None:
+def add_application_menu(menu: QMenu, parent: QWidget, updates: UpdateDialog) -> None:
     application = menu.addMenu("Application")
     for label, folder in (
         ("Open application data folder", lambda: runtime_cache.app_data_dir()),
@@ -35,6 +36,9 @@ def add_application_menu(menu: QMenu, parent: QWidget) -> None:
                 parent, title, get_folder
             )
         )
+    application.addSeparator()
+    application.addAction(updates.check_action)
+    application.addAction(updates.auto_action)
     application.addSeparator()
     application.addAction("Manage cached versions…", lambda: _show_cached_versions(parent))
     application.addAction("About RAS Parallel Runner", lambda: _show_about(parent))

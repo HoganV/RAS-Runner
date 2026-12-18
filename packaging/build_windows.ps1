@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Build and verify the single Windows EXE for RAS Parallel Runner.
+Build and verify the Windows launcher and in-app update ZIP for RAS Parallel Runner.
 
 .DESCRIPTION
 Locates `uv`, syncs the locked project environment, runs lint/unit tests and source self-test,
@@ -188,6 +188,7 @@ try {
     $bundleRoot = Join-Path $BuildDir "bundle"
     $bundleDir = Join-Path $bundleRoot "RasParallelRunner"
     $exePath = Join-Path $DistRoot "RasParallelRunner.exe"
+    $updatePath = Join-Path $DistRoot "RasParallelRunner-update-win-x64.zip"
     $noticesBuildPath = Join-Path $BuildDir "THIRD_PARTY_NOTICES.txt"
 
     if (-not $SkipBuild) {
@@ -258,6 +259,8 @@ try {
     Write-Host "Version:          $appVersion"
     Write-Host "Executable:       $exePath"
     Write-Host "SHA256:           $hash"
+    Write-Host "Update ZIP:       $updatePath"
+    Write-Host "ZIP SHA256:       $((Get-FileHash -LiteralPath $updatePath -Algorithm SHA256).Hash.ToLowerInvariant())"
     if (-not $SkipSelfTest) {
         Write-Host "Frozen self-test: $frozenReport"
     }

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import (
+    QCoreApplication,
     QEvent,
     QMimeData,
     QModelIndex,
@@ -48,6 +49,7 @@ from PySide6.QtWidgets import (
 )
 
 from ras_parallel_runner import __version__
+from ras_parallel_runner.engine import _pause_state as pause
 from ras_parallel_runner.engine.ras_discovery import (
     ProjectVersionChoice,
     choose_installation_for_project,
@@ -72,7 +74,6 @@ from ras_parallel_runner.models import (
 from ras_parallel_runner.ui.app_storage import add_application_menu
 from ras_parallel_runner.ui.design import apply_design, tokens
 from ras_parallel_runner.ui.engine_adapter import (
-    PAUSED_STAGE,
     EngineServices,
     HardwareInfoLike,
     ProjectSnapshotLike,
@@ -97,6 +98,7 @@ from ras_parallel_runner.ui.plan_view import configure_plan_table, refresh_plan_
 from ras_parallel_runner.ui.qa_dialog import PlanQaDialog, _resolve_hdf_display
 from ras_parallel_runner.ui.resource_panel import ResourcePanel
 from ras_parallel_runner.ui.tcu_dialog import TcuStatusDialog
+from ras_parallel_runner.ui.updates import RESTART_EXIT_CODE, UpdateDialog
 from ras_parallel_runner.ui.welcome import WelcomePage
 from ras_parallel_runner.ui.worker_strip import WorkerStrip
 from ras_parallel_runner.ui.workflow_layout import (
@@ -115,11 +117,12 @@ logger = logging.getLogger(__name__)
 _THEME_KEY = "appearance/theme"
 
 _GEOMETRY_STAGE = "Geometry Preprocessor"
+_POST_LABELS = {"Post-Processor": "Post-processing", "Floodplain Mapping": "Floodplain mapping"}
 _PAUSE_TOOLTIP = (
     "Pause all holds the queue and requests native pause on supported local "
     "computations. Pre- and post-processing may finish. The maximum runtime "
-    "excludes confirmed pause time. Resume all releases the queue and requests "
-    "that paused computations resume."
+    "excludes confirmed pause time. Resume all releases the queue and resumes "
+    "Runner pauses. Resume manual pauses in HEC-RAS."
 )
 
 _STAGE_TO_FOOTER_INDEX: dict[str, int] = {
@@ -794,7 +797,9 @@ class MainWindow(QMainWindow):
 
         menu.addSeparator()
 
-        add_application_menu(menu, self)
+        self.updates = UpdateDialog(self, self.shell.update_btn)
+        self.updates.restart_requested.connect(self._restart_for_update)
+        add_application_menu(menu, self, self.updates)
 
         self.act_exit = QAction("Exit", self)
         self.act_exit.setShortcut(QKeySequence("Ctrl+Q"))
@@ -2214,6 +2219,7 @@ class MainWindow(QMainWindow):
 
     def _update_monitor_footer(self) -> None:
         config = self._last_batch_config
+        pause_text = self._pause_summary() if self._show_live_progress() else ""
         if self._batch_had_error:
             text = "Batch failed"
         elif self._batch_finished_received:
@@ -2221,26 +2227,57 @@ class MainWindow(QMainWindow):
         elif self._cancel_requested:
             text = "Cancelling all active plans..."
         elif self._stop_requested:
-            text = "Stopping after active plans finish..."
-        elif self._queue_held:
-            running = confirmed = 0
-            for number in self._batch_plan_numbers:
-                job = self.plan_model.job_for_plan(number)
-                if job is not None and job.state is PlanState.RUNNING:
-                    running += 1
-                    confirmed += job.stage == PAUSED_STAGE
-            text = f"Queue held · {confirmed} confirmed paused · {running - confirmed} unconfirmed"
+            text = (
+                f"Stopping{pause_text}" if pause_text else "Stopping after active plans finish..."
+            )
+        elif self._queue_held or pause_text:
+            text = ("Queue held" if self._queue_held else "Queue open") + pause_text
         elif not self._is_running or config is None:
             text = ""
         elif self._live_workers < config.max_workers:
             text = f"Worker limit: {self._live_workers} after active plans finish"
         else:
             text = (
-                f"Running {_plural(self._batch_total_plans, 'plan')} "
-                f"across {_plural(self._live_workers, 'worker')}"
+                f"{_plural(self._batch_total_plans, 'plan')} in batch · "
+                f"{_plural(self._live_workers, 'worker slot')}"
             )
         if self._monitor_footer_status.text() != text:
             self._monitor_footer_status.setText(text)
+
+    def _pause_summary(self) -> str:
+        stages = [
+            job.stage for number in self._batch_plan_numbers
+            if (job := self.plan_model.job_for_plan(number)) is not None
+            and job.state is PlanState.RUNNING
+        ]
+        manual = stages.count(pause.MANUAL_PAUSE_STAGE)
+        if self._queue_held:
+            if not stages:
+                return " · No active solvers"
+            confirmed = sum(stage in pause.PAUSED_STAGES for stage in stages)
+            failed = stages.count(pause.PAUSE_FAILED_STAGE)
+            detail = f" ({manual} manual)" if manual else ""
+            summary = f" · {confirmed} confirmed paused{detail}"
+            if failed:
+                summary += f" · {failed} still running"
+            return f"{summary} · {len(stages) - confirmed - failed} unconfirmed"
+
+        parts = []
+        for stage, label in (
+            (pause.MANUAL_PAUSE_STAGE, "manually paused"),
+            (pause.RESUME_FAILED_STAGE, "still paused after retry"),
+            (pause.PAUSED_STAGE, "still paused"),
+            (pause.RESUMING_STAGE, "resuming"),
+            (pause.PAUSING_STAGE, "pause pending"),
+            (pause.PAUSE_UNCONFIRMED, "pause unconfirmed"),
+            (pause.RESUME_UNCONFIRMED, "resume unconfirmed"),
+            (pause.UNKNOWN_PAUSE_STAGE, "pause state unknown"),
+        ):
+            if count := stages.count(stage):
+                parts.append(f"{count} {label}")
+        if manual or pause.RESUME_FAILED_STAGE in stages:
+            parts.append("Resume in HEC-RAS")
+        return "".join(f" · {part}" for part in parts)
 
     def stop_after_current(self) -> None:
         if not self._is_running or self._stop_requested or self._active_scheduler is None:
@@ -2314,15 +2351,18 @@ class MainWindow(QMainWindow):
             self.plan_model.apply_progress_event(event)
             if self._show_live_progress():
                 self.worker_strip.apply_progress_event(event)
-            if previous_stage != job.stage and (
-                job.state is PlanState.PREPROCESSING
-                or (
-                    job.state is PlanState.RUNNING
-                    and _GEOMETRY_STAGE in (previous_stage, job.stage)
+            if job.stage in _POST_LABELS or (
+                previous_stage != job.stage
+                and (
+                    job.state is PlanState.PREPROCESSING
+                    or _GEOMETRY_STAGE in (previous_stage, job.stage)
+                    or previous_stage in _POST_LABELS
                 )
             ):
                 self._update_batch_progress_bar()
-            elif self._queue_held and previous_stage != job.stage:
+            elif previous_stage != job.stage and (
+                previous_stage in pause.PAUSE_STAGES or job.stage in pause.PAUSE_STAGES
+            ):
                 self._update_monitor_footer()
             return
 
@@ -2395,25 +2435,29 @@ class MainWindow(QMainWindow):
         failed = len(self._batch_failed_plans)
         suffix = f" ({failed} failed)" if failed else ""
         text = f"{done} / {self._batch_total_plans} done{suffix}"
-        geometry = self._batch_geometry_context() if self._show_live_progress() else ""
-        maximum = 0 if geometry else total
+        context = self._batch_processing_context() if self._show_live_progress() else ""
+        maximum = 0 if context else total
         if self.batch_progress_bar.maximum() != maximum:
             self.batch_progress_bar.setRange(0, maximum)
-        if not geometry:
+        if not context:
             self.batch_progress_bar.setValue(min(done, total))
         self.batch_progress_bar.setFormat(text)
-        meta = f"{geometry} · {text}" if geometry else text
+        meta = f"{context} · {text}" if context else text
         self.table_page.monitor_progress_meta.setText(meta)
         self.batch_progress_bar.setAccessibleDescription(meta)
         self._update_monitor_footer()
 
-    def _batch_geometry_context(self) -> str:
+    def _batch_processing_context(self) -> str:
         tags: dict[str, None] = {}
         active: list[PlanJob] = []
+        post: list[PlanJob] = []
         shared = False
         waiting = 0
         for number in self._batch_plan_numbers:
             job = self.plan_model.job_for_plan(number)
+            if job is not None and job.state is PlanState.RUNNING and job.stage in _POST_LABELS:
+                post.append(job)
+                continue
             if job is None or not (
                 job.state is PlanState.PREPROCESSING
                 or (job.state is PlanState.RUNNING and job.stage == _GEOMETRY_STAGE)
@@ -2428,8 +2472,15 @@ class MainWindow(QMainWindow):
                 waiting += 1
             else:
                 active.append(job)
+        post_label = ""
+        if len(post) == 1:
+            pct = post[0].progress_percent
+            value = "" if pct is None else f" {round(pct)}%"
+            post_label = f"{_POST_LABELS[post[0].stage]}{value} (W{post[0].worker_id})"
+        elif post:
+            post_label = f"{len(post)} post-processing"
         if not active and not waiting:
-            return ""
+            return post_label
         geometries = list(tags)
         shown = ", ".join(geometries[:2])
         if len(geometries) > 2:
@@ -2444,6 +2495,8 @@ class MainWindow(QMainWindow):
             context.append(f"{len(active)} active")
         if waiting:
             context.append(f"{waiting} waiting")
+        if post_label:
+            context.append(post_label)
         return " · ".join(context)
 
     def _on_run_error(self, run_gen: int, error_msg: str) -> None:
@@ -2873,6 +2926,8 @@ class MainWindow(QMainWindow):
         # Shell masthead switcher controls lock during execution/loading and unlock on Results.
         self.shell.project_btn.setEnabled(idle)
         self.shell.engine_btn.setEnabled(idle)
+        self.shell.update_btn.setEnabled(idle)
+        self.updates.check_action.setEnabled(idle)
 
         # Dialog & menu controls
         self.project_edit.setEnabled(idle)
@@ -2981,7 +3036,15 @@ class MainWindow(QMainWindow):
         self.act_export_md.setEnabled(can_export)
         self.act_export_json.setEnabled(can_export)
 
+    def _restart_for_update(self) -> None:
+        if not self._is_running and not self._is_loading and self.close():
+            # The waiting launcher starts the new runtime with a fresh environment.
+            QCoreApplication.exit(RESTART_EXIT_CODE)
+
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self.updates.installing:
+            event.ignore()
+            return
         if self._is_running:
             if self._pending_close:
                 event.ignore()

@@ -15,7 +15,6 @@ _DEV_ONLY_PACKAGES = {
     "colorama",
     "iniconfig",
     "macholib",
-    "packaging",
     "pefile",
     "pluggy",
     "pygments",

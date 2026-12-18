@@ -4,6 +4,26 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-18
+
+**Upgrading from v0.1.4 or earlier?** Download `RasParallelRunner.exe` once and point your shortcuts to it. This is the first launcher that can install future stable releases without replacing the EXE. See [updates and rollback](docs/user-guide.md#updates-and-rollback).
+
+### Added
+
+- Runner checks for stable releases in the background and shows **Update available** beside the HEC-RAS selector. Downloads start only when requested. **⋯ → Application** includes a manual check and an option to disable startup checks.
+- Updates are verified and saved in Local AppData. Choose **Restart now** or **Later**. The same EXE opens the updated app offline, repairs missing files and supports one-launch rollback with `--bundled`.
+- On managed PCs, Runner uses Windows certificate and proxy settings first. **Choose ZIP…** accepts an IT-supplied copy of the update after checking it against GitHub's release metadata.
+
+### Changed
+
+- The startup window now stays visible during cache checks, unpacking, verification and application startup until the main window appears.
+
+### Fixed
+
+- Windows builds now bundle Python's matching OpenSSL libraries so another program's DLLs on the build machine cannot break the HTTPS fallback.
+- **Pause all** and **Resume all** now check the native solver state and retry missed clicks. Monitor shows manual HEC-RAS pauses, and **Resume all** leaves them in place.
+- Post-processing and floodplain mapping now show their own progress or a moving bar when HEC-RAS has no current reading, clearing the simulation's 99% and ETA.
+
 ## [0.1.4] - 2026-12-18
 
 ### Fixed

@@ -34,7 +34,7 @@ from ras_parallel_runner.models import (
     PlanStateEvent,
 )
 from ras_parallel_runner.ui.design import tokens
-from ras_parallel_runner.ui.engine_adapter import PAUSE_STAGES, PAUSED_STAGE, RESUMING_STAGE
+from ras_parallel_runner.ui.engine_adapter import PAUSE_STAGES
 from ras_parallel_runner.ui.formatting import (
     DEFAULT_VOL_ERROR_PCT_WARN,
     default_wsel_threshold,
@@ -588,7 +588,7 @@ class PlanTableModel(QAbstractTableModel):
         if col == self.COL_STATUS:
             label = (
                 job.stage
-                if job.state is PlanState.RUNNING and job.stage in {PAUSED_STAGE, RESUMING_STAGE}
+                if job.state is PlanState.RUNNING and job.stage in PAUSE_STAGES
                 else state_display_label(job.state, needs_review=job.needs_review)
             )
             if job.worker_id is not None and is_active_state(job.state):
@@ -701,7 +701,7 @@ class PlanTableModel(QAbstractTableModel):
         if job.needs_review or (
             column == PlanTableModel.COL_STATUS
             and job.state is PlanState.RUNNING
-            and job.stage == PAUSED_STAGE
+            and job.stage in PAUSE_STAGES
         ):
             t = tokens()
             return (t.notice_fg, t.notice_bg)

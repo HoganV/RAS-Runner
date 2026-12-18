@@ -123,11 +123,20 @@ def _check_streams_and_logging() -> dict[str, Any]:
 
 
 def _check_core_dependencies() -> dict[str, Any]:
+    import ssl
+    from http.client import HTTPSConnection
+
     import h5py
     import numpy
     import pandas
     import psutil
     import PySide6
+
+    # urllib can silently omit HTTPS support if the packaged OpenSSL DLLs
+    # are incompatible. Construct a verified TLS context without connecting.
+    context = ssl.create_default_context()
+    assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+    assert callable(HTTPSConnection)
 
     cpu_logical = psutil.cpu_count(logical=True) or 0
     assert cpu_logical >= 1, "psutil returned < 1 logical CPU"
@@ -155,6 +164,7 @@ def _check_core_dependencies() -> dict[str, Any]:
             win32_modules.append(mod.__name__)
 
     return {
+        "openssl": ssl.OPENSSL_VERSION,
         "PySide6": PySide6.__version__,
         "h5py": h5py.__version__,
         "hdf5": h5py.version.hdf5_version,

@@ -7,6 +7,7 @@ import importlib
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import traceback
@@ -30,6 +31,7 @@ _FROZEN_PRELOAD_MODULES: tuple[str, ...] = ("numpy", "h5py", "psutil")
 _DLL_DIR_HANDLES: list[Any] = []
 
 _WINDOWS_PROGRESS_POLL_INTERVAL_SECONDS: float = 0.75
+_FINISHING_SAMPLE = re.compile(r"Unsteady Flow Simulation (?:.* )?(?:9[5-9]|100)\.\d+%$")
 _SAMPLER_JOIN_TIMEOUT_SECONDS: float = 0.05
 _DEFAULT_PROGRESS_READER: Any = object()
 
@@ -181,7 +183,14 @@ class _QueueExecutionCallback:
                         if cleaned != self._last_sampled_line:
                             self._last_sampled_line = cleaned
                             self._emit_bco_text_locked(cleaned)
-            if stop_event.wait(self._poll_interval_seconds):
+            # The handoff to post-processing can be shorter than a normal
+            # sampling interval; sample the transition more closely.
+            interval = self._poll_interval_seconds
+            if isinstance(sample, str) and (
+                _FINISHING_SAMPLE.match(sample) or sample.startswith("Post-Processor")
+            ):
+                interval = min(interval, 0.2)
+            if stop_event.wait(interval):
                 break
 
     def _start_sampler(

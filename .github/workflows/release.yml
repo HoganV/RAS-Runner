@@ -78,7 +78,7 @@ jobs:
             -ExpectedVersion $env:GITHUB_REF_NAME `
             -Clean
 
-      - name: Verify package metadata and record EXE SHA-256
+      - name: Verify package metadata and record EXE and update ZIP SHA-256
         id: exe
         shell: pwsh
         run: |
@@ -95,6 +95,8 @@ jobs:
 
           $hash = (Get-FileHash -LiteralPath "dist\RasParallelRunner.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha256=$hash"
+          $updateHash = (Get-FileHash -LiteralPath "dist\RasParallelRunner-update-win-x64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "update_sha256=$updateHash"
 
       - name: Upload frozen self-test report artifact
         if: always()
@@ -111,6 +113,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           IS_PRERELEASE: ${{ steps.verify_tag.outputs.is_prerelease }}
           EXE_SHA256: ${{ steps.exe.outputs.sha256 }}
+          UPDATE_SHA256: ${{ steps.exe.outputs.update_sha256 }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = "Stop"
@@ -122,12 +125,18 @@ jobs:
             default { throw "Invalid or missing IS_PRERELEASE output: '$($env:IS_PRERELEASE)'." }
           }
           $exePath = "dist\RasParallelRunner.exe"
+          $updatePath = "dist\RasParallelRunner-update-win-x64.zip"
           if ((Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash -ne $env:EXE_SHA256) {
             throw "RasParallelRunner.exe changed after verification."
+          }
+          if ((Get-FileHash -LiteralPath $updatePath -Algorithm SHA256).Hash -ne $env:UPDATE_SHA256) {
+            throw "Update ZIP changed after verification."
           }
 
           $notesTemplate = @'
           Standalone Windows x64 desktop GUI for running multiple independent HEC-RAS plans concurrently in isolated worker workspaces (working-copy output by default, with optional confirmed in-place copy-back), with shared geometry preprocessing, live progress monitoring, post-run HDF QA verification, batch tools, and optional remote execution profiles.
+
+          [What's new in __TAG__](https://github.com/HoganV/RAS-Runner/blob/__TAG__/CHANGELOG.md) · [User guide](https://github.com/HoganV/RAS-Runner/blob/__TAG__/docs/user-guide.md) · [Updates and rollback](https://github.com/HoganV/RAS-Runner/blob/__TAG__/docs/user-guide.md#updates-and-rollback)
 
           ### Requirements
 
@@ -137,26 +146,29 @@ jobs:
 
           ### Windows x64 download
 
-          1. Download and run **`RasParallelRunner.exe`**. No installation, administrator rights or companion folder required.
-          2. First launch prepares a verified runtime in `%LOCALAPPDATA%\RasParallelRunner\runtime`. Later launches reuse it, even if you move the EXE.
-          3. To update, close the app and replace the downloaded EXE. Users upgrading from a ZIP can run the new EXE directly and update their shortcuts. Settings and projects stay in place.
+          - **New users and anyone on v0.1.4 or earlier:** Download and run **`RasParallelRunner.exe`**. No installer, administrator rights or companion folder required. Keep this EXE for future updates.
+          - **Already using v0.1.5 or later?** When Runner offers a newer stable release, click **Update available** beside the HEC-RAS selector. Restart now or later using the same EXE and shortcuts.
+          - **Managed PCs:** The update ZIP is for Runner. If IT provides a copy of the offered update, select it with **Choose ZIP…**. Leave it zipped. Runner needs GitHub release metadata to verify it.
+
+          The startup window shows progress while Runner prepares a verified runtime in `%LOCALAPPDATA%\RasParallelRunner\runtime`. Check the running version under **⋯ → Application → About RAS Parallel Runner**.
 
           Verify the download with `Get-FileHash .\RasParallelRunner.exe -Algorithm SHA256`:
 
           ```text
           __SHA256__  RasParallelRunner.exe
+          __UPDATE_SHA256__  RasParallelRunner-update-win-x64.zip
           ```
 
           This build was verified in CI with solver-free offscreen unit tests and the packaged `--self-test` smoke suite (including frozen `multiprocessing` spawn worker verification). Real HEC-RAS solver validation is performed separately on Windows.
           '@
-          $notes = $notesTemplate.Replace("__SHA256__", $env:EXE_SHA256)
+          $notes = $notesTemplate.Replace("__TAG__", $tag).Replace("__SHA256__", $env:EXE_SHA256).Replace("__UPDATE_SHA256__", $env:UPDATE_SHA256)
           if ($isPrerelease) {
             $prereleaseNotice = '> **Pre-release (`__TAG__`):** This build is published as a GitHub pre-release and does not replace the latest stable release. Validate on disposable model copies before production use.'
             $notes = $prereleaseNotice.Replace("__TAG__", $tag) + "`n`n" + $notes
           }
 
           $ghArgs = @(
-            "release", "create", $tag, $exePath,
+            "release", "create", $tag, $exePath, $updatePath,
             "--verify-tag",
             "--target", $env:GITHUB_SHA,
             "--title", "RAS Parallel Runner $tag",

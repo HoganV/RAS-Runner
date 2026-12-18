@@ -378,6 +378,7 @@ def _fake_worker_bursts_progress(
     msg_queue.put({"kind": "bco_msg", "text": "50% complete"})
     msg_queue.put({"kind": "stage", "stage": "Post-Processor"})
     msg_queue.put({"kind": "bco_msg", "text": "60% complete"})
+    msg_queue.put({"kind": "bco_msg", "text": "Post-Processor 68.3%"})
     msg_queue.put({"kind": "result", "ok": True, "verified": True})
 
 
@@ -980,8 +981,10 @@ def test_plan_runner_unsteady_success_events_and_source_protection(tmp_path: Pat
     assert progress_events[-1].stage == "Completed"
     assert progress_events[-1].percent == 100.0
     assert any(
-        ev.percent is not None and 0.0 < ev.percent < 100.0 for ev in progress_events
+        ev.stage == "Unsteady Flow Simulation" and ev.percent == 50.0 for ev in progress_events
     )
+    post = next(ev for ev in progress_events if ev.stage == "Post-Processor")
+    assert post.percent is None and post.eta_seconds is None
 
     # Source plan file remained completely untouched.
     assert source_plan.read_text(encoding="utf-8") == original_content
@@ -1504,8 +1507,9 @@ def test_plan_runner_throttles_progress_bursts_and_flushes_latest(
         ("Unsteady Flow Simulation", 0.0),
         ("Unsteady Flow Simulation", 10.0),
         ("Unsteady Flow Simulation", 40.0),
-        ("Post-Processor", 50.0),
+        ("Post-Processor", None),
         ("Post-Processor", 60.0),
+        ("Post-Processor", 68.3),
         ("Completed", 100.0),
     ]
     assert any(

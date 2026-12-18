@@ -20,7 +20,9 @@ from typing import TYPE_CHECKING, Any
 
 import psutil
 
+from ras_parallel_runner.engine import _pause_state as stages
 from ras_parallel_runner.engine import hardware
+from ras_parallel_runner.engine._pause_state import PauseRequest, SolverState
 from ras_parallel_runner.engine._win_job import WindowsJobObject
 from ras_parallel_runner.engine._worker_proc import (
     WorkerRequest,
@@ -29,6 +31,7 @@ from ras_parallel_runner.engine._worker_proc import (
 )
 from ras_parallel_runner.engine.progress_parser import (
     _GENERIC_INITIAL_STAGES,
+    _POST_STAGES,
     DEFAULT_BCO_POLL_MAX_BYTES,
     ProgressParser,
     ProgressSnapshot,
@@ -64,7 +67,9 @@ def _isolated_worker(target: Callable[..., None], *args: Any) -> None:
 
 
 def _format_worker_status(plan_tag: str, snap: ProgressSnapshot) -> str:
-    if snap.percent is not None and snap.stage == "Unsteady Flow Simulation":
+    if snap.percent is not None and (
+        snap.stage == "Unsteady Flow Simulation" or snap.stage in _POST_STAGES
+    ):
         return f"{plan_tag}: {snap.stage} ({round(snap.percent)}%)"
     return f"{plan_tag}: {snap.stage}"
 
@@ -138,19 +143,21 @@ class _PlanPause:
         event: threading.Event | None,
         plan_tag: str,
         emit_log: Callable[[str, str], None],
+        cancel: threading.Event,
     ) -> None:
         self.stage: str | None = None
         self._event = event
+        self._cancel = cancel
         self._plan_tag = plan_tag
         self._emit_log = emit_log
         self._launcher: tuple[int, float] | None = None
         self._controller: SolverPause | None = None
         self._control_available = True
         self._next_poll = 0.0
-        self._requested = False
+        self._request = (False, 0)
         self._unconfirmed_since: float | None = None
         self._warned = False
-        self._last_confirmed_paused = False
+        self._last_confirmed: SolverState | None = None
         self._pause_started: float | None = None
         self._paused_seconds = 0.0
 
@@ -192,8 +199,13 @@ class _PlanPause:
         self.stage = None
         self._set_clock_paused(False, time.monotonic())
 
-    def _native_state(self, job: WindowsJobObject, requested: bool) -> bool | None:
-        if requested and self._launcher is not None and self._controller is None:
+    def _current_request(self) -> tuple[bool, int]:
+        if isinstance(self._event, PauseRequest):
+            return self._event.snapshot()
+        return self._event is not None and self._event.is_set(), 0
+
+    def _native_state(self, job: WindowsJobObject) -> SolverState:
+        if self._launcher is not None and self._controller is None:
             if self._control_available:
                 try:
                     # Load native bindings only on the supervisor thread.
@@ -203,53 +215,106 @@ class _PlanPause:
                 except (ImportError, OSError):
                     self._control_available = False
         if self._controller is None:
-            return None if requested else False
+            return SolverState.UNAVAILABLE
+
+        def still_current() -> bool:
+            return (
+                self._event is not None
+                and not self._cancel.is_set()
+                and self._request == self._current_request()
+            )
+
         try:
-            # Keep polling after the event clears to reconcile any late Pause click.
-            return self._controller.update(requested)
+            requested, generation = self._request
+            return self._controller.update(
+                requested, generation=generation, can_click=still_current
+            )
         except OSError:
-            return None
+            return SolverState.UNAVAILABLE
 
     def poll(self, job: WindowsJobObject, now: float) -> None:
         if self._event is None:
             return
         self._next_poll = now + _PAUSE_POLL_INTERVAL_SECONDS
-        requested = self._event.is_set()
-        if requested != self._requested:
-            self._requested = requested
+        request = self._current_request()
+        requested, _ = request
+        request_changed = request != self._request
+        if request_changed:
+            self._request = request
             self._unconfirmed_since = None
             self._warned = False
-            self.stage = None
 
-        confirmed = self._native_state(job, requested)
+        state = self._native_state(job)
         now = time.monotonic()
-        self._set_clock_paused(confirmed is True, now)
-        if confirmed is not None and confirmed != self._last_confirmed_paused:
-            self._last_confirmed_paused = confirmed
-            transition = "Paused" if confirmed else "Resumed"
+        if request != self._current_request():
+            # A slow native call can span multiple UI clicks. Reconcile again
+            # immediately instead of publishing a superseded request.
+            self._next_poll = now
+            return
+        if request_changed:
+            self.stage = None
+        paused = state in (SolverState.PAUSED, SolverState.MANUAL_PAUSE)
+        running = state in (SolverState.RUNNING, SolverState.MANUAL_RESUME)
+        was_paused = self._last_confirmed in (SolverState.PAUSED, SolverState.MANUAL_PAUSE)
+        self._set_clock_paused(paused, now)
+        if (paused and self._last_confirmed != state) or (running and was_paused):
+            transition = "Paused" if paused else "Resumed"
+            if state is SolverState.MANUAL_PAUSE:
+                transition = "Paused manually; resume in HEC-RAS"
+            elif state is SolverState.MANUAL_RESUME:
+                transition = "Resumed manually; queue still held"
             self._emit_log("INFO", f"{self._plan_tag}: {transition} (native solver confirmed).")
+        if paused or running:
+            self._last_confirmed = state
 
-        if confirmed is requested:
+        # Manual changes are observations, not outstanding batch commands.
+        # No dialog is normal during startup, stage handoff and finalization.
+        if (
+            state in (SolverState.MANUAL_PAUSE, SolverState.MANUAL_RESUME)
+            or (paused and requested)
+            or (running and not requested)
+            or (
+                state is SolverState.UNAVAILABLE
+                and not requested
+                and not was_paused
+                and self.stage is None
+            )
+        ):
             self._unconfirmed_since = None
-            self.stage = "Paused" if requested else None
+            self._warned = False
+            if state is SolverState.MANUAL_PAUSE:
+                self.stage = stages.MANUAL_PAUSE_STAGE
+            else:
+                self.stage = stages.PAUSED_STAGE if paused else None
             return
 
-        if requested and self.stage == "Paused":
-            self.stage = "Pause unconfirmed"
-        elif not requested and self.stage is None:
-            self.stage = "Resuming"
         if self._unconfirmed_since is None:
             self._unconfirmed_since = now
-        elif now - self._unconfirmed_since >= _PAUSE_CONFIRMATION_TIMEOUT_SECONDS:
-            self.stage = "Pause unconfirmed" if requested else "Resume unconfirmed"
-            if not self._warned:
-                self._warned = True
-                reason = (
-                    "trusted launcher identity unavailable"
-                    if self._launcher is None
-                    else "native solver control unavailable or did not acknowledge the request"
-                )
-                self._emit_log("WARNING", f"{self._plan_tag}: {self.stage}; {reason}.")
+        expired = now - self._unconfirmed_since >= _PAUSE_CONFIRMATION_TIMEOUT_SECONDS
+        if paused:
+            self.stage = stages.RESUME_FAILED_STAGE
+        elif running:
+            self.stage = stages.PAUSE_FAILED_STAGE
+        elif not requested and (
+            self._last_confirmed is SolverState.MANUAL_PAUSE
+            or (not was_paused and state is SolverState.CONFLICT)
+            or self.stage == stages.UNKNOWN_PAUSE_STAGE
+        ):
+            self.stage = stages.UNKNOWN_PAUSE_STAGE
+        elif expired or state is SolverState.CONFLICT or (
+            was_paused and state is SolverState.UNAVAILABLE
+        ):
+            self.stage = stages.PAUSE_UNCONFIRMED if requested else stages.RESUME_UNCONFIRMED
+        else:
+            self.stage = stages.PAUSING_STAGE if requested else stages.RESUMING_STAGE
+        if expired and not self._warned:
+            self._warned = True
+            reason = (
+                "trusted launcher identity unavailable"
+                if self._launcher is None
+                else "check the HEC-RAS Computations dialog"
+            )
+            self._emit_log("WARNING", f"{self._plan_tag}: {self.stage}; {reason}.")
 
 
 class PlanRunner:
@@ -377,7 +442,7 @@ class PlanRunner:
 
         native_local_worker = sys.platform == "win32" and self._worker_target is worker_main
         pause_event = self._pause_event if native_local_worker else None
-        pause = _PlanPause(pause_event, plan_tag, emit_log)
+        pause = _PlanPause(pause_event, plan_tag, emit_log, cancel)
 
         parser = ProgressParser(
             is_steady=plan.is_steady,
@@ -413,22 +478,21 @@ class PlanRunner:
             if pause.stage is not None:
                 snap = replace(snap, stage=pause.stage, eta_seconds=None)
             rounded_pct = None if percent is None else int(round(percent * 2.0))
-            # Freeze the displayed snapshot while confirmed paused. Keep feeding the
-            # parser so any queued samples are ready to show when the solver resumes.
-            key = (
-                ("Paused", None, "")
-                if snap.stage == "Paused"
-                else (snap.stage, rounded_pct, snap.sim_time)
-            )
+            # A final pre-pause sample may still be in the worker's IPC queue.
+            key = (snap.stage, rounded_pct, snap.sim_time)
             if key == last_progress_key:
                 return
             now = time.monotonic()
             stage_changed = last_progress_key is None or snap.stage != last_progress_key[0]
-            has_sim_progress = snap.stage == "Unsteady Flow Simulation" and (
-                bool(snap.sim_time) or (snap.percent is not None and snap.percent > 0.0)
-            )
+            # An initial clock at 0% must not throttle the first measured step.
+            has_sim_progress = snap.stage == "Unsteady Flow Simulation" and (percent or 0) > 0
             first_sim_progress = has_sim_progress and not has_emitted_sim_progress
-            if not (force or stage_changed or first_sim_progress) and (
+            # Switch between a busy bar and a measured one immediately, even
+            # when a post-processing task lasts less than the throttle window.
+            reading_changed = last_progress_key is not None and (
+                (last_progress_key[1] is None) != (percent is None)
+            )
+            if not (force or stage_changed or first_sim_progress or reading_changed) and (
                 now - last_progress_at < _PROGRESS_INTERVAL_SECONDS
             ):
                 return

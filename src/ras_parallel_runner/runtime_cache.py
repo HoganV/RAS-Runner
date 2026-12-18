@@ -10,6 +10,8 @@ import re
 import shutil
 import stat
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -99,19 +101,29 @@ def _only_bundle_files(folder: Path, files: dict[str, str]) -> bool:
     return True
 
 
+@contextmanager
+def prepare_lock(root: Path) -> Iterator[None]:
+    """Serialize cache cleanup, update publication and the launcher."""
+    # The C# launcher opens this file with FileShare.None while preparing a build.
+    # Closing our stream releases both the share and the inter-GUI byte lock.
+    path = root / ".prepare.lock"
+    if _is_link(path):
+        raise OSError("Unexpected link in the runtime cache.")
+    with path.open("r+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        yield
+
+
 def remove_unused_versions(*, keep_previous: bool = False) -> int:
     """Remove idle builds. The launcher holds each live ready.json against deletion."""
     current = current_runtime()
     if current is None:
         return 0
     removed = 0
-    # The C# launcher opens this file with FileShare.None while preparing a build.
-    # Closing our stream releases both the share and the inter-GUI byte lock.
-    with (current.parent / ".prepare.lock").open("r+b") as lock:
-        if sys.platform == "win32":
-            import msvcrt
-
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    with prepare_lock(current.parent):
         others = [path for path in cached_versions() if path != current]
         for folder in others[1:] if keep_previous else others:
             try:

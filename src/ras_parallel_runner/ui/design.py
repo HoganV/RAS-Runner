@@ -874,6 +874,21 @@ QPushButton:disabled, QToolButton:disabled {{
     border-color: {t.control_border};
 }}
 
+QPushButton#updateAvailable:enabled {{
+    background-color: {t.accent_soft};
+    color: {t.accent_ink};
+    border: 1px solid {t.accent_soft_border};
+    font-weight: 600;
+    font-size: 13px;
+    min-height: 30px;
+    padding: 0px 11px;
+}}
+
+QPushButton#updateAvailable:hover:enabled, QPushButton#updateAvailable:focus:enabled {{
+    background-color: {t.accent_selection};
+    border-color: {t.accent};
+}}
+
 /* Primary: 40px total height, 8px radius */
 QPushButton#primary, QToolButton#primary {{
     background-color: {t.accent};

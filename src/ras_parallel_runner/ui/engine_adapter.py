@@ -17,11 +17,11 @@ from ras_parallel_runner.engine import (
     ras_discovery,
     scheduler,
 )
+from ras_parallel_runner.engine._pause_state import PAUSE_STAGES as PAUSE_STAGES
+from ras_parallel_runner.engine._pause_state import PAUSED_STAGE as PAUSED_STAGE
+from ras_parallel_runner.engine._pause_state import PAUSED_STAGES as PAUSED_STAGES
+from ras_parallel_runner.engine._pause_state import RESUMING_STAGE as RESUMING_STAGE
 from ras_parallel_runner.models import BatchConfig, PlanDescriptor
-
-PAUSED_STAGE = "Paused"
-RESUMING_STAGE = "Resuming"
-PAUSE_STAGES = frozenset({PAUSED_STAGE, RESUMING_STAGE, "Pause unconfirmed", "Resume unconfirmed"})
 
 
 @runtime_checkable

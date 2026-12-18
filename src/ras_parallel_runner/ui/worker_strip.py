@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 
 from ras_parallel_runner.models import PlanProgressEvent, WorkerStatusEvent
 from ras_parallel_runner.ui.design import tokens
-from ras_parallel_runner.ui.engine_adapter import PAUSE_STAGES, PAUSED_STAGE
+from ras_parallel_runner.ui.engine_adapter import PAUSE_STAGES, PAUSED_STAGES
 from ras_parallel_runner.ui.formatting import format_duration
 
 _TRAILING_PERCENT_SUFFIX_RE = re.compile(r"\s+\((\d{1,3})%\)$")
@@ -180,7 +180,7 @@ class WorkerCard(QFrame):
 
     @property
     def paused(self) -> bool:
-        return self._plan_number is not None and self._stage == PAUSED_STAGE
+        return self._plan_number is not None and self._stage in PAUSED_STAGES
 
     def set_progress(self, stage: str, percent: float | None) -> None:
         was_paused = self.paused

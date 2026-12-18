@@ -66,6 +66,8 @@ def test_application_menu_opens_local_folders(application_actions, monkeypatch, 
         "Open application data folder",
         "Open logs folder",
         "Open offline guides",
+        "Check for updates…",
+        "Check for updates on startup",
         "Manage cached versions…",
         "About RAS Parallel Runner",
     ]

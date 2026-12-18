@@ -54,7 +54,7 @@ from PySide6.QtWidgets import (
 
 from ras_parallel_runner.models import ExistingResultStatus, PlanJob, PlanState
 from ras_parallel_runner.ui.design import DesignTokens, tokens
-from ras_parallel_runner.ui.engine_adapter import PAUSE_STAGES, PAUSED_STAGE, RESUMING_STAGE
+from ras_parallel_runner.ui.engine_adapter import PAUSE_STAGES
 from ras_parallel_runner.ui.formatting import (
     existing_result_color,
     format_duration,
@@ -696,10 +696,9 @@ class _PlanCellDelegate(QStyledItemDelegate):
                 job.state, t, needs_review=job.needs_review
             )
             main_label = state_display_label(job.state, needs_review=job.needs_review)
-            if job.state is PlanState.RUNNING and job.stage in {PAUSED_STAGE, RESUMING_STAGE}:
+            if job.state is PlanState.RUNNING and job.stage in PAUSE_STAGES:
                 main_label = job.stage
-                if job.stage == PAUSED_STAGE:
-                    fg, dot_color, halo_color = t.notice_fg, t.notice_fg, None
+                fg, dot_color, halo_color = t.notice_fg, t.notice_fg, None
             worker_suffix = (
                 f" · W{job.worker_id}"
                 if job.worker_id is not None and is_active_state(job.state)
@@ -752,7 +751,8 @@ class _PlanCellDelegate(QStyledItemDelegate):
                     worker_suffix,
                 )
                 return
-            combined = f"{main_label}{worker_suffix}"
+            # Drop a suffix that would show only a separator and ellipsis.
+            combined = main_label if main_label in PAUSE_STAGES else f"{main_label}{worker_suffix}"
         else:
             combined = main_label
 
@@ -1049,9 +1049,13 @@ class _ProgressDelegate(QStyledItemDelegate):
                 )
         elif is_active_state(state) and percent is not None:
             clamped = max(0.0, min(100.0, float(percent)))
-            is_geometry = (
-                state == PlanState.PREPROCESSING or stage_text.casefold() == "geometry preprocessor"
-            )
+            prefix = ""
+            if state == PlanState.PREPROCESSING or stage_text.casefold() == "geometry preprocessor":
+                prefix = "Geometry "
+            elif stage_text == "Post-Processor":
+                prefix = "Post-processing "
+            elif stage_text == "Floodplain Mapping":
+                prefix = "Mapping "
             state_name = state_display_label(state).lower()
             extra_stage = (
                 stage_text
@@ -1062,8 +1066,8 @@ class _ProgressDelegate(QStyledItemDelegate):
                 painter,
                 option.rect,
                 t,
-                left_text=f"{'Geometry ' if is_geometry else ''}{int(round(clamped))}%",
-                right_text=eta_label if is_geometry else eta_label or extra_stage,
+                left_text=f"{prefix}{int(round(clamped))}%",
+                right_text=eta_label if prefix else eta_label or extra_stage,
                 left_color=t.ink,
                 left_font=self._font_primary,
                 fill_fraction=clamped / 100.0,

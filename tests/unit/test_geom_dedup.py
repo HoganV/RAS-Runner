@@ -437,7 +437,7 @@ def _fake_geometry_telemetry_worker(request, msg_queue, start_gate):
 
 def test_geometry_supervisor_expires_unchanged_progress_and_ignores_bco(model, monkeypatch):
     cfg, plans, staged, _ = model
-    monkeypatch.setattr(progress_parser, "_GEOMETRY_PROGRESS_FRESH_SECONDS", 0.3)
+    monkeypatch.setattr(progress_parser, "_SUBSTEP_PROGRESS_FRESH_SECONDS", 0.3)
     monkeypatch.setattr(runner, "_PROGRESS_INTERVAL_SECONDS", 0.02)
     events = []
     runner.PlanRunner(

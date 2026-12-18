@@ -1,6 +1,7 @@
 cff-version: 1.2.0
 message: "If you use RAS Parallel Runner in your work, please cite the software and include the version you used."
 title: RAS Parallel Runner
+version: "0.1.5"
 type: software
 authors:
   - name: HoganV

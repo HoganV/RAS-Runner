@@ -2,9 +2,10 @@
 
 ## Install and HEC-RAS setup
 
-Download `RasParallelRunner.exe` from a [Windows x64 release](https://github.com/HoganV/RAS-Runner/releases)
-and run it from any local folder. The app works offline and needs no installer
-or administrator rights. To verify the download, run
+For a first installation, download **`RasParallelRunner.exe`** from the
+[latest Windows x64 release](https://github.com/HoganV/RAS-Runner/releases/latest).
+Run it from any local folder. You only need the EXE. The app works offline
+and needs no installer or administrator rights. To verify the download, run
 `Get-FileHash .\RasParallelRunner.exe -Algorithm SHA256` in PowerShell from the
 download folder and compare the `Hash` to the SHA-256 in that release's notes.
 
@@ -14,10 +15,11 @@ runner checks TCU status but cannot accept it on your behalf.
 
 ### Runtime cache and application menu
 
-On the first launch of each build, a preparing splash appears while the launcher
-verifies and extracts its embedded PyInstaller one-folder runtime, including
-licenses, notices and offline guides. Each cached build uses about 200 MiB
-under `%LOCALAPPDATA%\RasParallelRunner\runtime\<version>-<hash>`. Allow extra
+The startup window shows progress while the launcher checks the cache, unpacks
+new files, verifies them and opens the app. It stays visible until the main
+window appears. Each cached build includes licenses, notices and offline guides
+and uses about 200 MiB under
+`%LOCALAPPDATA%\RasParallelRunner\runtime\<version>-<hash>`. Allow extra
 space for temporary extraction and for your separate HEC-RAS scratch and outputs.
 Later launches reuse the cache even if you move or rename the downloaded EXE.
 Launching again repairs an incomplete cache. Keep projects, outputs and any
@@ -33,9 +35,47 @@ Open **⋯ → Application** for:
 
 ### Updates and rollback
 
-Close the app before replacing the downloaded EXE with a newer one. To roll
-back, close the app and run an older release EXE; it can recreate its runtime
-if that cache is gone. Point shortcuts at the downloaded EXE, never at the cache.
+**Upgrading from v0.1.4 or earlier?** Download and run `RasParallelRunner.exe`
+from v0.1.5 or later once. Point your shortcuts at that file, never at the
+runtime cache. Earlier EXEs always start their own version.
+
+**Already using v0.1.5 or later?** The EXE is your launcher. You can skip
+releases and keep using that file for future stable updates on this PC.
+
+1. At launch, Runner quietly checks GitHub for a newer stable release. You can
+   start working immediately. When a release is available, **Update available**
+   appears just left of the HEC-RAS selector. Finish any active batch first.
+2. Click the button to see the version, download size and **Release notes**.
+   Choose **Download update** or **Later**. Only the release check is automatic.
+3. Runner verifies the update ZIP against GitHub's SHA-256 and checks its files
+   before saving it in Local AppData. Select **Restart now** to close the project
+   and open the new version, or **Later** to finish your work. Your usual EXE
+   and shortcuts open the new version on the next launch, even offline.
+   If you chose **Later**, click **Restart to update** when you're ready.
+
+The update applies to your Windows account on this PC. The version in the
+EXE's Windows file properties stays the same. To confirm the update, check
+**⋯ → Application → About RAS Parallel Runner** in the running app.
+
+**Managed PCs and offline use.** Under **⋯ → Application**, use **Check for
+updates…** to check manually or turn off **Check for updates on startup**.
+Setting the environment variable `RPR_DISABLE_UPDATE_CHECK=1` disables startup
+checks before the first launch. The check requests public release information
+from `api.github.com`; it sends no project data. Both checks and downloads use
+Windows' certificate and proxy settings first. An interrupted connection can
+retry once using Python HTTPS.
+
+If IT provides `RasParallelRunner-update-win-x64.zip` for the offered version,
+click **Update available → Choose ZIP…** and select the file without extracting
+it. Runner still needs GitHub's release metadata to verify the ZIP. If GitHub
+is unavailable altogether, use the standalone EXE supplied by IT.
+
+**Recovery.** Runner keeps one verified update ZIP for offline repair. If the
+update cannot be prepared, the launcher falls back to its embedded version.
+To use the embedded version for one launch, run `.\RasParallelRunner.exe --bundled`
+in PowerShell, or add `--bundled` to a shortcut's Target after the quoted EXE path.
+For a different version, use that release's EXE (`--bundled` for v0.1.5 or
+later). Your regular shortcut still opens the installed update.
 
 If upgrading from before 0.1.3, just run the new download and replace shortcuts
 that point to the old extracted bundle. You can remove the old ZIP's extracted
@@ -230,15 +270,24 @@ solver.
 
 **Pause all** holds the queue so no new plans start. For local Windows HEC-RAS
 7.0 runs, the Runner requests native **Pause** only when it can match the
-Computations dialog to a solver it owns. Monitor shows **Paused** for each
-worker only after its dialog confirms the pause. A pending request or an
-unsupported worker may still be running while the queue is held. In-flight
-shared geometry preprocessing, verification and publication may finish.
+Computations dialog to a solver it owns. **Queue held** describes dispatch,
+not the state of every solver. Check the worker cards and plan rows:
+
+- **Pausing** and **Resuming** are requests. The Runner checks the native
+  button and computation process before confirming a change. If a click has
+  no effect, it rechecks the target and retries a limited number of times.
+- **Paused** is a confirmed Runner pause. **Paused (manual)** means the
+  computation was paused in HEC-RAS. Resume it in that Computations dialog.
+  If you manually resume a solver during a hold, it can continue while the
+  queue stays held. A new **Pause all** request will include it again.
+- **Unconfirmed** or **Pause state unknown** means the Runner cannot verify
+  the state. If a request fails, check the affected worker’s Computations
+  dialog. In-flight shared geometry preprocessing, verification and
+  publication may finish while the queue is held.
 
 **Resume all** releases the queue and requests native **Resume** for pauses
-initiated by the Runner. The controls in HEC-RAS itself still work manually;
-the Runner does not take ownership of manual pauses. Batch pause is disabled
-for remote runs. Confirmed pause time does not count toward a plan’s maximum
+initiated by the Runner. Batch pause is disabled for remote runs.
+Confirmed pause time does not count toward a plan’s maximum
 runtime, but wall-clock elapsed time keeps running. **Stop after current**
 keeps the queue closed and resumes Runner-paused solvers so active plans can
 finish. **Cancel all now** remains available while paused.
@@ -253,6 +302,11 @@ time steps from computed `.bco` records (never header metadata) or, when availab
 (such as HEC-RAS 7.0 2D runs), readings from the PID-scoped native
 HEC-RAS Computations dialog. Updates can pause between reported steps, and
 steady-flow progress is indeterminate. Each plan’s ETA is an estimate.
+
+**Post-processing** and **Floodplain mapping** clear the simulation ETA.
+Their percentages follow the current HEC-RAS task and can restart when the next
+task starts. When the reading is missing, finished or stale, the bar moves
+without a percentage. The batch count still tracks finished plans.
 
 Click a **W1**, **W2**, or other worker card in **Monitor** to show that worker’s
 assigned plans and log messages. The table updates as new plans are assigned.
