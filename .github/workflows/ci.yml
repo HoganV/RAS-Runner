@@ -74,7 +74,7 @@ jobs:
 
       - name: Upload coverage and pytest reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-windows-py${{ matrix.python-version }}
           path: build/coverage/
