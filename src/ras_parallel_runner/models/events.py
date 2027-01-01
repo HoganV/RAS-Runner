@@ -60,3 +60,4 @@ class CopybackBlockedEvent:
 class BatchFinishedEvent:
     manifest_path: Path | None
     summary: dict[str, int]
+    manifest_error: str | None = None

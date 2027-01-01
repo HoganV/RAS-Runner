@@ -1237,3 +1237,42 @@ def test_smart_skip_override_only_applies_to_one_selection(qapp, tmp_path):
         assert panel.smart_skip_check.isChecked()
     finally:
         win.close()
+
+
+def test_results_offer_retry_only_for_unsaved_final_manifest(qapp, tmp_path):
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "MissingManifest")
+    target = tmp_path / "run_manifest.json"
+    attempts = []
+
+    def retry():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("disk full")
+        target.write_text('{"plans": []}', encoding="utf-8")
+        return target
+
+    def run(sched, emit):
+        sched.retry_manifest = retry
+        emit(PlanFinishedEvent("02", PlanState.COMPLETED, PlanQaMetrics(completion_verified=True)))
+        emit(BatchFinishedEvent(None, {"completed": 1}, manifest_error="file locked"))
+
+    services.scheduler_on_run = run
+    try:
+        _load_project(qapp, win, prj)
+        win._run_only("02")
+        assert win.start_run()
+        _wait_until(qapp, lambda: win._stage == "results")
+        page = win.table_page
+        assert page.manifest_notice.isVisible()
+        assert "file locked" in page.manifest_label.text()
+        assert not win.export_report_btn.isEnabled()
+        page.retry_save_btn.click()
+        assert "disk full" in page.manifest_label.text()
+        assert not win.export_report_btn.isEnabled()
+        page.retry_save_btn.click()
+        assert win._last_manifest_path == target
+        assert win.export_report_btn.isEnabled()
+        assert not page.manifest_notice.isVisible()
+        assert len(services.created_schedulers) == 1
+    finally:
+        win.close()

@@ -22,6 +22,7 @@ import psutil
 
 from ras_parallel_runner import __version__
 from ras_parallel_runner.engine import hardware
+from ras_parallel_runner.engine._copyback import check_unlinked
 from ras_parallel_runner.engine._workspace_fs import (
     _replace_temp_file,
     _unlink_temp_file,
@@ -227,6 +228,7 @@ class ManifestWriter:
         self.path: Path = self._destination / MANIFEST_FILENAME
         self._run_id = uuid.uuid4().hex[:12]
         self._created_at = _utc_now_iso()
+        self._last_snapshot: str | None = None
         self._host = _detect_host_specs()
         self._sha256_cache: dict[tuple[str, int, int], str] = {}
 
@@ -380,9 +382,19 @@ class ManifestWriter:
 
     def write(self) -> None:
         """Atomically write the latest manifest snapshot to ``self.path``."""
-        payload = self.build_payload()
-        serialized = json.dumps(payload, indent=2, allow_nan=False) + "\n"
-        _atomic_write_text(self.path, serialized)
+        self._last_snapshot = None
+        self._last_snapshot = json.dumps(self.build_payload(), indent=2, allow_nan=False) + "\n"
+        _atomic_write_text(self.path, self._last_snapshot)
+
+    def retry_write(self) -> None:
+        """Republish the final snapshot, preserving run identity and recorded hashes."""
+        check_unlinked(self.path)
+        if self.path.exists() and _load_manifest(self.path).get("run_id") != self._run_id:
+            raise ValueError(f"A different run owns {self.path}")
+        if self._last_snapshot is None:
+            self.write()
+        else:
+            _atomic_write_text(self.path, self._last_snapshot)
 
 
 def _load_manifest(manifest_path: Path) -> dict[str, Any]:

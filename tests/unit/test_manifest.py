@@ -519,3 +519,27 @@ def test_qa_traceability_and_legacy_manifests(tmp_path, unit):
     assert f"Max WSEL Err ({expected})" in report
     assert f"wsel_warn=`0.1 {expected}`" in report
     assert f"**Runner version:** `{row['runner_version']}`" in report
+
+
+def test_retry_writes_original_snapshot_and_protects_other_runs(tmp_path, monkeypatch):
+    cfg = _make_config(tmp_path)
+    job = _make_job("01")
+    writer = ManifestWriter(cfg, tmp_path / "work", [job])
+    writer.write()
+    job.state = PlanState.FAILED
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise OSError("locked")
+
+        patch.setattr(manifest_mod, "_atomic_write_text", fail)
+        with pytest.raises(OSError, match="locked"):
+            writer.write()
+    job.state = PlanState.QUEUED
+    writer.retry_write()
+    assert json.loads(writer.path.read_text("utf-8"))["plans"][0]["state"] == "failed"
+    other = ManifestWriter(cfg, writer.path.parent, [job])
+    other.write()
+    before = writer.path.read_bytes()
+    with pytest.raises(ValueError, match="different run"):
+        writer.retry_write()
+    assert writer.path.read_bytes() == before

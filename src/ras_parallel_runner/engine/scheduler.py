@@ -80,6 +80,7 @@ class ManifestWriterProtocol(Protocol):
     path: Path
 
     def write(self) -> None: ...
+    def retry_write(self) -> None: ...
 
 
 TcuChecker = Callable[[Path, str], tuple[bool, str]]
@@ -282,6 +283,8 @@ class BatchScheduler:
         self._workspace: WorkspaceManagerProtocol | None = None
         self._manifest_writer: ManifestWriterProtocol | None = None
         self._last_manifest_write_ok = False
+        self._manifest_error: str | None = None
+        self._retrying_manifest = False
 
     @property
     def config(self) -> BatchConfig:
@@ -1541,16 +1544,43 @@ class BatchScheduler:
         except Exception as exc:
             with self._lock:
                 self._last_manifest_write_ok = False
+                self._manifest_error = str(exc) or type(exc).__name__
             self._log("ERROR", f"Failed to write run manifest: {exc}")
         else:
             with self._lock:
                 self._last_manifest_write_ok = True
+                self._manifest_error = None
+
+    def retry_manifest(self) -> Path:
+        """Retry only a failed final save, after all asynchronous writes have drained."""
+        with self._lock:
+            writer = self._manifest_writer
+            if (
+                writer is None or not self._batch_finished_emitted
+                or self._manifest_error is None or self._retrying_manifest
+            ):
+                raise RuntimeError("No failed final manifest is available to retry.")
+            self._retrying_manifest = True
+        try:
+            writer.retry_write()
+            if not writer.path.is_file():
+                raise OSError(f"Run manifest is missing: {writer.path}")
+            with self._lock:
+                self._last_manifest_write_ok = True
+                self._manifest_error = None
+            return writer.path
+        finally:
+            with self._lock:
+                self._retrying_manifest = False
 
     def _finish_batch(self) -> BatchFinishedEvent:
         manifest_path = self.manifest_path
         with self._lock:
+            if self._manifest_writer is not None and manifest_path is None:
+                self._manifest_error = self._manifest_error or "Final manifest file is missing."
             event = BatchFinishedEvent(
-                manifest_path=manifest_path, summary=_build_summary(self._jobs)
+                manifest_path=manifest_path, summary=_build_summary(self._jobs),
+                manifest_error=self._manifest_error,
             )
             if self._batch_finished_emitted:
                 return event

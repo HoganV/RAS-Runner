@@ -270,6 +270,10 @@ class FakeManifestWriter:
                 self._active -= 1
 
 
+    def retry_write(self) -> None:
+        self.write()
+
+
 class FakeRunner:
     """Configurable fake ``PlanRunnerProtocol``."""
 
@@ -1713,6 +1717,12 @@ def test_final_manifest_write_failure_returns_none_not_partial_path(tmp_path: Pa
     assert mf_box[0].path.is_file()
     assert res.manifest_path is None
     assert sched.manifest_path is None
+    assert "Simulated manifest failure" in res.manifest_error
+    assert sched.retry_manifest() == mf_box[0].path
+    assert sched.manifest_path == mf_box[0].path
+    assert mf_box[0].calls == 4
+    with pytest.raises(RuntimeError, match="No failed final"):
+        sched.retry_manifest()
     assert any(
         ev.level == "ERROR" and "manifest" in ev.text.lower()
         for ev in events.of_type(LogEvent)

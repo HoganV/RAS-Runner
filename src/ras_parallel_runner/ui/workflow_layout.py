@@ -320,6 +320,21 @@ class TableStagePage(QWidget):
             rc_top.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
         rc_layout.addLayout(rc_top)
 
+        self.manifest_notice = QFrame(self.results_card)
+        self.manifest_notice.setObjectName("notice")
+        notice = QHBoxLayout(self.manifest_notice)
+        notice.setContentsMargins(12, 6, 8, 6)
+        self.manifest_icon = QLabel(self.manifest_notice)
+        self.manifest_label = ElidingLabel("", self.manifest_notice)
+        self.retry_save_btn = QPushButton("Retry saving", self.manifest_notice)
+        self.retry_save_btn.setObjectName("secondary")
+        self.retry_save_btn.setAccessibleName("Retry saving the final run manifest")
+        notice.addWidget(self.manifest_icon)
+        notice.addWidget(self.manifest_label, 1)
+        notice.addWidget(self.retry_save_btn)
+        self.manifest_notice.hide()
+        rc_layout.addWidget(self.manifest_notice)
+
         rc_actions = QHBoxLayout()
         rc_actions.setContentsMargins(0, 0, 0, 0)
         rc_actions.setSpacing(6)
@@ -515,6 +530,9 @@ class TableStagePage(QWidget):
             self.warnings_label,
             self.warnings_icon,
             is_error=self._warning_is_error,
+        )
+        _style_notice(
+            self.manifest_notice, self.manifest_label, self.manifest_icon, is_error=True
         )
         _style_metric_pill(self.pill_warnings, t.notice_bg, t.notice_border, t.notice_fg)
         _style_metric_pill(self.pill_failed, t.danger_bg, t.danger_border, t.danger_fg)

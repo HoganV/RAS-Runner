@@ -80,6 +80,7 @@ from ras_parallel_runner.ui.engine_adapter import (
     RasInstallationLike,
     SchedulerLike,
 )
+from ras_parallel_runner.ui.file_task import run_file_task
 from ras_parallel_runner.ui.formatting import (
     format_component_tag,
     format_duration,
@@ -360,6 +361,8 @@ class MainWindow(QMainWindow):
         self._batch_had_error: bool = False
         self._copyback_blocked: str = ""
         self._last_manifest_path: Path | None = None
+        self._unsaved_run: SchedulerLike | None = None
+        self._manifest_error: str | None = None
         self._last_batch_config: BatchConfig | None = None
         self._live_workers = 0
 
@@ -532,6 +535,7 @@ class MainWindow(QMainWindow):
         self.open_dest_btn.clicked.connect(self._open_results_dest_folder)
         self.open_in_ras_btn.clicked.connect(self._open_results_in_hec_ras)
         self.qa_details_btn.clicked.connect(self._open_selected_qa_dialog)
+        self.table_page.retry_save_btn.clicked.connect(self._retry_manifest_save)
         self.resume_unfinished_btn.clicked.connect(self._resume_unfinished)
 
         self.plan_model.selection_changed.connect(self._on_selection_changed)
@@ -1474,6 +1478,8 @@ class MainWindow(QMainWindow):
             save_preferences(self.resource_panel, self._user_preferred_exe)
         self._is_loading = False
         self._snapshot = snapshot
+        self._unsaved_run = None
+        self._manifest_error = None
         self._loaded_prj_path = snapshot.project_prj
         self._project_path_dirty = False
         self._reload_required = False
@@ -2137,6 +2143,8 @@ class MainWindow(QMainWindow):
         self._last_batch_config = config
         self._live_workers = config.max_workers
         self._last_manifest_path = None
+        self._unsaved_run = None
+        self._manifest_error = None
         self._is_running = True
         self._queue_held = False
         self._stop_requested = False
@@ -2403,7 +2411,10 @@ class MainWindow(QMainWindow):
             self._batch_finished_received = True
             self._queue_held = False
             self.worker_strip.reset_all()
-            if event.manifest_path is not None:
+            if event.manifest_error:
+                self._unsaved_run = self._active_scheduler
+                self._manifest_error = event.manifest_error
+            elif event.manifest_path is not None:
                 self._last_manifest_path = event.manifest_path
             summary_parts = [f"{k}: {v}" for k, v in sorted(event.summary.items()) if v]
             summary_str = ", ".join(summary_parts) if summary_parts else "no summary counts"
@@ -2411,7 +2422,10 @@ class MainWindow(QMainWindow):
                 f"Batch finished ({summary_str})."
                 + (f" Manifest: {event.manifest_path}" if event.manifest_path else "")
             )
-            self.statusBar().showMessage(f"Batch complete — {summary_str}")
+            if self._manifest_error:
+                self.statusBar().showMessage("Final manifest not saved. Retry saving in Results.")
+            else:
+                self.statusBar().showMessage(f"Batch complete — {summary_str}")
             self._update_batch_progress_bar()
             self._update_controls_state()
 
@@ -2603,6 +2617,26 @@ class MainWindow(QMainWindow):
         self.plan_model.tick_elapsed()
         self.worker_strip.tick()
 
+    def _retry_manifest_save(self) -> None:
+        if not self._unsaved_run or self._stage != "results" or self._is_running:
+            return
+        try:
+            path = run_file_task(
+                self, "Saving the final run manifest…", self._unsaved_run.retry_manifest
+            )
+        except Exception as exc:
+            self._manifest_error = str(exc) or type(exc).__name__
+            self.log_console.append_info(f"Manifest retry failed: {exc}", level="ERROR")
+            self.statusBar().showMessage(f"Manifest still unsaved — {exc}")
+        else:
+            self._last_manifest_path = path
+            self._unsaved_run = None
+            self._manifest_error = None
+            self.log_console.append_info(f"Final run manifest saved to {path}")
+            self.statusBar().showMessage(f"Manifest saved — {path}")
+        self._refresh_results_summary()
+        self._update_controls_state()
+
     def _refresh_results_summary(self) -> None:
         completed = warnings = failed = cancelled = skipped = skipped_with_warnings = 0
         for plan_num in self._batch_plan_numbers:
@@ -2629,7 +2663,14 @@ class MainWindow(QMainWindow):
             skipped=skipped,
             skipped_with_warnings=skipped_with_warnings,
         )
-        if self._last_manifest_path is not None and self._last_manifest_path.is_file():
+        self.table_page.manifest_notice.setVisible(bool(self._manifest_error))
+        if self._manifest_error:
+            message = f"Final manifest not saved. Reports unavailable. {self._manifest_error}"
+            self.table_page.manifest_label.setText(message)
+            self.table_page.manifest_label.setToolTip(message)
+            self._results_footer_status.setText("Manifest unsaved")
+            self._results_footer_status.setToolTip(self._manifest_error)
+        elif self._last_manifest_path is not None and self._last_manifest_path.is_file():
             self._results_footer_status.setText(f"Manifest: {self._last_manifest_path.name}")
             self._results_footer_status.setToolTip(str(self._last_manifest_path))
         elif self._last_batch_config is not None and self._last_batch_config.dest_folder:
