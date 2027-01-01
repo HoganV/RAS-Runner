@@ -18,7 +18,6 @@ from ras_parallel_runner.models import (
     PlanFinishedEvent,
     PlanQaMetrics,
     PlanState,
-    PlanStateEvent,
 )
 from ras_parallel_runner.ui import main_window as mw_mod
 from ras_parallel_runner.ui.main_window import (
@@ -98,26 +97,18 @@ def _run_batch(
         for plan in sched.plans:
             state = plan_states.get(plan.plan_number, PlanState.COMPLETED)
             summary[state.value] = summary.get(state.value, 0) + 1
-            if state is PlanState.SKIPPED:
-                emit(
-                    PlanStateEvent(
-                        plan_number=plan.plan_number,
-                        state=PlanState.SKIPPED,
-                        worker_id=None,
-                        message="Smart skipped (existing complete HDF)",
-                    )
+            emit(
+                PlanFinishedEvent(
+                    plan_number=plan.plan_number,
+                    state=state,
+                    metrics=PlanQaMetrics(
+                        completion_verified=state in {
+                            PlanState.COMPLETED, PlanState.COMPLETED_WITH_WARNINGS,
+                            PlanState.SKIPPED,
+                        }
+                    ),
                 )
-            else:
-                emit(
-                    PlanFinishedEvent(
-                        plan_number=plan.plan_number,
-                        state=state,
-                        metrics=PlanQaMetrics(
-                            completion_verified=state
-                            in {PlanState.COMPLETED, PlanState.COMPLETED_WITH_WARNINGS}
-                        ),
-                    )
-                )
+            )
         if emit_finished:
             emit(BatchFinishedEvent(summary=summary, manifest_path=None))
 
@@ -631,3 +622,47 @@ def test_pyinstaller_dll_reset_noop_when_not_frozen_or_unset(
     with _reset_frozen_dll_search_path():
         pass
     assert set_calls == []
+
+
+@pytest.mark.parametrize("mode", list(OutputMode))
+def test_no_verified_output_cannot_open_old_results(qapp, tmp_path, monkeypatch, mode):
+    win, services, *_ = _setup_loaded_window(qapp, tmp_path)
+    try:
+        _set_output_mode(win, mode)
+        monkeypatch.setattr(win, "_confirm_copyback", lambda config: True)
+        _run_batch(qapp, win, services, plan_states={"01": PlanState.FAILED})
+        assert not win.open_in_ras_btn.isEnabled()
+        assert "verified" in win.open_in_ras_btn.toolTip()
+        job = win.plan_model.job_for_plan("01")
+        job.state = PlanState.COMPLETED
+        assert win._resolve_open_in_ras_target()[1] is None
+        job.state = PlanState.SKIPPED
+        assert win._resolve_open_in_ras_target()[1] is None
+    finally:
+        win.close()
+
+
+@pytest.mark.parametrize(
+    ("states", "expected"),
+    [
+        ({"01": PlanState.CANCELLED}, ["01"]),
+        ({"01": PlanState.FAILED, "02": PlanState.COMPLETED_WITH_WARNINGS,
+          "03": PlanState.CANCELLED, "04": PlanState.SKIPPED}, ["01", "03"]),
+    ],
+)
+def test_resume_unfinished_uses_new_working_copy(qapp, tmp_path, states, expected):
+    win, services, *_ = _setup_loaded_window(qapp, tmp_path)
+    try:
+        prev = _run_batch(qapp, win, services, plan_states=states)
+        assert win.resume_unfinished_btn.isVisible()
+        win.resume_unfinished_btn.click()
+        assert win._stage == "setup"
+        assert win.plan_model.selected_plan_numbers() == expected
+        panel = win.resource_panel
+        assert panel.dest_folder() != prev
+        assert panel.output_mode == OutputMode.WORKING_COPY
+        assert panel.preferred_smart_skip and not panel.smart_skip_check.isChecked()
+        win.back_btn.click()
+        assert panel.smart_skip_check.isChecked()
+    finally:
+        win.close()

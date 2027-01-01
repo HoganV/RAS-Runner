@@ -518,6 +518,8 @@ class ResourcePanel(QFrame):
 
         self.smart_skip_check = QCheckBox("Skip plans with up-to-date results", left_card)
         self.smart_skip_check.setChecked(True)
+        self._smart_skip_overridden = False
+        self.smart_skip_check.toggled.connect(self._smart_skip_changed)
         self.smart_skip_check.setToolTip(
             "Skip plans whose existing HDF is already verified and newer than inputs"
         )
@@ -991,6 +993,23 @@ class ResourcePanel(QFrame):
             self._budget_notice.setVisible(False)
 
         self._refresh_resource_bars()
+
+    @property
+    def preferred_smart_skip(self) -> bool:
+        """A one-run override must never be saved as a user preference."""
+        return self._smart_skip_overridden or self.smart_skip_check.isChecked()
+
+    def _smart_skip_changed(self) -> None:
+        self._smart_skip_overridden = False
+
+    def disable_smart_skip_once(self) -> None:
+        if self.smart_skip_check.isChecked():
+            self.smart_skip_check.setChecked(False)
+            self._smart_skip_overridden = True
+
+    def restore_smart_skip(self) -> None:
+        if self._smart_skip_overridden:
+            self.smart_skip_check.setChecked(True)
 
     def set_project_context(self, project_prj: Path, *, is_metric: bool) -> None:
         """Update suggested sibling destination and unit-aware WSEL default on project load."""

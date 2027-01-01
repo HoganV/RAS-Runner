@@ -81,6 +81,7 @@ class BatchConfig:
     ram_per_worker_gb: float = 3.0
     # Experiments execute a disposable snapshot; retain the baseline for provenance.
     experiment_source_prj: Path | None = None
+    project_units: str | None = None  # WSEL length unit, "m" or "ft" if known.
 
     def __post_init__(self) -> None:
         if self.max_workers < 1:

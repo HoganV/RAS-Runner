@@ -85,6 +85,7 @@ from ras_parallel_runner.ui.formatting import (
     format_duration,
     is_active_state,
     is_terminal_state,
+    wsel_unit_label,
 )
 from ras_parallel_runner.ui.icons import icon
 from ras_parallel_runner.ui.log_console import LogConsole
@@ -499,7 +500,7 @@ class MainWindow(QMainWindow):
         self.qa_details_btn = self.table_page.qa_details_btn
         self.export_report_btn = self.table_page.export_report_btn
         self.export_report_menu = self.table_page.export_report_menu
-        self.retry_failed_btn = self.table_page.retry_failed_btn
+        self.resume_unfinished_btn = self.table_page.resume_unfinished_btn
 
         # Programmatic helper buttons matching More-menu shortcuts without toolbar clutter.
         self.select_stale_btn = QPushButton("Stale / Missing", self.table_page)
@@ -531,7 +532,7 @@ class MainWindow(QMainWindow):
         self.open_dest_btn.clicked.connect(self._open_results_dest_folder)
         self.open_in_ras_btn.clicked.connect(self._open_results_in_hec_ras)
         self.qa_details_btn.clicked.connect(self._open_selected_qa_dialog)
-        self.retry_failed_btn.clicked.connect(self._retry_failed_plans)
+        self.resume_unfinished_btn.clicked.connect(self._resume_unfinished)
 
         self.plan_model.selection_changed.connect(self._on_selection_changed)
         self.plan_filter_edit.textChanged.connect(self._on_plan_filter_changed)
@@ -863,6 +864,8 @@ class MainWindow(QMainWindow):
             return
         prev_stage = self._stage
         self._stage = stage
+        if stage in {"plans", "results"}:
+            self.resource_panel.restore_smart_skip()
         if stage != "monitor":
             self.worker_strip.clear_selection()
             self.plan_proxy.set_worker_filter(None)
@@ -1658,6 +1661,8 @@ class MainWindow(QMainWindow):
         self.resource_panel.set_selection(self._ordered_selected_descriptors())
 
     def _on_selection_changed(self, selected: int, total: int) -> None:
+        if self._stage == "plans":
+            self.resource_panel.restore_smart_skip()
         self.selection_count_label.setText(f"Selected: {selected} / {total}")
         self._plans_footer_hint.setVisible(selected == 0 and total > 0)
         self.run_btn.setText(f"Run selected ({selected})")
@@ -1808,7 +1813,7 @@ class MainWindow(QMainWindow):
         if self._is_running or self._is_loading or self._stage != "plans":
             return
         self.plan_model.select_plan_numbers([number])
-        self.resource_panel.smart_skip_check.setChecked(False)
+        self.resource_panel.disable_smart_skip_once()
         self._go_to_setup()
 
     def _queue_action(self, number: str, *, move: bool = False) -> None:
@@ -2022,6 +2027,7 @@ class MainWindow(QMainWindow):
         adv = panel.advanced_settings
         return BatchConfig(
             project_prj=self._snapshot.project_prj,
+            project_units=wsel_unit_label(self._snapshot.is_metric),
             ras_exe=inst.exe,
             ras_version=inst.version,
             selected_plans=[desc.plan_number for desc in selected_descriptors],
@@ -2688,6 +2694,16 @@ class MainWindow(QMainWindow):
 
         project_prj = Path(cfg.project_prj)
         all_smart_skipped = all(job.state is PlanState.SKIPPED for job in jobs)
+        if all_smart_skipped:
+            verified = all(job.qa.completion_verified for job in jobs)
+        else:
+            verified = any(
+                job.state in {PlanState.COMPLETED, PlanState.COMPLETED_WITH_WARNINGS}
+                and job.qa.completion_verified
+                for job in jobs
+            )
+        if not verified:
+            return (None, None, "No verified results are available from this batch.")
         if all_smart_skipped or cfg.output_mode is OutputMode.IN_PLACE:
             target_prj = project_prj
         elif cfg.output_mode is OutputMode.WORKING_COPY:
@@ -2731,25 +2747,30 @@ class MainWindow(QMainWindow):
         self.log_console.append_info(f"Opened project in HEC-RAS: {target_prj}")
         self.statusBar().showMessage(f"Opening {target_prj.name} in HEC-RAS...")
 
-    def _retry_failed_plans(self) -> None:
-        if self._is_running or self._is_loading or self._snapshot is None:
-            return
-        retry_ids = [
-            plan_num
-            for plan_num in self._batch_plan_numbers
-            if (job := self.plan_model.job_for_plan(plan_num)) is not None
-            and job.state is PlanState.FAILED
+    def _unfinished_plans(self) -> list[str]:
+        return [
+            number
+            for number in self._batch_plan_numbers
+            if (job := self.plan_model.job_for_plan(number)) is not None
+            and job.state in {PlanState.FAILED, PlanState.CANCELLED}
         ]
+
+    def _resume_unfinished(self) -> None:
+        if (
+            self._stage != "results" or self._is_running or self._is_loading
+            or self._snapshot is None or self._project_path_dirty or self._reload_required
+        ):
+            return
+        retry_ids = self._unfinished_plans()
         if not retry_ids:
             return
-        matched, _ = self.plan_model.select_plan_numbers(retry_ids)
-        if matched:
-            self.resource_panel.regenerate_sibling_dest()
-            self.resource_panel.smart_skip_check.setChecked(False)
-            self.statusBar().showMessage(
-                f"Prepared retry for {_plural(len(matched), 'failed plan')}."
-            )
-            self._set_stage("setup")
+        self.plan_model.select_plan_numbers(retry_ids)
+        self.resource_panel.regenerate_sibling_dest()
+        self.resource_panel.disable_smart_skip_once()
+        self._set_stage("setup")
+        self.statusBar().showMessage(
+            f"Prepared {_plural(len(retry_ids), 'unfinished plan')} for a fresh run."
+        )
 
     # ------------------------------------------------------------------
     # Previous Manifest Retry & CSV / Markdown Export
@@ -2821,7 +2842,6 @@ class MainWindow(QMainWindow):
         self._last_manifest_path = manifest_path
         matched, missing = self.plan_model.select_plan_numbers(plan_numbers)
         self.resource_panel.regenerate_sibling_dest()
-        self.resource_panel.smart_skip_check.setChecked(False)
 
         matched_tags = ", ".join(f"p{p}" for p in matched)
         msg = f"Manifest retry: selected {_plural(len(matched), 'plan')} ({matched_tags})."
@@ -2835,6 +2855,7 @@ class MainWindow(QMainWindow):
             self._set_stage("plans")
         else:
             self._update_controls_state()
+        self.resource_panel.disable_smart_skip_once()
         return True
 
     def _prompt_export_csv(self) -> None:
@@ -2988,12 +3009,10 @@ class MainWindow(QMainWindow):
             else ras_reason.replace("\n", " ")
         )
 
-        has_retryable_failures = any(
-            (job := self.plan_model.job_for_plan(num)) is not None
-            and job.state is PlanState.FAILED
-            for num in self._batch_plan_numbers
+        self.resume_unfinished_btn.setEnabled(
+            idle and not self._project_path_dirty and not self._reload_required
+            and bool(self._unfinished_plans())
         )
-        self.retry_failed_btn.setEnabled(idle and has_retryable_failures)
 
         self.queue_order_combo.setEnabled(idle)
         self.resource_panel.set_controls_enabled(idle)

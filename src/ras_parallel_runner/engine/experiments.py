@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Literal
 
 from ras_commander import RasPrj
 
+from ras_parallel_runner import __version__
 from ras_parallel_runner.engine import manifest
 from ras_parallel_runner.engine._workspace_fs import (
     is_link_or_junction,
@@ -765,6 +766,7 @@ class ExperimentRunner:
             config,
             project_prj=project,
             experiment_source_prj=result.project_prj,
+            project_units=result.project_units,
             selected_plans=list(result.plans),
             output_mode=OutputMode.WORKING_COPY,
             dest_folder=dest,
@@ -811,6 +813,7 @@ class ExperimentRunner:
             report.path,
             {
                 "version": 1,
+                "runner_version": __version__,
                 "ras_version": self._config.ras_version,
                 "ras_exe": self._config.ras_exe,
                 "template": self._sweep.to_dict() if self._sweep is not None else None,

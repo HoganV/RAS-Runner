@@ -20,6 +20,7 @@ from typing import Any
 
 import psutil
 
+from ras_parallel_runner import __version__
 from ras_parallel_runner.engine import hardware
 from ras_parallel_runner.engine._workspace_fs import (
     _replace_temp_file,
@@ -74,6 +75,8 @@ _CSV_COLUMNS = (
     "output_hdf_size_bytes",
     "output_hdf_sha256",
     "retained_worker_dir",
+    "wsel_unit",
+    "runner_version",
 )
 
 
@@ -337,6 +340,8 @@ class ManifestWriter:
             project["experiment_source_prj"] = str(cfg.experiment_source_prj)
         return {
             "schema_version": SCHEMA_VERSION,
+            "runner_version": __version__,
+            "wsel_unit": cfg.project_units,
             "run_id": self._run_id,
             "timestamp": now_iso,
             "created_at": self._created_at,
@@ -532,6 +537,12 @@ def export_json(manifest_path: Path, output_path: Path) -> None:
     _atomic_write_text(out, text)
 
 
+def _report_metadata(data: dict[str, Any]) -> tuple[str, str]:
+    # Do not attribute a legacy run to the version exporting it today.
+    unit = data.get("wsel_unit")
+    return unit if unit in ("ft", "m") else "unknown", str(data.get("runner_version") or "unknown")
+
+
 def export_csv(manifest_path: Path, output_path: Path) -> None:
     """Export per-plan run summary and QA metrics from ``manifest_path`` to CSV."""
     out = _validate_export_output_path(manifest_path, output_path)
@@ -552,8 +563,10 @@ def export_csv(manifest_path: Path, output_path: Path) -> None:
             tmp_path = Path(handle.name)
             writer = csv.DictWriter(handle, fieldnames=list(_CSV_COLUMNS))
             writer.writeheader()
+            unit, version = _report_metadata(data)
             for record in data["plans"]:
                 row = {col: _csv_cell(record.get(col)) for col in _CSV_COLUMNS}
+                row.update(wsel_unit=unit, runner_version=_csv_cell(version))
                 writer.writerow(row)
             handle.flush()
             os.fsync(handle.fileno())
@@ -594,6 +607,7 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
     settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
     summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
     plans: list[dict[str, Any]] = data["plans"]
+    unit, version = _report_metadata(data)
     volume_limit = _finite_float_or_none(settings.get("max_vol_error_pct_warn"))
     wsel_limit = _finite_float_or_none(settings.get("max_wsel_error_warn"))
 
@@ -602,6 +616,7 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
         "",
         "## Run Metadata",
         "",
+        f"- **Runner version:** `{_md_escape(version)}`",
         f"- **Run ID:** `{data.get('run_id', '--')}`",
         f"- **Schema Version:** `{data.get('schema_version', '--')}`",
         f"- **Timestamp (UTC):** `{data.get('updated_at') or data.get('timestamp') or '--'}`",
@@ -624,7 +639,7 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
             f"backend=`{settings.get('execution_backend', 'local')}`, "
             f"affinity=`{settings.get('affinity_mode', '--')}`, "
             f"vol_warn=`{format_limit(volume_limit) if volume_limit is not None else '--'}%`, "
-            f"wsel_warn=`{format_limit(wsel_limit) if wsel_limit is not None else '--'}`"
+            f"wsel_warn=`{format_limit(wsel_limit) if wsel_limit is not None else '--'} {unit}`"
         ),
         "",
         "## Batch Summary",
@@ -644,7 +659,7 @@ def export_markdown(manifest_path: Path, output_path: Path) -> None:
         (
             "| Plan | Title | Type | State | Verified | Wall (s) | Solver (s) | "
             "GeomPre (s) | Unsteady (s) | Post (s) | Max iterations | Vol Err (%) | "
-            "Max WSEL Err | Warnings | Errors | Summary |"
+            f"Max WSEL Err ({unit}) | Warnings | Errors | Summary |"
         ),
         "| --- | --- | --- | --- | --- |" + " ---: |" * 10 + " --- |",
     ]

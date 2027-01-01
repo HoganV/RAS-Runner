@@ -207,7 +207,7 @@ def save_preferences(panel: ResourcePanel, ras_exe: Path | None, path: Path | No
             "max_vol_error_pct_warn": settings.max_vol_error_pct_warn,
             "wsel_thresholds": thresholds,
             "keep_failed": panel.keep_failed_check.isChecked(),
-            "smart_skip": panel.smart_skip_check.isChecked(),
+            "smart_skip": panel.preferred_smart_skip,
             "compute_sha256": settings.compute_sha256,
             "dedup_check": panel.dedup_check.isChecked(),
         }

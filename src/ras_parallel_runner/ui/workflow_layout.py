@@ -349,16 +349,16 @@ class TableStagePage(QWidget):
         self.export_report_btn.clicked.connect(self._popup_export_report_menu)
         rc_actions.addWidget(self.export_report_btn)
 
-        self.retry_failed_btn = QPushButton("Retry failed", self.results_card)
-        self.retry_failed_btn.setObjectName("secondary")
-        self.retry_failed_btn.setIconSize(QSize(15, 15))
-        self.retry_failed_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.retry_failed_btn.setVisible(False)
-        self.retry_failed_btn.setAccessibleName("Retry failed plans from this run")
-        self.retry_failed_btn.setToolTip(
-            "Select only failed plans from this run and configure a fresh output folder"
+        self.resume_unfinished_btn = QPushButton("Resume unfinished", self.results_card)
+        self.resume_unfinished_btn.setObjectName("secondary")
+        self.resume_unfinished_btn.setIconSize(QSize(15, 15))
+        self.resume_unfinished_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.resume_unfinished_btn.setVisible(False)
+        self.resume_unfinished_btn.setAccessibleName("Resume unfinished plans from this run")
+        self.resume_unfinished_btn.setToolTip(
+            "Review failed and cancelled plans in Setup with a fresh working copy"
         )
-        rc_actions.addWidget(self.retry_failed_btn)
+        rc_actions.addWidget(self.resume_unfinished_btn)
 
         rc_layout.addLayout(rc_actions)
         self.results_card.setVisible(False)
@@ -506,7 +506,7 @@ class TableStagePage(QWidget):
             (self.open_dest_btn, "folder-open", t.ink_secondary, 15),
             (self.qa_details_btn, "info", t.ink_secondary, 15),
             (self.export_report_btn, "chevron-down", t.ink_secondary, 14),
-            (self.retry_failed_btn, "refresh", t.ink_secondary, 15),
+            (self.resume_unfinished_btn, "refresh", t.ink_secondary, 15),
             (self.select_more_btn, "chevron-down", t.muted, 14),
         ):
             button.setIcon(icon(name, color=color, size=size))
@@ -635,7 +635,7 @@ class TableStagePage(QWidget):
             if skipped_with_warnings else "skipped"
         )
         _update_pill(self.pill_skipped, skipped, skipped_label)
-        self.retry_failed_btn.setVisible(failed > 0)
+        self.resume_unfinished_btn.setVisible(failed + cancelled > 0)
 
     def _refresh_result_status(self) -> None:
         t = tokens()

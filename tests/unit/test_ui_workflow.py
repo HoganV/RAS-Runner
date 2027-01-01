@@ -1213,3 +1213,27 @@ def test_results_empty_retry_manifest_preserves_state_and_export_target(
         assert has_visible_feedback
     finally:
         win.close()
+
+
+def test_smart_skip_override_only_applies_to_one_selection(qapp, tmp_path):
+    win, services, prj, _ = _setup_window(qapp, tmp_path, "SkipOnce")
+    try:
+        _load_project(qapp, win, prj)
+        panel = win.resource_panel
+        win._run_only("01")
+        assert panel.preferred_smart_skip and not panel.smart_skip_check.isChecked()
+        win.back_btn.click()
+        assert panel.smart_skip_check.isChecked()
+        win._run_only("01")
+        panel.smart_skip_check.click()
+        panel.smart_skip_check.click()
+        win.back_btn.click()
+        assert not panel.preferred_smart_skip
+        panel.smart_skip_check.setChecked(True)
+        win._run_only("01")
+        assert win.start_run()
+        _wait_until(qapp, lambda: win._stage == "results")
+        assert not win._last_batch_config.smart_skip
+        assert panel.smart_skip_check.isChecked()
+    finally:
+        win.close()

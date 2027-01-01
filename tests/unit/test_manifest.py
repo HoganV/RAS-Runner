@@ -487,3 +487,35 @@ def test_export_markdown_uses_fixed_decimal_errors(
     assert "| -0.001048% |" in md_text
     assert "| 0.000000% |" in md_text
     assert "| 1.750000% |" in md_text
+
+
+@pytest.mark.parametrize("unit", ["m", "ft", None])
+def test_qa_traceability_and_legacy_manifests(tmp_path, unit):
+    from ras_parallel_runner import __version__
+
+    cfg = _make_config(tmp_path)
+    cfg.project_units = unit
+    writer = ManifestWriter(cfg, tmp_path / "output", [
+        _make_job("01", qa=PlanQaMetrics(max_wsel_error=0.12))
+    ])
+    writer.write()
+    data = json.loads(writer.path.read_text(encoding="utf-8"))
+    assert data["runner_version"] == __version__
+    assert data["wsel_unit"] == unit
+    if unit is None:
+        del data["runner_version"], data["wsel_unit"]
+        writer.path.write_text(json.dumps(data), encoding="utf-8")
+    csv_out = tmp_path / "plans.csv"
+    md_out = tmp_path / "plans.md"
+    export_csv(writer.path, csv_out)
+    export_markdown(writer.path, md_out)
+    with csv_out.open(encoding="utf-8", newline="") as file:
+        row = next(csv.DictReader(file))
+    expected = unit or "unknown"
+    assert row["runner_version"] == (__version__ if unit else "unknown")
+    assert row["wsel_unit"] == expected
+    assert row["max_wsel_error"] == "0.12"
+    report = md_out.read_text(encoding="utf-8")
+    assert f"Max WSEL Err ({expected})" in report
+    assert f"wsel_warn=`0.1 {expected}`" in report
+    assert f"**Runner version:** `{row['runner_version']}`" in report
