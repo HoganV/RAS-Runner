@@ -273,3 +273,16 @@ def test_failed_commit_keeps_previous_preferences(qapp, tmp_path, monkeypatch, c
 
     assert path.read_bytes() == original
     assert "Could not save desktop preferences" in caplog.text
+
+
+@pytest.mark.parametrize("preferred", [True, False])
+def test_one_run_smart_skip_override_never_changes_saved_default(qapp, tmp_path, preferred):
+    panel = ResourcePanel()
+    panel.smart_skip_check.setChecked(preferred)
+    panel.disable_smart_skip_once()
+    assert not panel.smart_skip_check.isChecked()
+    path = tmp_path / "preferences.json"
+    save_preferences(panel, None, path)
+    assert json.loads(path.read_text("utf-8"))["smart_skip"] is preferred
+    panel.restore_smart_skip()
+    assert panel.smart_skip_check.isChecked() is preferred

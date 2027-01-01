@@ -467,6 +467,16 @@ def retry_plans(
             f"but current project is '{project_prj}'"
         )
 
+    return _retry_plan_numbers(data, include_warnings=include_warnings)
+
+
+def unfinished_manifest(manifest_path: Path) -> tuple[Path, list[str]]:
+    """Inspect unfinished plans without accessing any paths supplied by a manifest."""
+    data = _load_manifest(manifest_path)
+    return Path(_extract_manifest_project_prj(data)), _retry_plan_numbers(data)
+
+
+def _retry_plan_numbers(data: dict[str, Any], *, include_warnings: bool = False) -> list[str]:
     done_states = {PlanState.COMPLETED.value, PlanState.SKIPPED.value}
     if not include_warnings:
         done_states.add(PlanState.COMPLETED_WITH_WARNINGS.value)

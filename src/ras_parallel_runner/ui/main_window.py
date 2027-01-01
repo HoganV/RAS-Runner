@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
 
 from ras_parallel_runner import __version__
 from ras_parallel_runner.engine import _pause_state as pause
+from ras_parallel_runner.engine.manifest import MANIFEST_FILENAME
 from ras_parallel_runner.engine.ras_discovery import (
     ProjectVersionChoice,
     choose_installation_for_project,
@@ -71,6 +72,7 @@ from ras_parallel_runner.models import (
     QueueOrder,
     WorkerStatusEvent,
 )
+from ras_parallel_runner.models.config import default_scratch_root
 from ras_parallel_runner.ui.app_storage import add_application_menu
 from ras_parallel_runner.ui.design import apply_design, tokens
 from ras_parallel_runner.ui.engine_adapter import (
@@ -98,6 +100,7 @@ from ras_parallel_runner.ui.plan_table_model import (
 )
 from ras_parallel_runner.ui.plan_view import configure_plan_table, refresh_plan_table_theme
 from ras_parallel_runner.ui.qa_dialog import PlanQaDialog, _resolve_hdf_display
+from ras_parallel_runner.ui.recovery import RecoveryDialog, remember_run
 from ras_parallel_runner.ui.resource_panel import ResourcePanel
 from ras_parallel_runner.ui.tcu_dialog import TcuStatusDialog
 from ras_parallel_runner.ui.updates import RESTART_EXIT_CODE, UpdateDialog
@@ -703,6 +706,10 @@ class MainWindow(QMainWindow):
         rf_layout.addWidget(self._results_footer_status)
 
         rf_layout.addStretch(1)
+        self.recovery_btn = QPushButton("Recovery manager…", results_footer)
+        self.recovery_btn.setObjectName("secondary")
+        self.recovery_btn.clicked.connect(self._show_recovery)
+        rf_layout.addWidget(self.recovery_btn)
 
         self.next_batch_btn = QPushButton("Select plans for next batch", results_footer)
         self.next_batch_btn.setObjectName("primary")
@@ -732,6 +739,7 @@ class MainWindow(QMainWindow):
 
         menu.addSeparator()
 
+        self.act_recovery = menu.addAction("Recovery manager…", self._show_recovery)
         self.act_retry_manifest = QAction("Load Previous Manifest (Retry / Export)...", self)
         self.act_retry_manifest.setShortcut(QKeySequence("Ctrl+Shift+M"))
         self.act_retry_manifest.triggered.connect(self._browse_manifest_for_retry)
@@ -2140,6 +2148,8 @@ class MainWindow(QMainWindow):
             self._update_controls_state()
             return False
 
+        if self._persist_settings:
+            remember_run(config)
         self._last_batch_config = config
         self._live_workers = config.max_workers
         self._last_manifest_path = None
@@ -2816,6 +2826,24 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Previous Manifest Retry & CSV / Markdown Export
     # ------------------------------------------------------------------
+    def _show_recovery(self) -> None:
+        if self._is_running or self._is_loading:
+            return
+        locations = [default_scratch_root()]
+        if scratch := self.resource_panel.scratch_root():
+            locations.append(scratch)
+        if self._last_manifest_path and self._last_manifest_path.name == MANIFEST_FILENAME:
+            locations.append(self._last_manifest_path)
+        project = self._loaded_prj_path
+        if self._project_path_dirty or self._reload_required:
+            project = None
+        dialog = RecoveryDialog(self, locations, project, use_history=self._persist_settings)
+        try:
+            if dialog.exec() and dialog.manifest:
+                self.load_manifest_for_retry(dialog.manifest, resume=True)
+        finally:
+            dialog.deleteLater()
+
     def _browse_manifest_for_retry(self) -> None:
         if self._is_running or self._is_loading:
             return
@@ -2833,7 +2861,7 @@ class MainWindow(QMainWindow):
         if path_str:
             self.load_manifest_for_retry(Path(path_str))
 
-    def load_manifest_for_retry(self, manifest_path: Path) -> bool:
+    def load_manifest_for_retry(self, manifest_path: Path, *, resume: bool = False) -> bool:
         """Load a previous run manifest to select retryable plans and enable exports."""
         if self._is_running or self._is_loading:
             self._show_warning(
@@ -2865,7 +2893,7 @@ class MainWindow(QMainWindow):
             num for num in plan_numbers if self.plan_model.job_for_plan(num) is None
         ]
         if not candidate_matched:
-            if not plan_numbers and self._stage != "results":
+            if not plan_numbers and self._stage != "results" and not resume:
                 self._last_manifest_path = manifest_path
                 self._update_controls_state()
                 msg = f"No plans need retry. Ready to export {manifest_path.name} from the menu."
@@ -2897,6 +2925,8 @@ class MainWindow(QMainWindow):
         else:
             self._update_controls_state()
         self.resource_panel.disable_smart_skip_once()
+        if resume:
+            self._go_to_setup()
         return True
 
     def _prompt_export_csv(self) -> None:
@@ -2999,6 +3029,8 @@ class MainWindow(QMainWindow):
         self.ras_combo.setEnabled(idle)
         self.ras_browse_btn.setEnabled(idle)
         self.act_open.setEnabled(idle)
+        self.act_recovery.setEnabled(idle)
+        self.recovery_btn.setEnabled(idle)
         can_reload = idle and (
             self._loaded_prj_path is not None or bool(self.project_edit.text().strip())
         )
