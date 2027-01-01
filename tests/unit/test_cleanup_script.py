@@ -227,7 +227,7 @@ def test_upgrade_known_cleanup_script_keeps_edits_and_survives_write_failure(dat
     script = data / runtime_cache.CLEANUP_SCRIPT
     old = b"# previous release\r\n"
     digest = hashlib.sha256(old.replace(b"\r\n", b"\n")).hexdigest()
-    monkeypatch.setattr(runtime_cache, "_PREVIOUS_SCRIPTS", {digest})
+    monkeypatch.setattr(runtime_cache, "_SHIPPED_SCRIPTS", {digest})
     script.write_bytes(old)
     with monkeypatch.context() as patch:
         def locked(*args):
@@ -272,3 +272,9 @@ def test_script_finishes_partial_bundle_cleanup(data, cleanup):
     (old / "docs" / "a [guide].md").unlink()
     cleanup("-Apply")
     assert not old.exists()
+
+
+def test_bundled_script_is_recognized_for_future_upgrades():
+    source = Path(runtime_cache.__file__).with_name(runtime_cache.CLEANUP_SCRIPT)
+    digest = hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    assert digest in runtime_cache._SHIPPED_SCRIPTS

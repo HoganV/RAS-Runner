@@ -18,10 +18,11 @@ logger = logging.getLogger(__name__)
 _BUILD = re.compile(r"(\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?)-([0-9a-f]{16})")
 _MARKER = "ready.json"
 CLEANUP_SCRIPT = "Cleanup-RasParallelRunner.ps1"
-# Append the outgoing script's SHA-256 (LF line endings) when it changes.
-_PREVIOUS_SCRIPTS = {
+# Append each shipped script's SHA-256 (LF line endings) so upgrades recognize it.
+_SHIPPED_SCRIPTS = {
     "3589905fdd459d0ffee0b4522fc162435c1f7e9400e5e91059a095e01525faf7",  # 3ce0eb5
     "d9558138d4b62984d7ca496a026e76491c8b2d0cd9ed0a5a3f443b527972f7aa",  # a85d769
+    "9611609448012f1934f198383edbcce9e05aa397927aa4fb29567029052f45b5",  # 0.1.6
 }
 
 
@@ -100,7 +101,7 @@ def install_cleanup_script() -> Path | None:
             if previous == data:
                 return destination
             digest = hashlib.sha256(previous.replace(b"\r\n", b"\n")).hexdigest()
-            if digest not in _PREVIOUS_SCRIPTS:
+            if digest not in _SHIPPED_SCRIPTS:
                 return None
 
         # Publish a complete file, even when several launchers start together.
@@ -138,26 +139,23 @@ def cached_versions() -> list[Path]:
     return sorted(builds, key=lambda path: (path / _MARKER).stat().st_mtime_ns, reverse=True)
 
 
-def _marker_idle(marker: Path) -> bool:
+def _check_marker_idle(marker: Path) -> None:
     """The launcher holds a shared read handle for each running build."""
     if sys.platform != "win32":
-        return True
-    import pywintypes
-    import win32file
+        return
+    import _winapi
 
-    try:
-        win32file.CreateFile(
-            str(marker), win32file.GENERIC_READ, 0, None, win32file.OPEN_EXISTING, 0, None
-        ).Close()
-    except pywintypes.error:
-        return False
-    return True
+    # Under the launcher's prepare lock, probe exclusive access before touching
+    # the payload. No new launcher can acquire a shared lease during removal.
+    handle = _winapi.CreateFile(
+        str(marker), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0,
+    )
+    _winapi.CloseHandle(handle)
 
 
 def _remove_build(folder: Path, files: dict[str, str]) -> bool:
     marker = folder / _MARKER
-    if not _marker_idle(marker):
-        return False
+    _check_marker_idle(marker)
     # Walk real entries only. Missing files or empty *bundle* subfolders can
     # remain after an interrupted cleanup. Preserve all other changes.
     expected_dirs = {parent.as_posix() for name in files for parent in Path(name).parents}
