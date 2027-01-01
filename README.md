@@ -19,6 +19,7 @@ Run independent HEC-RAS plans side by side on Windows. Choose a CPU and memory b
 - **Match project versions:** Auto-select an installed HEC-RAS release matching the project's saved version, or switch manually in the header.
 - **Share geometry preprocessing:** Reuse one geometry preprocessing pass across compatible unsteady plans instead of preprocessing each plan separately.
 - **Control the live queue:** [Pause and resume local batches](docs/user-guide.md#monitor-inspect-and-retry), promote or cancel individual plans, reduce active workers mid-batch, drain after current runs, or cancel cleanly.
+- **Resume unfinished** prepares failed or cancelled plans for another run. [Recovery manager](docs/user-guide.md#recovery-manager) finds retained workers, pending copy-backs and unfinished manifests.
 - **Verify and export:** Check completed HDFs for volume and WSEL error, review logs, export CSV/Markdown/JSON, and open in HEC-RAS.
 - **Scale workflows:** Run queues, core benchmarks, and parameter sweeps ([Batch Tools](docs/experiments.md)), or dispatch via [Remote Execution](docs/remote.md).
 

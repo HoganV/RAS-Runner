@@ -113,8 +113,13 @@ through the v0.1.5 launcher, the script appears when you start the updated app.
 This removes recognized runtime builds, the installed update and its cached
 ZIP, and Runner's default logs for **all launchers in your account**. Opening
 a launcher again recreates its bundled runtime. To clear run preferences,
-theme, update-check preference and recent project paths too, add
+theme, update-check preference, recent projects and recovery locations, add
 `-IncludeSettings` to both commands. The projects themselves stay in place.
+
+Runner updates the cleanup script when it recognizes an earlier shipped copy.
+If you edited the script, move your copy aside and launch Runner to get a fresh one.
+If Windows locks a runtime file, close any programs using it and retry cleanup.
+Partially removed builds keep their inventory so cleanup can finish later.
 
 The script leaves HEC-RAS, projects, outputs, custom logs and scratch alone.
 It keeps unrecognized or modified builds for review. **Do not delete the whole
@@ -215,6 +220,32 @@ solver.
   working-copy output folders, never delete scratch while investigating a
   failure or recovery, and avoid tools that follow NTFS junctions into their
   targets when inspecting retained slots.
+
+### Recovery manager
+
+Open **⋯ → Recovery manager…** or use the button on **Results**. First check
+that other Runner and HEC-RAS sessions have stopped. An unfinished run can
+still be active elsewhere.
+
+Runner checks the default and configured scratch roots and remembers up to 16
+recent local scratch roots and working-copy manifest paths. **Forget recent
+locations** clears this history and leaves all files in place. Use **Scan
+folder…** for a different scratch root, individual run directory or working
+copy containing `run_manifest.json`. Select an entry to see its full path.
+
+- **Unfinished run** shows the size of the manifest. Load the project listed
+  in the details, select the run and choose **Resume unfinished**. Runner
+  checks the manifest against the loaded project and prepares only unfinished
+  plans, including plans left queued or running when the session ended.
+- **Retained worker**, **Worker slot**, **Model seed** and **Pending copy-back**
+  show the size of the files in each folder. **Open folder** lets you inspect
+  them. **Copy to new folder…** creates a separate copy under the destination
+  you choose. Runner skips links and junctions, checks copied files against
+  the originals and leaves interrupted copies marked `.partial`.
+- Check that the file set is complete and review the hydraulic results before
+  using any recovered data. A successful file copy only confirms that the bytes
+  match. Recovery manager never publishes files back to a project or deletes
+  scratch.
 
 ## Inputs, preprocessing and results
 
@@ -364,7 +395,10 @@ unloaded until you request them.
 
 QA and Markdown reports show volume and WSEL errors to six decimal places.
 Magnitudes below `0.000001` display as zero. Warning checks and numeric CSV and
-JSON exports use the original values.
+JSON exports use the original values. New run manifests and CSV exports include
+`runner_version` and `wsel_unit` (`ft` or `m`). Markdown labels both the WSEL
+error column and warning threshold. Reports from older manifests show
+`unknown` for missing metadata.
 
 When available, **Runtime & Diagnostics** shows a separate 2D cell max WSEL error with
 its 2D flow area, cell ID and timestamp (HEC-RAS plan summary can report zero
@@ -381,13 +415,25 @@ are shown as unavailable. Failure diagnostics may include a retained worker unde
 `_failed_workers`, preserved alongside `_pending_copyback` recovery artifacts
 during scratch cleanup. Right-click the plan to open that folder.
 
-From **Results**, use **Open in HEC-RAS** to launch the HEC-RAS executable used
-for that batch on the working-copy project, or on the source project when all
-plans were Smart Skipped or run in-place (**Open Output Folder** remains
-available; Smart Skip records may still reference original source HDFs), or
-export a CSV, Markdown QA report or JSON snapshot. To resume, open the same
-project, press **Ctrl+Shift+M**, select its manifest and review the incomplete
-or failed plan selection. Retries default to a fresh working copy. Desktop
+From **Results**, **Open in HEC-RAS** opens a working copy with verified
+results. A confirmed in-place run or an entirely Smart Skipped batch opens the
+source project when results are verified. **Open output folder** remains
+available for inspecting failures.
+
+If the final manifest could not be saved, resolve the error shown in Results
+and choose **Retry saving** before leaving that page. This saves the final
+snapshot without rerunning any plans. CSV, Markdown and JSON exports become
+available once the save succeeds.
+
+**Resume unfinished** selects only failed and cancelled plans from this batch
+and opens Setup with a fresh working copy. Review the settings and choose
+**Run selected** to recompute those plans from the beginning. To recover
+after a restart, use [Recovery manager](#recovery-manager) or open the same
+project and press **Ctrl+Shift+M** to select a manifest. Retries and **Run
+Only This Plan** temporarily turn off Smart Skip. Backing out or finishing
+the run restores your preference unless you changed the checkbox.
+
+Desktop
 preferences remember resource choices and unit-specific thresholds. Copy-back
 consent, remote profiles and external imports are never restored.
 

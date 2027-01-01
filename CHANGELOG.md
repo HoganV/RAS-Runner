@@ -11,6 +11,16 @@ If you use the v0.1.5 launcher, keep your EXE and shortcuts. The [in-app update]
 ### Added
 
 - Packaged launches leave a standalone PowerShell cleanup script in Local AppData. **⋯ → Application → Uninstall instructions…** shows how to [preview and remove cached builds, installed updates and logs](docs/user-guide.md#uninstalling-runner). Clearing saved settings is optional. Projects, outputs and scratch are preserved.
+- **Resume unfinished** prepares failed and cancelled plans from Results in a fresh working copy.
+- [Recovery manager](docs/user-guide.md#recovery-manager) finds unfinished runs, retained workers and pending copy-backs. Inspect sizes, copy files to a separate folder or resume a matching manifest.
+- Run manifests and QA exports include the Runner version and WSEL units. Experiment reports also record the Runner version.
+
+### Fixed
+
+- Single-plan runs and retries temporarily disable Smart Skip without changing the saved preference.
+- **Open in HEC-RAS** requires verified results. Failed batches can no longer open stale output.
+- Results warns when saving the final manifest fails. **Retry saving** restores exports without recomputing plans.
+- Locked files no longer hide partially removed runtimes from cleanup. Updates refresh known cleanup scripts and preserve user edits.
 
 ## [0.1.5] - 2026-12-18
 
