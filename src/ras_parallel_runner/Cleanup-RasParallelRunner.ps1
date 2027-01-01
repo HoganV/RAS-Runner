@@ -26,6 +26,19 @@ function Assert-PlainItem([IO.FileSystemInfo]$Item) {
     }
 }
 
+function Get-RunnerHash([IO.FileInfo]$File) {
+    # Windows PowerShell can lack Get-FileHash when started by a newer PowerShell.
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = $File.OpenRead()
+        return [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $sha256.Dispose()
+    }
+}
+
 function Add-RunnerFile([IO.FileInfo]$File) {
     if ($File.Exists) {
         Assert-PlainItem $File
@@ -51,8 +64,7 @@ function Add-RunnerBuild([IO.DirectoryInfo]$Folder) {
     } catch {
         throw "Close all copies of Runner and retry. Cannot lock $($marker.FullName)"
     }
-    if ($marker.Length -gt 4MB -or
-        (Get-FileHash -LiteralPath $marker.FullName).Hash.Substring(0, 16) -ne $fingerprint) {
+    if ($marker.Length -gt 4MB -or (Get-RunnerHash $marker).Substring(0, 16) -ne $fingerprint) {
         return $false
     }
     try {
@@ -79,7 +91,7 @@ function Add-RunnerBuild([IO.DirectoryInfo]$Folder) {
         } elseif ($item -ne $marker) {
             $name = $item.FullName.Substring($Folder.FullName.Length + 1).Replace('\', '/')
             $expected = $manifest.files.PSObject.Properties[$name].Value
-            if (-not $expected -or (Get-FileHash -LiteralPath $item.FullName).Hash -ne $expected) {
+            if (-not $expected -or (Get-RunnerHash $item) -ne $expected) {
                 return $false
             }
         }
@@ -122,7 +134,7 @@ try {
         foreach ($file in $runtime.GetFiles()) {
             if ($file.Name -cmatch '^update-([a-f0-9]{64})\.zip$') {
                 Assert-PlainItem $file
-                if ((Get-FileHash -LiteralPath $file.FullName).Hash -eq $Matches[1]) {
+                if ((Get-RunnerHash $file) -eq $Matches[1]) {
                     Add-RunnerFile $file
                 } else {
                     Write-Warning "Keeping changed archive $($file.FullName)"
