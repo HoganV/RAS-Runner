@@ -87,12 +87,12 @@ settings (Qt `QSettings`).
 
 ### Uninstalling Runner
 
-Runner is portable. There is no entry in Windows Installed apps. The packaged
-app leaves `Cleanup-RasParallelRunner.ps1` in
+Runner is portable. There is no entry in Windows Installed apps. Starting
+with v0.1.6, the packaged app leaves `Cleanup-RasParallelRunner.ps1` in
 `%LOCALAPPDATA%\RasParallelRunner`, so you can clean up even after deleting
 the downloaded EXE. Find it through **⋯ → Application → Open application data
-folder** or copy the command under **Uninstall instructions…**. Older releases
-through v0.1.5 did not leave a script.
+folder** or copy the command under **Uninstall instructions…**. If you update
+through the v0.1.5 launcher, the script appears when you start the updated app.
 
 1. Finish or cancel any runs and close **all** copies of Runner.
 2. In PowerShell under your usual Windows account, preview the files to remove.

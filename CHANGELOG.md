@@ -4,9 +4,13 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+## [0.1.6] - Pending release
+
+If you use the v0.1.5 launcher, keep your EXE and shortcuts. The [in-app update](docs/user-guide.md#updates-and-rollback) includes the cleanup script.
+
 ### Added
 
-- Packaged launches leave a standalone PowerShell cleanup script in Local AppData. **⋯ → Application → Uninstall instructions…** shows how to preview and remove cached builds, installed updates and logs. Clearing saved settings is optional. Projects, outputs and scratch are preserved.
+- Packaged launches leave a standalone PowerShell cleanup script in Local AppData. **⋯ → Application → Uninstall instructions…** shows how to [preview and remove cached builds, installed updates and logs](docs/user-guide.md#uninstalling-runner). Clearing saved settings is optional. Projects, outputs and scratch are preserved.
 
 ## [0.1.5] - 2026-12-18
 

@@ -52,9 +52,9 @@ Use **⋯ → Application → About RAS Parallel Runner** to check the version a
 
 ### Uninstalling Runner
 
-Use **⋯ → Application → Uninstall instructions…** to [preview and remove cached builds, updates and logs](docs/user-guide.md#uninstalling-runner). Projects, results and scratch stay in place. Delete the downloaded EXE and your shortcuts separately.
+In v0.1.6 or later, use **⋯ → Application → Uninstall instructions…** to [preview and remove cached builds, updates and logs](docs/user-guide.md#uninstalling-runner). Projects, results and scratch stay in place. Delete the downloaded EXE and your shortcuts separately.
 
-On v0.1.5 the menu and script are absent. You can still save the [standalone PowerShell script](src/ras_parallel_runner/Cleanup-RasParallelRunner.ps1) and run it from its saved location after closing Runner.
+If you're still running v0.1.5, you can save the [standalone PowerShell script](src/ras_parallel_runner/Cleanup-RasParallelRunner.ps1) and run it from its saved location after closing Runner.
 
 ## Storage & Outputs
 
