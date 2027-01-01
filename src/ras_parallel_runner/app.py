@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication
 
 from ras_parallel_runner import __version__
 from ras_parallel_runner.logging_config import configure_logging, ensure_standard_streams
-from ras_parallel_runner.runtime_cache import prune_runtime_cache
+from ras_parallel_runner.runtime_cache import install_cleanup_script, prune_runtime_cache
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args, qt_remaining = parser.parse_known_args(raw_args)
 
+    install_cleanup_script()
     if args.version:
         print(f"RAS Parallel Runner {__version__}")
         return 0

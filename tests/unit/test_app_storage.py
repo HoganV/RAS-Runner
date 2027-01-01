@@ -102,6 +102,27 @@ def test_open_folder_reports_missing_folder_and_desktop_failure(
     assert all(message[3] == Qt.TextFormat.PlainText for message in messages)
 
 
+def test_uninstall_instructions_only_recommend_verified_script(
+    window, messages, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(app_storage, "managed_launch", lambda: True)
+    script = tmp_path / app_storage.runtime_cache.CLEANUP_SCRIPT
+    install = Mock(side_effect=[script, None])
+    monkeypatch.setattr(app_storage.runtime_cache, "install_cleanup_script", install)
+    menu = app_storage.QMenu(window)
+    app_storage.add_application_menu(menu, window, window.updates)
+    submenu = menu.actions()[0].menu()
+    action = next(a for a in submenu.actions() if a.text() == "Uninstall instructions…")
+    action.trigger()
+    action.trigger()
+    info, warning = messages
+    command = f'& "$env:LOCALAPPDATA\\RasParallelRunner\\{script.name}"'
+    assert info[0] == QMessageBox.Icon.Information
+    assert command in info[2] and "-Apply" in info[2] and "-IncludeSettings" in info[2]
+    assert warning[0] == QMessageBox.Icon.Warning
+    assert command not in warning[2]
+
+
 @pytest.mark.parametrize("managed", [False, True], ids=["source", "managed"])
 def test_about_reports_runtime_version_and_notices(
     application_actions, messages, monkeypatch, tmp_path, managed

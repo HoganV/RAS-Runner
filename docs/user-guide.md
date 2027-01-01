@@ -85,6 +85,42 @@ existing path; old unversioned `preferences.json` files are upgraded on the next
 normal save. The theme and recent projects stay in their existing Windows
 settings (Qt `QSettings`).
 
+### Uninstalling Runner
+
+Runner is portable. There is no entry in Windows Installed apps. The packaged
+app leaves `Cleanup-RasParallelRunner.ps1` in
+`%LOCALAPPDATA%\RasParallelRunner`, so you can clean up even after deleting
+the downloaded EXE. Find it through **⋯ → Application → Open application data
+folder** or copy the command under **Uninstall instructions…**. Older releases
+through v0.1.5 did not leave a script.
+
+1. Finish or cancel any runs and close **all** copies of Runner.
+2. In PowerShell under your usual Windows account, preview the files to remove.
+
+   ```powershell
+   & "$env:LOCALAPPDATA\RasParallelRunner\Cleanup-RasParallelRunner.ps1"
+   ```
+
+3. Review the list. To remove the listed files, run the command with `-Apply`.
+
+   ```powershell
+   & "$env:LOCALAPPDATA\RasParallelRunner\Cleanup-RasParallelRunner.ps1" -Apply
+   ```
+
+4. Delete the downloaded EXE, any shortcuts you made and the cleanup script
+   when you're done.
+
+This removes recognized runtime builds, the installed update and its cached
+ZIP, and Runner's default logs for **all launchers in your account**. Opening
+a launcher again recreates its bundled runtime. To clear run preferences,
+theme, update-check preference and recent project paths too, add
+`-IncludeSettings` to both commands. The projects themselves stay in place.
+
+The script leaves HEC-RAS, projects, outputs, custom logs and scratch alone.
+It keeps unrecognized or modified builds for review. **Do not delete the whole
+application data folder.** Retained scratch may hold the only copy of results
+awaiting recovery. See [scratch and recovery](#storage-and-scratch-lifecycle).
+
 ## Light and dark mode
 
 Click the **moon** in the upper-right corner to turn on dark mode or the **sun**

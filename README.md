@@ -50,6 +50,12 @@ Requires Windows 10 or 11 (64-bit) and HEC-RAS installed separately.
 
 Use **⋯ → Application → About RAS Parallel Runner** to check the version actually running. See [updates and rollback](docs/user-guide.md#updates-and-rollback) for offline use, managed PCs and automatic check settings.
 
+### Uninstalling Runner
+
+Use **⋯ → Application → Uninstall instructions…** to [preview and remove cached builds, updates and logs](docs/user-guide.md#uninstalling-runner). Projects, results and scratch stay in place. Delete the downloaded EXE and your shortcuts separately.
+
+On v0.1.5 the menu and script are absent. You can still save the [standalone PowerShell script](src/ras_parallel_runner/Cleanup-RasParallelRunner.ps1) and run it from its saved location after closing Runner.
+
 ## Storage & Outputs
 
 Each **Working copy** batch that runs plans creates one full project copy with terrain in a fresh output folder, leaving the source intact. If Smart Skip verifies every plan, the output folder contains just the manifest. Skipped plans point to their source HDFs and retain any QA warnings. Scratch files clean up automatically while retaining failed workers or recovery files on error. Explicit **In-place copy-back** can publish verified results back when confirmed.

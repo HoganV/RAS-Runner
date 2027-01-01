@@ -17,6 +17,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 _BUILD = re.compile(r"(\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?)-([0-9a-f]{16})")
 _MARKER = "ready.json"
+CLEANUP_SCRIPT = "Cleanup-RasParallelRunner.ps1"
 
 
 def app_data_dir() -> Path:
@@ -74,6 +75,29 @@ def current_runtime() -> Path | None:
     # cached_versions() so cleanup always excludes our own directory.
     current = root / folder.name
     return current if _inventory(current) else None
+
+
+def install_cleanup_script() -> Path | None:
+    """Leave a standalone copy outside the cache, even with an older launcher."""
+    try:
+        current = current_runtime()
+        if current is None:
+            return None
+        destination = current.parent.parent / CLEANUP_SCRIPT
+        data = Path(__file__).with_name(CLEANUP_SCRIPT).read_bytes()
+        try:
+            with destination.open("xb") as script:
+                script.write(data)
+        except FileExistsError:
+            # Never overwrite or direct the user to run an unrelated file.
+            if _is_link(destination) or not destination.is_file():
+                return None
+            if destination.stat().st_size != len(data) or destination.read_bytes() != data:
+                return None
+        return destination
+    except OSError:
+        logger.warning("Could not leave the Runner cleanup script", exc_info=True)
+        return None
 
 
 def cached_versions() -> list[Path]:

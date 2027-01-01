@@ -4,6 +4,10 @@ Notable changes to RAS Parallel Runner are documented here (Keep a Changelog / S
 
 ## [Unreleased]
 
+### Added
+
+- Packaged launches leave a standalone PowerShell cleanup script in Local AppData. **⋯ → Application → Uninstall instructions…** shows how to preview and remove cached builds, installed updates and logs. Clearing saved settings is optional. Projects, outputs and scratch are preserved.
+
 ## [0.1.5] - 2026-12-18
 
 **Upgrading from v0.1.4 or earlier?** Download `RasParallelRunner.exe` once and point your shortcuts to it. This is the first launcher that can install future stable releases without replacing the EXE. See [updates and rollback](docs/user-guide.md#updates-and-rollback).

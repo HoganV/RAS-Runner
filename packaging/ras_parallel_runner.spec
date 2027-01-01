@@ -176,7 +176,9 @@ for dist_name in (
 
 # Collect all submodules of our own package so engine/ui/models remain self-maintaining.
 hiddenimports += collect_submodules("ras_parallel_runner")
-datas += collect_data_files("ras_parallel_runner", includes=["ui/baxter_upper.png"])
+datas += collect_data_files(
+    "ras_parallel_runner", includes=["ui/baxter_upper.png", "Cleanup-RasParallelRunner.ps1"]
+)
 
 # Collect ras_commander lazy submodules + bundled templates/guides/helpers.
 hiddenimports += collect_submodules("ras_commander")

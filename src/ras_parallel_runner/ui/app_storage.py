@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from ras_parallel_runner import __version__, logging_config, runtime_cache
 from ras_parallel_runner.ui.updates import UpdateDialog
+from ras_parallel_runner.updates import managed_launch
 
 
 def add_application_menu(menu: QMenu, parent: QWidget, updates: UpdateDialog) -> None:
@@ -41,6 +42,8 @@ def add_application_menu(menu: QMenu, parent: QWidget, updates: UpdateDialog) ->
     application.addAction(updates.auto_action)
     application.addSeparator()
     application.addAction("Manage cached versions…", lambda: _show_cached_versions(parent))
+    if managed_launch():
+        application.addAction("Uninstall instructions…", lambda: _show_uninstall(parent))
     application.addAction("About RAS Parallel Runner", lambda: _show_about(parent))
 
 
@@ -68,6 +71,32 @@ def _open_folder(parent: QWidget, title: str, get_folder: Callable[[], Path]) ->
             raise OSError(f"The desktop could not open this folder:\n{folder}")
     except OSError as exc:
         _show_message(parent, QMessageBox.Icon.Warning, title, str(exc))
+
+
+def _show_uninstall(parent: QWidget) -> None:
+    title = "Uninstall RAS Parallel Runner"
+    script = runtime_cache.install_cleanup_script()
+    if script is None:
+        _show_message(
+            parent,
+            QMessageBox.Icon.Warning,
+            title,
+            f"Could not verify {runtime_cache.CLEANUP_SCRIPT} in the application data folder. "
+            "Check folder permissions and move any existing file with that name aside, "
+            "then try again.",
+        )
+        return
+    _show_message(
+        parent,
+        QMessageBox.Icon.Information,
+        title,
+        "Copy this command, close all copies of Runner, then run it in PowerShell "
+        "to preview the cached builds, updates and logs to remove.\n\n"
+        f'& "$env:LOCALAPPDATA\\RasParallelRunner\\{script.name}"\n\n'
+        "Add -Apply to remove them. Add -IncludeSettings to also clear preferences "
+        "and recent project paths. Projects, results and scratch are kept.\n\n"
+        "Then delete the downloaded EXE, any shortcuts and the cleanup script.",
+    )
 
 
 def _show_about(parent: QWidget) -> None:

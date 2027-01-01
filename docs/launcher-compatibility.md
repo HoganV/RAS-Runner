@@ -54,6 +54,12 @@ Use `%LOCALAPPDATA%\RasParallelRunner\runtime` as the shared, per-user root:
 | `.update` | Atomically publish **last**. Windows DPAPI, current user, no extra entropy, ≤16 KiB. Plaintext is exactly ASCII `RPR1 <version> <sha256>` with single spaces, no `v`, no newline. The hash is of the ZIP. |
 | `<version>-<first 16 hex digits of SHA-256(ready.json)>` | Verify before reusing; repair from the ZIP. Hold `ready.json` open while the child runs. Cleanup must preserve live builds, the selected ZIP and receipt. |
 
+Only an explicit [uninstall](user-guide.md#uninstalling-runner) removes the
+selected ZIP and receipt. The packaged app supplies the standalone script
+outside `runtime` so existing launchers can deliver it via an update. The
+script takes `.prepare.lock` and checks each build's `ready.json` lease before
+removing any files.
+
 Never select the highest directory on disk. Use only a verified receipt for
 a stable version newer than the bundled app. Failed or cancelled installation
 must preserve the previous selection. Fall back to the embedded app and signal

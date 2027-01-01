@@ -17,7 +17,7 @@ from threading import Event
 
 from packaging.version import Version
 
-from ras_parallel_runner import updates
+from ras_parallel_runner import runtime_cache, updates
 
 # These are the first updater's public identifiers, not the current build's
 # settings. See docs/launcher-compatibility.md before changing this check.
@@ -87,6 +87,16 @@ def _verify_old_launcher(
     expected = root / f"{release.version}-{fingerprint}"
     assert Path(result["environment"]["runtime"]).samefile(expected)
     assert Path(result["environment"]["executable"]).samefile(expected / "RasParallelRunner.exe")
+    # The updated app must leave a working cleanup script even under the original
+    # launcher. Exercise Windows PowerShell against only this disposable profile.
+    script = root.parent / runtime_cache.CLEANUP_SCRIPT
+    assert script.read_bytes() == Path(runtime_cache.__file__).with_name(script.name).read_bytes()
+    subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", script, "-Apply"],
+        cwd=work, check=True, timeout=timeout, env={**os.environ, "LOCALAPPDATA": str(local)},
+    )
+    assert not root.exists(), "Standalone cleanup left a runtime or installed update"
+    assert script.is_file() and exe.is_file()
     print(f"Verified v{_BASELINE} launcher -> v{release.version} update (app v{app_version}).")
 
 
@@ -114,6 +124,7 @@ def verify_launcher(executable: Path, report: Path, timeout: int) -> None:
         fingerprint = hashlib.sha256(marker.read_bytes()).hexdigest()[:16]
         assert runtime.name.endswith("-" + fingerprint)
         assert list(download.iterdir()) == [exe], "Launcher created companion files"
+        assert (root.parent / runtime_cache.CLEANUP_SCRIPT).is_file()
 
         # A different filename, parent, and working directory must reuse the
         # runtime. Set a distinctive timestamp to catch even identical re-extraction.
