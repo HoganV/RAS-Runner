@@ -7,9 +7,9 @@ import json
 import logging
 import os
 import re
-import shutil
 import stat
 import sys
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,6 +18,11 @@ logger = logging.getLogger(__name__)
 _BUILD = re.compile(r"(\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?)-([0-9a-f]{16})")
 _MARKER = "ready.json"
 CLEANUP_SCRIPT = "Cleanup-RasParallelRunner.ps1"
+# Append the outgoing script's SHA-256 (LF line endings) when it changes.
+_PREVIOUS_SCRIPTS = {
+    "3589905fdd459d0ffee0b4522fc162435c1f7e9400e5e91059a095e01525faf7",  # 3ce0eb5
+    "d9558138d4b62984d7ca496a026e76491c8b2d0cd9ed0a5a3f443b527972f7aa",  # a85d769
+}
 
 
 def app_data_dir() -> Path:
@@ -85,15 +90,39 @@ def install_cleanup_script() -> Path | None:
             return None
         destination = current.parent.parent / CLEANUP_SCRIPT
         data = Path(__file__).with_name(CLEANUP_SCRIPT).read_bytes()
-        try:
-            with destination.open("xb") as script:
-                script.write(data)
-        except FileExistsError:
-            # Never overwrite or direct the user to run an unrelated file.
+        previous = None
+        if os.path.lexists(destination):
             if _is_link(destination) or not destination.is_file():
                 return None
-            if destination.stat().st_size != len(data) or destination.read_bytes() != data:
+            if destination.stat().st_size > 1024 * 1024:
                 return None
+            previous = destination.read_bytes()
+            if previous == data:
+                return destination
+            digest = hashlib.sha256(previous.replace(b"\r\n", b"\n")).hexdigest()
+            if digest not in _PREVIOUS_SCRIPTS:
+                return None
+
+        # Publish a complete file, even when several launchers start together.
+        fd, name = tempfile.mkstemp(dir=destination.parent)
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            if previous is None:
+                if os.name == "nt":
+                    temp.rename(destination)  # Windows refuses to replace an existing file.
+                else:
+                    os.link(temp, destination)
+            elif not _is_link(destination) and destination.read_bytes() == previous:
+                temp.replace(destination)
+            else:
+                return None
+        except FileExistsError:
+            if _is_link(destination) or destination.read_bytes() != data:
+                return None
+        finally:
+            temp.unlink(missing_ok=True)
         return destination
     except OSError:
         logger.warning("Could not leave the Runner cleanup script", exc_info=True)
@@ -109,19 +138,62 @@ def cached_versions() -> list[Path]:
     return sorted(builds, key=lambda path: (path / _MARKER).stat().st_mtime_ns, reverse=True)
 
 
-def _only_bundle_files(folder: Path, files: dict[str, str]) -> bool:
-    # Walk the real tree, never paths supplied by a manifest. If someone has put
-    # their own data in a runtime, leave the whole directory alone.
-    pending = [folder]
-    while pending:
-        for path in pending.pop().iterdir():
+def _marker_idle(marker: Path) -> bool:
+    """The launcher holds a shared read handle for each running build."""
+    if sys.platform != "win32":
+        return True
+    import pywintypes
+    import win32file
+
+    try:
+        win32file.CreateFile(
+            str(marker), win32file.GENERIC_READ, 0, None, win32file.OPEN_EXISTING, 0, None
+        ).Close()
+    except pywintypes.error:
+        return False
+    return True
+
+
+def _remove_build(folder: Path, files: dict[str, str]) -> bool:
+    marker = folder / _MARKER
+    if not _marker_idle(marker):
+        return False
+    # Walk real entries only. Missing files or empty *bundle* subfolders can
+    # remain after an interrupted cleanup. Preserve all other changes.
+    expected_dirs = {parent.as_posix() for name in files for parent in Path(name).parents}
+    dirs = [folder]
+    targets = []
+    for directory in dirs:
+        for path in directory.iterdir():
             if _is_link(path):
                 return False
+            name = path.relative_to(folder).as_posix()
             if path.is_dir():
-                pending.append(path)
-            elif path.name != _MARKER or path.parent != folder:
-                if path.relative_to(folder).as_posix() not in files:
+                if name not in expected_dirs:
                     return False
+                dirs.append(path)
+            elif path != marker:
+                if not path.is_file() or name not in files:
+                    return False
+                with path.open("rb") as handle:
+                    if hashlib.file_digest(handle, "sha256").hexdigest() != files[name]:
+                        return False
+                targets.append(path)
+
+    # Keep the ownership marker visible until every payload file is gone.
+    for path in targets:
+        path.unlink()
+    for directory in reversed(dirs[1:]):
+        directory.rmdir()
+    data = marker.read_bytes()
+    marker.unlink()
+    try:
+        folder.rmdir()
+    except OSError:
+        if folder.is_dir() and not _is_link(folder):
+            with marker.open("xb") as handle:
+                handle.write(data)
+        raise
     return True
 
 
@@ -152,12 +224,8 @@ def remove_unused_versions(*, keep_previous: bool = False) -> int:
         for folder in others[1:] if keep_previous else others:
             try:
                 files = _inventory(folder)
-                if not files or not _only_bundle_files(folder, files):
-                    continue
-                # Windows rejects this *before* we touch any files of a running copy.
-                (folder / _MARKER).unlink()
-                shutil.rmtree(folder)
-                removed += 1
+                if files and _remove_build(folder, files):
+                    removed += 1
             except OSError:
                 logger.info("Leaving busy cached runtime at %s", folder, exc_info=True)
     return removed

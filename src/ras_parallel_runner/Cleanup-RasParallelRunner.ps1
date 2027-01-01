@@ -81,9 +81,16 @@ function Add-RunnerBuild([IO.DirectoryInfo]$Folder) {
     for ($i = 0; $i -lt $entries.Count; $i++) {
         $item = $entries[$i]
         if ($item -is [IO.DirectoryInfo]) {
-            # Launcher archives contain files only, never empty directories.
             $children = $item.GetFileSystemInfos()
-            if (-not $children.Length) { return $false }
+            if (-not $children.Length) {
+                # An interrupted cleanup can leave an empty bundle subfolder.
+                $prefix = $item.FullName.Substring($Folder.FullName.Length + 1).Replace('\', '/') + '/'
+                $known = $false
+                foreach ($key in $manifest.files.PSObject.Properties.Name) {
+                    if ($key.StartsWith($prefix, [StringComparison]::Ordinal)) { $known = $true; break }
+                }
+                if (-not $known) { return $false }
+            }
             foreach ($child in $children) {
                 if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
                 if ($child.FullName -cne $marker.FullName) { $entries.Add($child) }
@@ -158,7 +165,7 @@ try {
 
     if ($IncludeSettings -and (Test-Path -LiteralPath 'HKCU:\Software')) {
         $root = 'HKCU:\Software\RASParallelRunner\RAS Parallel Runner'
-        $settings = @{appearance = 'theme'; updates = 'checkOnStartup'; welcome = 'recent_projects'}
+        $settings = @{appearance = 'theme'; updates = 'checkOnStartup'; welcome = 'recent_projects'; recovery = 'locations'}
         foreach ($group in $settings.Keys) {
             $key = Join-Path $root $group
             $name = $settings[$group]

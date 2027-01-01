@@ -218,3 +218,57 @@ def test_redirected_logs_stop_cleanup_before_deletion(data, cleanup):
     assert "link or junction" in cleanup("-Apply", success=False)
     assert log.read_bytes() == b"keep"
     assert len(runtime_cache.cached_versions()) == 1
+
+
+def test_upgrade_known_cleanup_script_keeps_edits_and_survives_write_failure(data, monkeypatch):
+    folder = _build(data, "0.1.6")
+    monkeypatch.setattr(sys, "executable", str(folder / "RasParallelRunner.exe"))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    script = data / runtime_cache.CLEANUP_SCRIPT
+    old = b"# previous release\r\n"
+    digest = hashlib.sha256(old.replace(b"\r\n", b"\n")).hexdigest()
+    monkeypatch.setattr(runtime_cache, "_PREVIOUS_SCRIPTS", {digest})
+    script.write_bytes(old)
+    with monkeypatch.context() as patch:
+        def locked(*args):
+            raise PermissionError("busy")
+
+        patch.setattr(Path, "replace", locked)
+        assert runtime_cache.install_cleanup_script() is None
+        assert script.read_bytes() == old
+    assert runtime_cache.install_cleanup_script() == script
+    assert script.read_bytes() == Path(runtime_cache.__file__).with_name(script.name).read_bytes()
+    script.write_bytes(old + b"# my edit")
+    assert runtime_cache.install_cleanup_script() is None
+    assert script.read_bytes() == old + b"# my edit"
+
+
+def test_locked_bundle_stays_discoverable_and_removable(data, monkeypatch):
+    active = _build(data, "0.1.6")
+    monkeypatch.setattr(sys, "executable", str(active / "RasParallelRunner.exe"))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    old = _build(data, "0.1.4")
+    changed = _build(data, "0.1.3")
+    (changed / "RasParallelRunner.exe").write_bytes(b"user edit")
+    original = Path.rmdir
+
+    def busy(path):
+        if path == old / "docs":
+            raise PermissionError("in use")
+        return original(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rmdir", busy)
+        assert runtime_cache.remove_unused_versions() == 0
+    assert old in runtime_cache.cached_versions()
+    assert not list((old / "docs").iterdir())
+    assert runtime_cache.remove_unused_versions() == 1
+    assert not old.exists()
+    assert (changed / "RasParallelRunner.exe").read_bytes() == b"user edit"
+
+
+def test_script_finishes_partial_bundle_cleanup(data, cleanup):
+    old = _build(data, "0.1.3")
+    (old / "docs" / "a [guide].md").unlink()
+    cleanup("-Apply")
+    assert not old.exists()
